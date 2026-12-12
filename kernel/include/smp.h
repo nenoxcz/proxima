@@ -8,6 +8,7 @@
 struct process;
 
 #define SMP_PAGE_MAG     32   // free pages a core keeps for itself
+#define SMP_ZERO_MAG     32   // pages an idle core has already zeroed
 #define SMP_PAGE_BATCH   16   // pages moved to or from the shared pool at once
 #define SMP_HEAP_CLASSES 7    // small blocks of 32, 64, ... 2048 bytes
 #define SMP_HEAP_KEEP    32   // freed blocks a core keeps per size class
@@ -55,6 +56,20 @@ struct cpu {
     uint64_t page_mag[SMP_PAGE_MAG];   // free physical pages kept here
     void* heap_cache[SMP_HEAP_CLASSES];    // freed small blocks, per size class
     uint16_t heap_cache_n[SMP_HEAP_CLASSES];
+    // Lazy FPU: whose SSE/x87 state is in this core's registers right now,
+    // and whether CR0.TS is set (the next SSE instruction traps to load it)
+    void* fpu_live;
+    uint8_t ts_set;
+    uint64_t fpu_traps;            // #NM traps taken: programs that used SSE
+    // Idle Hop: pages this core zeroed while it had nothing else to do
+    uint32_t zero_mag_n;
+    uint64_t zero_mag[SMP_ZERO_MAG];
+    uint64_t zero_hits, zero_misses;   // pmm_alloc_zeroed served from it or not
+    // Lazy address space: the program whose page tables this idle core still
+    // has loaded, so waking it again needs no CR3 reload (and no TLB flush).
+    // The reaper never frees a program that a core still has loaded here.
+    void* volatile lazy_mm;
+    uint64_t cr3_kept;             // switches that skipped the CR3 reload
 };
 
 // Sleep Hop: an AP's LAPIC timer fires once, only when it has to:
@@ -102,5 +117,9 @@ extern uint64_t tsc_per_ms;    // TSC ticks per millisecond, 0 if unknown
 // Uptime from the TSC: ms = high 64 bits of (rdtsc - tsc_boot) * tsc_ms_mult.
 // Both stay 0 until the TSC is calibrated (the PIT count is used until then).
 extern uint64_t tsc_boot, tsc_ms_mult;
+// Read-only page every program sees at TIME_PAGE_VIRT:
+// [0] tsc_boot, [1] tsc_ms_mult, [2] tsc_per_ms (0 until calibrated)
+#define TIME_PAGE_VIRT 0x800000ULL
+extern uint64_t time_page_phys;
 
 #endif

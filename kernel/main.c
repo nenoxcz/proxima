@@ -222,6 +222,8 @@ void kmain(void) {
 
     // Core 0's idle loop. Timer, keyboard and mouse interrupts do the rest.
     for (;;) {
+        // Idle Hop: zero spare pages first, one at a time, then sleep
+        if (pmm_prezero_one()) { __asm__ volatile("sti; nop"); continue; }
         __asm__ volatile("sti; hlt");
     }
 }

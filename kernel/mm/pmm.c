@@ -173,6 +173,40 @@ void pmm_free_page(void* addr) {
     spin_unlock_irqrestore(&pmm_lock, fl);
 }
 
+// Idle Hop: a core with nothing to run zeroes a few spare pages, so making a
+// program's page tables, stack and data later skips the memset. Called from
+// the idle loop; zeroes one page with interrupts off, so any interrupt waits
+// at most one page. Returns 0 once this core's stock is full.
+int pmm_prezero_one(void) {
+    if (!smp_percpu_ready) return 0;
+    uint64_t fl = pmm_irq_off();
+    struct cpu* c = this_cpu();
+    if (c->zero_mag_n >= SMP_ZERO_MAG) { pmm_irq_restore(fl); return 0; }
+    void* p = pmm_alloc_page();
+    if (!p) { pmm_irq_restore(fl); return 0; }
+    memset((void*)((uint64_t)p + phys_mem_offset), 0, PAGE_SIZE);
+    c->zero_mag[c->zero_mag_n++] = (uint64_t)p;
+    pmm_irq_restore(fl);
+    return 1;
+}
+
+void* pmm_alloc_zeroed(void) {
+    if (smp_percpu_ready) {
+        uint64_t fl = pmm_irq_off();
+        struct cpu* c = this_cpu();
+        if (c->zero_mag_n) {
+            void* p = (void*)c->zero_mag[--c->zero_mag_n];
+            c->zero_hits++;
+            pmm_irq_restore(fl);
+            return p;
+        }
+        c->zero_misses++;
+        pmm_irq_restore(fl);
+    }
+    void* p = pmm_alloc_page();
+    if (p) memset((void*)((uint64_t)p + phys_mem_offset), 0, PAGE_SIZE);
+    return p;
+}
 
 // Move the bitmap pointer when the kernel switches its physical-memory window
 void pmm_rebase_bitmap(uint64_t old_offset, uint64_t new_offset) {
@@ -188,6 +222,6 @@ size_t pmm_total_page_count(void) {
 // Free pages, counting the ones cores keep in their magazines
 size_t pmm_free_page_count(void) {
     size_t n = pmm_free_pages;
-    for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) n += cpus[i].page_mag_n;
+    for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) n += cpus[i].page_mag_n + cpus[i].zero_mag_n;
     return n;
 }

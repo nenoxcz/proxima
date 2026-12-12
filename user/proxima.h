@@ -19,6 +19,16 @@ static inline void px_exit(void) { px_syscall1(2, 0); for (;;) {} }
 static inline void px_sleep(long ms) { px_syscall1(6, ms); }
 static inline long px_getcpu(void) { return px_syscall1(7, 0); }
 static inline long px_uptime_ms(void) { return px_syscall1(8, 0); }
+// Uptime in ms straight from the shared time page, with no system call
+static inline long px_uptime_fast(void) {
+    const volatile unsigned long* t = (const volatile unsigned long*)0x800000UL;
+    unsigned long mult = t[1];
+    if (!mult) return px_uptime_ms();
+    unsigned int lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    unsigned long d = (((unsigned long)hi << 32) | lo) - t[0];
+    return (long)(((unsigned __int128)d * mult) >> 64);
+}
 static inline long px_getpid(void) { return px_syscall1(9, 0); }
 static inline long px_open(const char* path) { return px_syscall1(3, (long)path); }
 static inline long px_read(long fd, void* buf, long n) { return px_syscall3(4, fd, (long)buf, n); }

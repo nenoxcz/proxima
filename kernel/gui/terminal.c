@@ -319,6 +319,21 @@ static void cmd_locks(const char* arg) {
     locks_num(h, 1); locks_out(" files, ");
     locks_num(m, 1); locks_out(" pages, ");
     locks_num(held, 1); locks_out(" hits\n");
+    // Idle Hop and lazy FPU, summed over all cores
+    uint64_t zh = 0, zm = 0, zs = 0, ft = 0, ck = 0;
+    for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) {
+        zh += cpus[i].zero_hits; zm += cpus[i].zero_misses;
+        zs += cpus[i].zero_mag_n; ft += cpus[i].fpu_traps;
+        ck += cpus[i].cr3_kept;
+    }
+    locks_out("zeroed pages: ");
+    locks_num(zs, 1); locks_out(" ready, ");
+    locks_num(zh, 1); locks_out(" used, ");
+    locks_num(zm, 1); locks_out(" zeroed on demand\n");
+    locks_out("FPU loads on first use: ");
+    locks_num(ft, 1); locks_out("\n");
+    locks_out("address space kept on wake: ");
+    locks_num(ck, 1); locks_out("\n");
 }
 
 static void cmd_help(void) {

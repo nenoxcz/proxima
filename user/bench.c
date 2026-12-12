@@ -72,6 +72,21 @@ void _start(void) {
 
     report("getpid round trip", best_of(9, 0, 20000));
     report("uptime round trip", best_of(8, 0, 20000));
+    // Same clock read from the shared time page, no trip into the kernel
+    {
+        unsigned long fbest = ~0UL;
+        volatile long sink = 0;
+        for (int b = 0; b < BATCHES; b++) {
+            unsigned long s = rdtsc();
+            for (int i = 0; i < 20000; i++) sink += px_uptime_fast();
+            unsigned long avg = (rdtsc() - s) / 20000;
+            if (avg < fbest) fbest = avg;
+        }
+        report("uptime from shared page", fbest);
+        long a = px_uptime_ms(), f = px_uptime_fast(), c = px_uptime_ms();
+        px_write((f >= a && f <= c) ? "BENCH shared clock agrees with kernel: ok\n"
+                                    : "BENCH shared clock agrees with kernel: FAILED\n");
+    }
     report("bad syscall number", best_of(99, 0, 20000));
     report("write empty string", best_of(1, (long)"", 200));
 

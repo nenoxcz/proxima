@@ -282,6 +282,28 @@ static void free_user_space(uint64_t pml4_phys) {
     pmm_free_page((void*)pml4_phys);
 }
 
+static inline void load_kernel_cr3(struct cpu* c) {
+    __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)kernel_pml4 - HHDM_OFFSET) : "memory");
+    __atomic_store_n(&c->lazy_mm, NULL, __ATOMIC_RELEASE);
+}
+
+// An idle core lets go of a program's page tables once that program ended
+static void drop_lazy_if_dead(struct cpu* c) {
+    process_t* l = (process_t*)c->lazy_mm;
+    if (l && l->state == TASK_DEAD) load_kernel_cr3(c);
+}
+
+// Some core still has p's page tables loaded while idle: ask it to let go
+static int lazy_holder(process_t* p, int self) {
+    for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) {
+        if (__atomic_load_n(&cpus[i].lazy_mm, __ATOMIC_ACQUIRE) == p) {
+            if (i != self) smp_kick(i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Free programs that have ended and that no core is still standing on
 // (boot CPU, proc_lock held)
 static void reap_dead(void) {
@@ -290,7 +312,7 @@ static void reap_dead(void) {
     while (*link) {
         process_t* p = *link;
         if (p->state == TASK_DEAD) {
-            if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) || lazy_holder(p, 0)) {
                 dead_pending = 1;   // try again next tick
             } else {
                 *link = p->all_next;
@@ -448,6 +470,42 @@ static inline void fpu_load(process_t* p) {
     __asm__ volatile("fxrstor64 (%0)" : : "r"(p->fpu) : "memory");
 }
 
+// Lazy FPU (Lazy Hop for the 512-byte SSE/x87 state). A switch no longer
+// saves and loads that state. It sets CR0.TS instead; a program that then
+// touches SSE or x87 traps once (#NM) and only then gets its state loaded.
+// The state is saved when its owner leaves the core, so a program can move
+// to another core freely. The kernel itself never touches SSE
+// (-mgeneral-regs-only), and integer-only programs never pay at all.
+static inline void fpu_leave(struct cpu* c, process_t* p) {
+    if (c->fpu_live == p) {
+        fpu_save(p);
+        c->fpu_live = NULL;
+    }
+}
+
+// Make the next SSE/x87 instruction on this core trap
+static inline void fpu_arm(struct cpu* c) {
+    if (!c->ts_set) {
+        uint64_t cr0;
+        __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+        __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | 8) : "memory");
+        c->ts_set = 1;
+    }
+}
+
+// #NM: the program on this core used SSE/x87 for the first time this turn
+void sched_fpu_trap(void) {
+    struct cpu* c = this_cpu();
+    __asm__ volatile("clts" ::: "memory");
+    c->ts_set = 0;
+    c->fpu_traps++;
+    process_t* p = c->current;
+    if (p && c->fpu_live != p) {
+        fpu_load(p);
+        c->fpu_live = p;
+    }
+}
+
 uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     (void)tick_ms;
     struct cpu* c = this_cpu();
@@ -499,7 +557,7 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
 
     if (cur) {
         cur->rsp = current_rsp;
-        fpu_save(cur);
+        fpu_leave(c, cur);
         c->switch_from = &cur->on_cpu;   // cleared by the stub after the switch
     } else if (next) {
         c->idle_rsp = current_rsp;
@@ -516,8 +574,10 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
         uint64_t top = (uint64_t)next->kernel_stack + KERNEL_STACK_SIZE;
         tss_set_rsp0(top);
         c->syscall_stack = top;
-        fpu_load(next);
-        __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3) : "memory");
+        if (c->fpu_live != next) fpu_arm(c);
+        if (c->lazy_mm == next) c->cr3_kept++;   // its tables are still loaded
+        else __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3) : "memory");
+        __atomic_store_n(&c->lazy_mm, NULL, __ATOMIC_RELEASE);
         pick_timer(c, next, now);
         return next->rsp;
     }
@@ -526,8 +586,14 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     c->current = NULL;
     c->current_pid = 0;
     pick_timer(c, NULL, now);
-    if (!cur) return current_rsp;
-    __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)kernel_pml4 - HHDM_OFFSET) : "memory");
+    if (!cur) { drop_lazy_if_dead(c); return current_rsp; }
+    if (cur->state != TASK_DEAD) {
+        // Keep its page tables loaded: if it is the next to run here (a sleep
+        // ending, say), it comes back with no CR3 reload and a warm TLB
+        __atomic_store_n(&c->lazy_mm, cur, __ATOMIC_RELEASE);
+    } else {
+        load_kernel_cr3(c);
+    }
     return c->idle_rsp;
 }
 
@@ -636,13 +702,10 @@ void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask) {
 }
 
 uint64_t create_process_pml4() {
-    void* page = pmm_alloc_page();
+    void* page = pmm_alloc_zeroed();   // user half (0 - 255) starts empty
     if (!page) return 0;
     
     uint64_t* new_pml4 = (uint64_t*)((uint64_t)page + HHDM_OFFSET);
-    
-    // Clear user space entries (0 - 255)
-    memset(new_pml4, 0, 256 * sizeof(uint64_t));
     
     // Copy kernel space entries (256 - 511) from kernel_pml4
     memcpy(&new_pml4[256], &kernel_pml4[256], 256 * sizeof(uint64_t));

@@ -96,6 +96,11 @@ uint64_t interrupt_handler(struct regs* r) {
         return schedule((uint64_t)r, PIT_TICK_MS);
     }
     
+    if (r->int_no == 7) {          // #NM: lazy FPU, load this program's state
+        sched_fpu_trap();
+        return (uint64_t)r;
+    }
+
     // Exception Handler
     if (r->int_no < 32 && (r->cs & 3)) {
         // A user program faulted: stop just that program
@@ -134,6 +139,12 @@ __asm__(
     "pushq $0\n\t"
     "jmp isr_common_stub\n\t"
     
+    ".global isr7\n\t"
+    "isr7:\n\t"
+    "pushq $0\n\t"
+    "pushq $7\n\t"
+    "jmp isr_common_stub\n\t"
+
     ".global isr8\n\t"
     "isr8:\n\t"
     "pushq $8\n\t"
@@ -225,6 +236,7 @@ __asm__(
 );
 
 extern void isr0();
+extern void isr7();
 extern void isr8();
 extern void isr13();
 extern void isr14();
@@ -250,6 +262,7 @@ void idt_init() {
     }
     
     idt_set_gate(0, (uint64_t)isr0, 0x08, 0x8E);
+    idt_set_gate(7, (uint64_t)isr7, 0x08, 0x8E);
     idt_set_gate(8, (uint64_t)isr8, 0x08, 0x8E);
     idt_set_gate(13, (uint64_t)isr13, 0x08, 0x8E);
     idt_set_gate(14, (uint64_t)isr14, 0x08, 0x8E);

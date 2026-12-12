@@ -153,6 +153,7 @@ void smp_timer_tick(void) {
 
 uint64_t tsc_per_ms = 0;
 uint64_t tsc_boot = 0, tsc_ms_mult = 0;
+uint64_t time_page_phys = 0;
 extern uint64_t timer_ticks;
 
 static inline uint64_t rdtsc_now(void) {
@@ -170,6 +171,14 @@ static void tsc_calibrate(void) {
     tsc_boot = rdtsc_now() - ms * tsc_per_ms;
     __atomic_store_n(&tsc_ms_mult, ~0ULL / tsc_per_ms, __ATOMIC_RELEASE);
     write_serial("[SMP] TSC per ms: "); write_serial_hex(tsc_per_ms); write_serial("\n");
+    // Shared time page: programs read the clock from it with no system call
+    void* tp = pmm_alloc_page();
+    if (tp) {
+        volatile uint64_t* t = (volatile uint64_t*)((uint64_t)tp + HHDM_OFFSET);
+        memset((void*)t, 0, 4096);
+        t[0] = tsc_boot; t[1] = tsc_ms_mult; t[2] = tsc_per_ms;
+        __atomic_store_n(&time_page_phys, (uint64_t)tp, __ATOMIC_RELEASE);
+    }
 }
 
 // Fire this core's timer once, after the given number of TSC cycles
@@ -254,6 +263,8 @@ static void ap_main(uint64_t index) {
     // Idle loop. The scheduler runs programs on this core from the timer
     // interrupt and comes back here when it has nothing to run.
     for (;;) {
+        // Idle Hop: zero spare pages first, one at a time, then sleep
+        if (pmm_prezero_one()) { __asm__ volatile("sti; nop"); continue; }
         __asm__ volatile("sti; hlt");
     }
 }

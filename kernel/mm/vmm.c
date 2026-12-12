@@ -15,11 +15,10 @@ uint64_t* vmm_get_next_level(uint64_t* table, uint64_t index, int allocate) {
     }
     if (!allocate) return NULL;
     
-    void* page = pmm_alloc_page();
+    void* page = pmm_alloc_zeroed();
     if (!page) return NULL;
     
     uint64_t* virt = (uint64_t*)((uint64_t)page + phys_mem_offset);
-    for (int i = 0; i < 512; i++) virt[i] = 0;
     
     table[index] = ((uint64_t)page) | PTE_PRESENT | PTE_WRITE | PTE_USER;
     return virt;

@@ -41,6 +41,21 @@ void _start(void) {
                       : "STORM read and map give the same bytes: FAILED\n");
     }
 
+    // SSE state must survive switches (the kernel saves it only when a
+    // program used it): the same sums with and without yields in between
+    // must match to the last bit, while other copies do their own sums
+    {
+        double seed = 1.0 + (double)px_getpid() * 0.001;
+        volatile double a = seed, b = seed;
+        for (int i = 0; i < 4000; i++) {
+            a = a * 1.0000003 + 0.25 / (i + 1);
+            if (i % 50 == 0) px_yield();
+        }
+        for (int i = 0; i < 4000; i++) b = b * 1.0000003 + 0.25 / (i + 1);
+        px_write(a == b ? "STORM SSE state kept across switches: ok\n"
+                        : "STORM SSE state kept across switches: FAILED\n");
+    }
+
     // Yield as fast as possible: a trip through the scheduler every time
     unsigned long count = 0;
     long t0 = px_uptime_ms();

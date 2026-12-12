@@ -81,6 +81,7 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms);  // timer interrupt
 uint64_t sched_exit_current(uint64_t current_rsp);  // a user fault: drop this program
 void sched_exit(void) __attribute__((noreturn));    // sys_exit
 void sched_sleep(uint32_t ms);                      // sys_sleep
+void sched_fpu_trap(void);                          // #NM: load this program's SSE state
 void sched_yield(void);                             // sys_yield: let others run
 int sched_kill(int pid);
 uint64_t sched_now_ms(void);

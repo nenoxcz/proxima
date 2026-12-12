@@ -7,6 +7,7 @@
 #include "idt.h"
 #include "sched.h"
 #include "fcache.h"
+#include "smp.h"
 
 // --- ELF64 Structures ---
 #define EI_NIDENT 16
@@ -98,11 +99,11 @@ static int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph,
     // Private page: make one, or turn a shared one into a copy of it
     uint8_t* page;
     if (!(*pte & PTE_PRESENT) || (*pte & PTE_SHARED)) {
-        void* phys = pmm_alloc_page();
+        int copy = (*pte & PTE_PRESENT) != 0;
+        void* phys = copy ? pmm_alloc_page() : pmm_alloc_zeroed();
         if (!phys) return 0;
         page = (uint8_t*)((uint64_t)phys + HHDM_OFFSET);
-        if (*pte & PTE_PRESENT) memcpy(page, (void*)((*pte & PTE_ADDR) + HHDM_OFFSET), 4096);
-        else memset(page, 0, 4096);
+        if (copy) memcpy(page, (void*)((*pte & PTE_ADDR) + HHDM_OFFSET), 4096);
         *pte = (uint64_t)phys | PTE_PRESENT | PTE_USER;
     } else {
         page = (uint8_t*)((*pte & PTE_ADDR) + HHDM_OFFSET);
@@ -121,7 +122,14 @@ static int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph,
     return 1;
 }
 
+static inline uint64_t elf_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 process_t* spawn_elf_process(const char* name, const char* ext) {
+    uint64_t t_start = elf_rdtsc();
     uint32_t cluster = 0;
     uint32_t size = 0;
     
@@ -197,13 +205,14 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
 
     // User stack: USER_STACK_PAGES pages below USER_STACK_TOP
     for (int i = 1; i <= USER_STACK_PAGES; i++) {
-        void* sp = pmm_alloc_page();
+        void* sp = pmm_alloc_zeroed();
         if (!sp) return NULL;
-        memset((void*)((uint64_t)sp + HHDM_OFFSET), 0, 4096);
         vmm_map_page(pml4, USER_STACK_TOP - (uint64_t)i * 4096, (uint64_t)sp,
                      PTE_PRESENT | PTE_WRITE | PTE_USER);
     }
     uint64_t user_stack_virt = USER_STACK_TOP - 4096;
+    uint64_t tpp = __atomic_load_n(&time_page_phys, __ATOMIC_ACQUIRE);
+    if (tpp) vmm_map_page(pml4, TIME_PAGE_VIRT, tpp, PTE_PRESENT | PTE_USER | PTE_SHARED);
     uint8_t* elf_buf = NULL;
 
     // Create process control block (PCB)
@@ -246,6 +255,8 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     write_serial(ext);
     write_serial(" at entry point ");
     write_serial_hex(ehdr->e_entry);
+    write_serial(" in cycles ");
+    write_serial_hex(elf_rdtsc() - t_start);
     write_serial("\n");
     
     return proc;
