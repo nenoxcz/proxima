@@ -1,0 +1,13 @@
+# Build outputs (regenerate with build.bat)
+*.o
+*.elf
+*.efi
+proxima.img
+
+# Old image staging folder (not used by make_esp.py)
+image/
+
+# Run artifacts
+serial.log
+screenshot.ppm
+NvVars

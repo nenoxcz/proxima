@@ -1,0 +1,290 @@
+import os
+import uuid
+import zlib
+
+def calculate_crc32(data):
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+def make_dir_entry(name, ext, attr, cluster, size):
+    entry = bytearray(32)
+    # FAT32 short name format
+    entry[0:8] = name.ljust(8).encode('ascii')[:8]
+    entry[8:11] = ext.ljust(3).encode('ascii')[:3]
+    entry[11] = attr
+    # High 16 bits of start cluster
+    entry[20:22] = ((cluster >> 16) & 0xFFFF).to_bytes(2, 'little')
+    # Low 16 bits of start cluster
+    entry[26:28] = (cluster & 0xFFFF).to_bytes(2, 'little')
+    entry[28:32] = size.to_bytes(4, 'little')
+    return entry
+
+def main():
+    print("[make_esp] Creating 64MB GPT disk image with FAT32 ESP (proxima.img)...")
+    sector_size = 512
+    # 64MB disk = 131072 sectors
+    total_sectors = 131072
+    disk = bytearray(total_sectors * sector_size)
+    
+    # --- 1. LBA 0: Protective MBR ---
+    pmbr = bytearray(512)
+    # Partition entry 1 starting at offset 446
+    partition = bytearray(16)
+    partition[0] = 0x00 # Bootable flag (0 for GPT)
+    partition[1] = 0x00 # CHS Start
+    partition[2] = 0x02
+    partition[3] = 0x00
+    partition[4] = 0xEE # GPT Protective Partition Type
+    partition[5] = 0xFF # CHS End
+    partition[6] = 0xFF
+    partition[7] = 0xFF
+    partition[8:12] = (1).to_bytes(4, 'little') # Starting LBA = 1
+    partition[12:16] = (total_sectors - 1).to_bytes(4, 'little') # Size of partition = total - 1
+    pmbr[446:462] = partition
+    pmbr[510] = 0x55
+    pmbr[511] = 0xAA
+    disk[0:512] = pmbr
+    
+    # --- 2. LBA 2-33: GPT Partition Entries ---
+    partition_entries = bytearray(32 * 512) # 32 sectors for 128 entries * 128 bytes
+    
+    # Unique GUIDs for Disk and Partition
+    disk_guid = uuid.uuid4().bytes
+    part_guid = uuid.uuid4().bytes
+    
+    # Partition Entry 0 (EFI System Partition)
+    entry = bytearray(128)
+    # Type GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (リトルエンディアン変換に注意)
+    entry[0:4] = (0xC12A7328).to_bytes(4, 'little')
+    entry[4:6] = (0xF81F).to_bytes(2, 'little')
+    entry[6:8] = (0x11D2).to_bytes(2, 'little')
+    entry[8:10] = b'\xba\x4b'
+    entry[10:16] = b'\x00\xa0\xc9\x3e\xc9\x3b'
+    
+    # Unique Partition GUID
+    entry[16:32] = part_guid
+    
+    # Starting LBA = 2048 (1MB alignment)
+    start_lba = 2048
+    # Ending LBA = total_sectors - 35 (to leave room for Backup GPT headers at the end)
+    end_lba = total_sectors - 35 # 131072 - 35 = 131037
+    entry[32:40] = start_lba.to_bytes(8, 'little')
+    entry[40:48] = end_lba.to_bytes(8, 'little')
+    entry[48:56] = (0).to_bytes(8, 'little') # Attributes
+    
+    # Partition Name: UTF-16LE "EFI System Partition"
+    name = "EFI System Partition".encode('utf-16le')
+    entry[56:56+len(name)] = name
+    
+    partition_entries[0:128] = entry
+    
+    # --- 3. LBA 1: GPT Primary Header ---
+    gpt_header = bytearray(512)
+    gpt_header[0:8] = b'EFI PART' # Signature
+    gpt_header[8:12] = (0x00010000).to_bytes(4, 'little') # Revision 1.0
+    gpt_header[12:16] = (92).to_bytes(4, 'little') # Header size (92 bytes)
+    gpt_header[16:20] = (0).to_bytes(4, 'little') # CRC32 placeholder
+    gpt_header[20:24] = (0).to_bytes(4, 'little') # Reserved
+    gpt_header[24:32] = (1).to_bytes(8, 'little') # Current LBA = 1
+    gpt_header[32:40] = (total_sectors - 1).to_bytes(8, 'little') # Backup LBA = total_sectors - 1 (131071)
+    gpt_header[40:48] = (34).to_bytes(8, 'little') # First usable LBA
+    gpt_header[48:56] = (end_lba).to_bytes(8, 'little') # Last usable LBA
+    gpt_header[56:72] = disk_guid
+    gpt_header[72:80] = (2).to_bytes(8, 'little') # Partition Entry LBA = 2
+    gpt_header[80:84] = (128).to_bytes(4, 'little') # Number of Partition Entries = 128
+    gpt_header[84:88] = (128).to_bytes(4, 'little') # Size of Partition Entry = 128
+    
+    # Calculate Partition Entry CRC32 and write to header
+    pe_crc = calculate_crc32(partition_entries)
+    gpt_header[88:92] = pe_crc.to_bytes(4, 'little')
+    
+    # Calculate Header CRC32 (with CRC field as zero) and write
+    header_crc = calculate_crc32(gpt_header[0:92])
+    gpt_header[16:20] = header_crc.to_bytes(4, 'little')
+    
+    # Copy Primary GPT into disk
+    disk[512:1024] = gpt_header
+    disk[2*512:34*512] = partition_entries
+    
+    # --- 4. Format FAT32 inside Partition (LBA 2048 to 131037) ---
+    # Partition Size = end_lba - start_lba + 1 = 131037 - 2048 + 1 = 128990 sectors
+    partition_sectors = end_lba - start_lba + 1
+    part_offset = start_lba * 512
+    
+    # Boot Sector (Sector 2048)
+    bs = bytearray(512)
+    bs[0:3] = b'\xeb\x58\x90' # JMP instruction
+    bs[3:11] = b'MSDOS5.0'    # OEM Name
+    bs[11:13] = (512).to_bytes(2, 'little') # Bytes per sector
+    bs[13] = 1 # Sectors per cluster (1 sector = 512 bytes clusters for 128k clusters)
+    bs[14:16] = (32).to_bytes(2, 'little') # Reserved sectors = 32
+    bs[16] = 2 # Number of FATs
+    bs[17:19] = (0).to_bytes(2, 'little') # Root entries (0 for FAT32)
+    bs[19:21] = (0).to_bytes(2, 'little') # Total sectors 16 (0 for FAT32)
+    bs[21] = 0xF8 # Media descriptor
+    bs[22:24] = (0).to_bytes(2, 'little') # Sectors per FAT 16 (0 for FAT32)
+    bs[24:26] = (32).to_bytes(2, 'little') # Sectors per track
+    bs[26:28] = (64).to_bytes(2, 'little') # Number of heads
+    bs[28:32] = (start_lba).to_bytes(4, 'little') # Hidden sectors
+    bs[32:36] = (partition_sectors).to_bytes(4, 'little') # Large total sectors
+    
+    # FAT32 specific BPB fields
+    sectors_per_fat32 = 1000 # 1000 sectors per FAT (covering up to 128000 clusters)
+    bs[36:40] = sectors_per_fat32.to_bytes(4, 'little')
+    bs[40:42] = (0).to_bytes(2, 'little') # Ext flags (Mirroring active)
+    bs[42:44] = (0).to_bytes(2, 'little') # FS Version
+    bs[44:48] = (2).to_bytes(4, 'little') # Root cluster = 2
+    bs[48:50] = (1).to_bytes(2, 'little') # FSInfo sector = 1
+    bs[50:52] = (6).to_bytes(2, 'little') # Backup boot sector = 6
+    bs[64] = 0x80 # Physical Drive Number
+    bs[66] = 0x29 # Extended signature
+    bs[67:71] = (0x12345678).to_bytes(4, 'little') # Volume Serial
+    bs[71:82] = b'PROXIMA ESP' # Volume Label
+    bs[82:90] = b'FAT32   ' # FS Type
+    
+    bs[510] = 0x55
+    bs[511] = 0xAA
+    disk[part_offset : part_offset + 512] = bs
+    
+    # FSInfo Sector (Sector 2049)
+    fsinfo = bytearray(512)
+    fsinfo[0:4] = b'RRaA' # Lead signature
+    fsinfo[484:488] = b'rrAa' # Struct signature
+    fsinfo[488:492] = (0xFFFFFFFF).to_bytes(4, 'little') # Free cluster count (unknown)
+    fsinfo[492:496] = (0xFFFFFFFF).to_bytes(4, 'little') # Next free cluster (unknown)
+    fsinfo[508:512] = b'\x00\x00\x55\xaa' # Trail signature
+    disk[part_offset + 512 : part_offset + 1024] = fsinfo
+    
+    # Backup Boot Sector (Sector 2054 = 6) and Backup FSInfo (Sector 2055 = 7)
+    disk[part_offset + 6 * 512 : part_offset + 7 * 512] = bs
+    disk[part_offset + 7 * 512 : part_offset + 8 * 512] = fsinfo
+    
+    # Initialize FAT32 table (1000 sectors * 512 bytes = 512,000 bytes)
+    fat = bytearray(sectors_per_fat32 * 512)
+    fat[0:4] = (0x0FFFFFF8).to_bytes(4, 'little') # Media descriptor
+    fat[4:8] = (0x0FFFFFFF).to_bytes(4, 'little') # Clean shutdown/EOF
+    fat[8:12] = (0x0FFFFFFF).to_bytes(4, 'little') # Root cluster 2 EOF
+    
+    next_cluster = 3
+    
+    # Load files to copy
+    with open("bootloader.efi", "rb") as f:
+        bootloader_data = f.read()
+    with open("limine/BOOTX64.EFI", "rb") as f:
+        limine_data = f.read()
+    with open("limine.conf", "rb") as f:
+        conf_data = f.read()
+    with open("limine.cfg", "rb") as f:
+        cfg_data = f.read()
+    with open("kernel.elf", "rb") as f:
+        kernel_data = f.read()
+    with open("hello.elf", "rb") as f:
+        hello_data = f.read()
+        
+    def allocate_file(data):
+        nonlocal next_cluster
+        size = len(data)
+        cluster_size = 512 # 1 sector per cluster
+        clusters_needed = (size + cluster_size - 1) // cluster_size
+        if clusters_needed == 0:
+            clusters_needed = 1
+            
+        start_cluster = next_cluster
+        for i in range(clusters_needed):
+            curr = next_cluster + i
+            # Data area begins at LBA: start_lba + Reserved(32) + FATs(2 * 1000) = start_lba + 2032
+            # For Cluster curr, offset = start_lba + 2032 + (curr - 2) * sectors_per_cluster
+            offset = start_lba + 2032 + (curr - 2)
+            data_offset = offset * 512
+            chunk = data[i*cluster_size : (i+1)*cluster_size]
+            disk[data_offset : data_offset + len(chunk)] = chunk
+            
+            if i == clusters_needed - 1:
+                fat[curr*4 : curr*4+4] = (0x0FFFFFFF).to_bytes(4, 'little')
+            else:
+                fat[curr*4 : curr*4+4] = (curr + 1).to_bytes(4, 'little')
+                
+        next_cluster += clusters_needed
+        return start_cluster, size
+
+    # Allocate clusters for files
+    print("[make_esp] Allocating space for files in FAT32...")
+    kernel_cluster, kernel_size = allocate_file(kernel_data)
+    conf_cluster, conf_size = allocate_file(conf_data)
+    cfg_cluster, cfg_size = allocate_file(cfg_data)
+    bootloader_cluster, bootloader_size = allocate_file(bootloader_data)
+    limine_cluster, limine_size = allocate_file(limine_data)
+    hello_cluster, hello_size = allocate_file(hello_data)
+    
+    # Create BOOT directory data (Cluster next_cluster)
+    boot_dir_cluster = next_cluster
+    boot_dir_data = bytearray(512)
+    boot_dir_data[0:32] = make_dir_entry(".", "", 0x10, boot_dir_cluster, 0)
+    boot_dir_data[32:64] = make_dir_entry("..", "", 0x10, 0, 0) # will be updated
+    boot_dir_data[64:96] = make_dir_entry("BOOTX64", "EFI", 0x00, bootloader_cluster, bootloader_size)
+    boot_dir_data[96:128] = make_dir_entry("LIMINE", "EFI", 0x00, limine_cluster, limine_size)
+    _, _ = allocate_file(boot_dir_data)
+    
+    # Create EFI directory data (Cluster next_cluster)
+    efi_dir_cluster = next_cluster
+    efi_dir_data = bytearray(512)
+    efi_dir_data[0:32] = make_dir_entry(".", "", 0x10, efi_dir_cluster, 0)
+    efi_dir_data[32:64] = make_dir_entry("..", "", 0x10, 2, 0) # Parent is Root (Cluster 2)
+    efi_dir_data[64:96] = make_dir_entry("BOOT", "", 0x10, boot_dir_cluster, 0)
+    _, _ = allocate_file(efi_dir_data)
+    
+    # Update BOOT directory's parent pointer to point to EFI directory (efi_dir_cluster)
+    boot_dir_offset = (start_lba + 2032 + (boot_dir_cluster - 2)) * 512
+    disk[boot_dir_offset + 32 : boot_dir_offset + 64] = make_dir_entry("..", "", 0x10, efi_dir_cluster, 0)
+    
+    # Create Root Directory data (Cluster 2)
+    root_dir_data = bytearray(512)
+    root_dir_data[0:32] = make_dir_entry("EFI", "", 0x10, efi_dir_cluster, 0)
+    root_dir_data[32:64] = make_dir_entry("KERNEL", "ELF", 0x00, kernel_cluster, kernel_size)
+    root_dir_data[64:96] = make_dir_entry("LIMINE", "CON", 0x00, conf_cluster, conf_size)
+    root_dir_data[96:128] = make_dir_entry("LIMINE", "CFG", 0x00, cfg_cluster, cfg_size)
+    root_dir_data[128:160] = make_dir_entry("HELLO", "ELF", 0x00, hello_cluster, hello_size)
+    
+    root_dir_offset = (start_lba + 2032) * 512
+    disk[root_dir_offset : root_dir_offset + 512] = root_dir_data
+    
+    # Write FAT tables back to disk
+    fat1_offset = part_offset + 32 * 512
+    fat2_offset = part_offset + (32 + sectors_per_fat32) * 512
+    disk[fat1_offset : fat1_offset + len(fat)] = fat
+    disk[fat2_offset : fat2_offset + len(fat)] = fat
+    
+    # --- 5. LBA total_sectors - 33 to total_sectors - 1: GPT Backup Structures ---
+    backup_entries_offset = (total_sectors - 33) * 512
+    disk[backup_entries_offset : backup_entries_offset + 32*512] = partition_entries
+    
+    # Backup Header (LBA total_sectors - 1)
+    backup_header = bytearray(512)
+    backup_header[0:8] = b'EFI PART'
+    backup_header[8:12] = (0x00010000).to_bytes(4, 'little')
+    backup_header[12:16] = (92).to_bytes(4, 'little')
+    backup_header[16:20] = (0).to_bytes(4, 'little') # CRC32 placeholder
+    backup_header[20:24] = (0).to_bytes(4, 'little')
+    backup_header[24:32] = (total_sectors - 1).to_bytes(8, 'little') # Current LBA = backup LBA
+    backup_header[32:40] = (1).to_bytes(8, 'little') # Backup LBA = primary LBA (1)
+    backup_header[40:48] = (34).to_bytes(8, 'little') # First usable LBA
+    backup_header[48:56] = (end_lba).to_bytes(8, 'little') # Last usable LBA
+    backup_header[56:72] = disk_guid
+    backup_header[72:80] = (total_sectors - 33).to_bytes(8, 'little') # Partition Entry LBA = backup entries LBA
+    backup_header[80:84] = (128).to_bytes(4, 'little')
+    backup_header[84:88] = (128).to_bytes(4, 'little')
+    backup_header[88:92] = pe_crc.to_bytes(4, 'little') # Partition Entry CRC is the same
+    
+    # Calculate Backup Header CRC
+    b_header_crc = calculate_crc32(backup_header[0:92])
+    backup_header[16:20] = b_header_crc.to_bytes(4, 'little')
+    disk[(total_sectors - 1) * 512 : ] = backup_header
+    
+    # Write image
+    print("[make_esp] Writing to proxima.img...")
+    with open("proxima.img", "wb") as f:
+        f.write(disk)
+        
+    print("[make_esp] Disk image build complete.")
+
+if __name__ == "__main__":
+    main()
