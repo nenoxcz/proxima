@@ -1,4 +1,6 @@
-# Build outputs (regenerate with build.bat)
+# Build outputs (regenerate with make or build.bat)
+build/
+*.d
 *.o
 *.elf
 *.efi

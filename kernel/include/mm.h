@@ -1,0 +1,36 @@
+#ifndef PROXIMA_MM_H
+#define PROXIMA_MM_H
+#include <stdint.h>
+#include <stddef.h>
+#include "limine.h"
+
+#define PAGE_SIZE 4096
+#define BOOTLOADER_OFFSET 0xffffffff80000000ULL
+#define HHDM_OFFSET       0xffff800000000000ULL
+
+#define PTE_PRESENT (1ULL << 0)
+#define PTE_WRITE   (1ULL << 1)
+#define PTE_USER    (1ULL << 2)
+#define PTE_HUGE    (1ULL << 7)
+
+// Physical memory manager (mm/pmm.c)
+extern uint64_t phys_mem_offset;
+void pmm_init(struct limine_memmap_response* response);
+void* pmm_alloc_page(void);
+void pmm_free_page(void* addr);
+void pmm_rebase_bitmap(uint64_t old_offset, uint64_t new_offset);
+size_t pmm_total_page_count(void);
+size_t pmm_free_page_count(void);
+
+// Virtual memory manager (mm/vmm.c)
+extern uint64_t* volatile kernel_pml4;
+uint64_t* vmm_get_next_level(uint64_t* table, uint64_t index, int allocate);
+void vmm_map_page(uint64_t* pml4, uint64_t virt, uint64_t phys, uint64_t flags);
+void vmm_init(void);
+
+// Kernel heap (mm/heap.c)
+void kheap_init(void);
+void* kmalloc(size_t size);
+void kfree(void* ptr);
+
+#endif

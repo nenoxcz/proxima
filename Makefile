@@ -1,0 +1,69 @@
+# Proxima OS V2 build (Linux / macOS / WSL)
+# Needs: clang, ld.lld, python3; qemu-system-x86_64 for `make run`.
+
+ifeq ($(origin CC),default)
+CC      := clang
+endif
+ifeq ($(origin LD),default)
+LD      := ld.lld
+endif
+PYTHON  ?= python3
+QEMU    ?= qemu-system-x86_64
+
+BUILD   := build
+
+KERNEL_SRCS := $(shell find kernel -name '*.c' | sort)
+KERNEL_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(KERNEL_SRCS))
+
+KERNEL_CFLAGS := -target x86_64-none-elf -ffreestanding -mcmodel=kernel \
+                 -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra \
+                 -Ikernel/include -MMD -MP
+
+BOOT_CFLAGS := -target x86_64-unknown-windows-coff -nostdlib -fuse-ld=lld \
+               -Wl,-entry:efi_main -Wl,-subsystem:efi_application -Wl,/opt:ref \
+               -O2 -flto -mno-sse -mno-avx
+
+USER_CFLAGS := -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra
+
+.PHONY: all image run run-headless clean
+
+all: image
+
+bootloader.efi: boot/bootloader.c
+	$(CC) $(BOOT_CFLAGS) $< -o $@
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel.elf: $(KERNEL_OBJS) linker.ld
+	$(LD) -T linker.ld -o $@ $(KERNEL_OBJS)
+
+$(BUILD)/user/hello.o: user/hello.c
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+hello.elf: $(BUILD)/user/hello.o
+	$(LD) -Ttext 0x400000 -o $@ $<
+
+limine/BOOTX64.EFI:
+	@echo "limine/BOOTX64.EFI is missing. Run: git submodule update --init" && exit 1
+
+proxima.img: bootloader.efi kernel.elf hello.elf limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
+	$(PYTHON) tools/make_esp.py
+
+image: proxima.img
+
+QEMU_FLAGS := -M q35 -m 512M -drive if=pflash,format=raw,readonly=on,file=ovmf.fd \
+              -drive file=proxima.img,format=raw
+
+run: proxima.img
+	$(QEMU) $(QEMU_FLAGS) -serial stdio -vga std
+
+run-headless: proxima.img
+	$(QEMU) $(QEMU_FLAGS) -serial stdio -display none
+
+clean:
+	rm -rf $(BUILD) bootloader.efi kernel.elf hello.elf proxima.img
+
+-include $(KERNEL_OBJS:.o=.d)

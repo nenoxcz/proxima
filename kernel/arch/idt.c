@@ -1,0 +1,184 @@
+#include <stdint.h>
+#include "io.h"
+#include "serial.h"
+#include "idt.h"
+#include "mouse.h"
+#include "gui.h"
+#include "sched.h"
+
+// --- IDT (Interrupt Descriptor Table) & PIC ---
+struct idt_entry {
+    uint16_t offset_low;
+    uint16_t selector;
+    uint8_t  ist;
+    uint8_t  attributes;
+    uint16_t offset_middle;
+    uint32_t offset_high;
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct idt_ptr {
+    uint16_t limit;
+    uint64_t base;
+} __attribute__((packed));
+
+static struct idt_entry idt[256];
+static struct idt_ptr ip;
+
+void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
+    idt[num].offset_low = (base & 0xFFFF);
+    idt[num].offset_middle = (base >> 16) & 0xFFFF;
+    idt[num].offset_high = (base >> 32) & 0xFFFFFFFF;
+    idt[num].selector = sel;
+    idt[num].ist = 0;
+    idt[num].attributes = flags;
+    idt[num].reserved = 0;
+}
+
+
+uint64_t timer_ticks = 0;
+
+uint64_t interrupt_handler(struct regs* r) {
+    if (r->int_no == 44) {
+        uint8_t status = inb(0x64);
+        if ((status & 0x20) == 0x20) {
+            uint8_t mouse_data = inb(0x60);
+            mouse_handler_byte(mouse_data);
+        }
+        outb(0xA0, 0x20); // Slave PIC EOI
+        outb(0x20, 0x20); // Master PIC EOI
+        return (uint64_t)r;
+    }
+    
+    if (r->int_no == 32) {
+        timer_ticks++;
+        write_serial("[Timer] Tick!\n");
+        outb(0x20, 0x20); // Master PIC EOI
+        
+        if (timer_ticks % 18 == 0) {
+            graphics_compose();
+        }
+        
+        if (timer_ticks % 5 == 0) {
+            return schedule((uint64_t)r);
+        }
+        return (uint64_t)r;
+    }
+    
+    // Exception Handler
+    if (r->int_no < 32) {
+        write_serial("[INT] Exception occurred. System halted.\n");
+        write_serial("Vector: "); write_serial_hex(r->int_no); write_serial("\n");
+        write_serial("RIP:    "); write_serial_hex(r->rip);    write_serial("\n");
+        write_serial("CS:     "); write_serial_hex(r->cs);     write_serial("\n");
+        write_serial("RSP:    "); write_serial_hex(r->rsp);    write_serial("\n");
+        write_serial("RFLAGS: "); write_serial_hex(r->rflags); write_serial("\n");
+        write_serial("RAX:    "); write_serial_hex(r->rax);    write_serial("\n");
+        write_serial("RBX:    "); write_serial_hex(r->rbx);    write_serial("\n");
+        write_serial("RCX:    "); write_serial_hex(r->rcx);    write_serial("\n");
+        write_serial("RDX:    "); write_serial_hex(r->rdx);    write_serial("\n");
+        write_serial("RBP:    "); write_serial_hex(r->rbp);    write_serial("\n");
+        write_serial("RSI:    "); write_serial_hex(r->rsi);    write_serial("\n");
+        write_serial("RDI:    "); write_serial_hex(r->rdi);    write_serial("\n");
+        write_serial("ERR:    "); write_serial_hex(r->err_code); write_serial("\n");
+        for (;;) {
+            __asm__ volatile("hlt");
+        }
+    }
+    return (uint64_t)r;
+}
+
+// ISR Assembly Hooks (Vector definitions mapped to common handler stub)
+__asm__(
+    ".global isr0\n\t"
+    "isr0:\n\t"
+    "pushq $0\n\t"
+    "pushq $0\n\t"
+    "jmp isr_common_stub\n\t"
+    
+    ".global isr8\n\t"
+    "isr8:\n\t"
+    "pushq $8\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr13\n\t"
+    "isr13:\n\t"
+    "pushq $13\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr14\n\t"
+    "isr14:\n\t"
+    "pushq $14\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr32\n\t"
+    "isr32:\n\t"
+    "pushq $0\n\t"
+    "pushq $32\n\t"
+    "jmp isr_common_stub\n\t"
+    
+    ".global isr44\n\t"
+    "isr44:\n\t"
+    "pushq $0\n\t"
+    "pushq $44\n\t"
+    "jmp isr_common_stub\n\t"
+    
+    "isr_common_stub:\n\t"
+    "pushq %r15; pushq %r14; pushq %r13; pushq %r12\n\t"
+    "pushq %r11; pushq %r10; pushq %r9; pushq %r8\n\t"
+    "pushq %rdi; pushq %rsi; pushq %rbp; pushq %rdx\n\t"
+    "pushq %rcx; pushq %rbx; pushq %rax\n\t"
+    "movq %rsp, %rdi\n\t"
+    "call interrupt_handler\n\t"
+    "movq %rax, %rsp\n\t"
+    "popq %rax; popq %rbx; popq %rcx; popq %rdx\n\t"
+    "popq %rbp; popq %rsi; popq %rdi; popq %r8\n\t"
+    "popq %r9; popq %r10; popq %r11; popq %r12\n\t"
+    "popq %r13; popq %r14; popq %r15\n\t"
+    "addq $16, %rsp\n\t"
+    "iretq\n\t"
+);
+
+extern void isr0();
+extern void isr8();
+extern void isr13();
+extern void isr14();
+extern void isr32();
+extern void isr44();
+
+void idt_init() {
+    ip.limit = (sizeof(struct idt_entry) * 256) - 1;
+    ip.base = (uint64_t)&idt;
+    
+    for (int i = 0; i < 256; i++) {
+        idt_set_gate(i, 0, 0, 0);
+    }
+    
+    idt_set_gate(0, (uint64_t)isr0, 0x08, 0x8E);
+    idt_set_gate(8, (uint64_t)isr8, 0x08, 0x8E);
+    idt_set_gate(13, (uint64_t)isr13, 0x08, 0x8E);
+    idt_set_gate(14, (uint64_t)isr14, 0x08, 0x8E);
+    idt_set_gate(32, (uint64_t)isr32, 0x08, 0x8E);
+    idt_set_gate(44, (uint64_t)isr44, 0x08, 0x8E);
+    
+    // Remap PIC offsets
+    outb(0x20, 0x11);
+    outb(0xA0, 0x11);
+    outb(0x21, 0x20); // Master vector 32 (IRQ 0-7)
+    outb(0xA1, 0x28); // Slave vector 40 (IRQ 8-15)
+    outb(0x21, 0x04);
+    outb(0xA1, 0x02);
+    outb(0x21, 0x01);
+    outb(0xA1, 0x01);
+    
+    // Mask all interrupts except Master PIC IRQ0 (Timer), IRQ2 (Cascade to Slave), and Slave PIC IRQ12 (Mouse)
+    // Master PIC: ~(1 | 4) = ~5 = 0xFA
+    outb(0x21, 0xFA);
+    // Slave PIC: ~(0x10) = ~16 = 0xEF
+    outb(0xA1, 0xEF);
+    
+    __asm__ volatile("lidt (%0)" : : "r"(&ip));
+    write_serial("[IDT] IDT populated with vectors.\n");
+}
+
+// --- MSR Helper Functions ---
