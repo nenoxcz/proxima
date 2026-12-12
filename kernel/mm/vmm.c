@@ -61,6 +61,7 @@ void vmm_init() {
     }
     
     // 4. Map the GOP framebuffer base
+    uint64_t fb_hhdm = 0;
     if (fb) {
         uint64_t fb_virt = (uint64_t)fb->address;
         uint64_t fb_phys = 0;
@@ -75,6 +76,13 @@ void vmm_init() {
         for (uint64_t offset = 0; offset < fb_size; offset += 0x200000) {
             vmm_map_page(kernel_pml4, fb_virt + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
         }
+        // Also map it in the higher half. Process page tables only share the
+        // kernel half (PML4 entries 256-511), so drawing from a timer or
+        // keyboard interrupt while a user task's CR3 is loaded needs this.
+        for (uint64_t offset = 0; offset < fb_size; offset += 0x200000) {
+            vmm_map_page(kernel_pml4, HHDM_OFFSET + fb_phys + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+        }
+        fb_hhdm = HHDM_OFFSET + fb_phys;
     }
     
     // Swap CR3 to new page table
@@ -84,6 +92,9 @@ void vmm_init() {
     phys_mem_offset = HHDM_OFFSET;
     pmm_rebase_bitmap(BOOTLOADER_OFFSET, HHDM_OFFSET);
     kernel_pml4 = (uint64_t*)((uint64_t)kernel_pml4 - BOOTLOADER_OFFSET + HHDM_OFFSET);
+    if (fb_hhdm) {
+        fb->address = (void*)fb_hhdm;
+    }
     
     write_serial("[VMM] Page tables swapped successfully and HHDM mapped.\n");
 }

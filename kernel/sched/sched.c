@@ -46,13 +46,10 @@ uint64_t schedule(uint64_t current_rsp) {
     write_serial("\n");
 
     if (ready_queue == NULL) {
-        if (current_process != NULL && current_process->state != TASK_RUNNING && current_process->state != TASK_READY) {
-            write_serial("[Sched] All tasks finished. Halting CPU.\n");
-            printk("\n[Kernel] All processes exited. Halting CPU.\n");
-            for (;;) {
-                __asm__ volatile("hlt");
-            }
-        }
+        // Nothing else to run. If the current task has exited, we stay on its
+        // kernel stack inside sys_exit's sti/hlt loop, which acts as the idle
+        // loop: interrupts (keyboard, mouse, timer) keep working and new tasks
+        // started from the terminal get picked up on the next tick.
         return current_rsp;
     }
     
