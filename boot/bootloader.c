@@ -275,6 +275,31 @@ typedef struct {
     void* ConfigurationTable;
 } EFI_SYSTEM_TABLE;
 
+typedef struct {
+    EFI_GUID VendorGuid;
+    void* VendorTable;
+} EFI_CONFIGURATION_TABLE;
+
+static int guid_eq(const EFI_GUID* a, const EFI_GUID* b) {
+    const UINT8* x = (const UINT8*)a;
+    const UINT8* y = (const UINT8*)b;
+    for (int i = 0; i < 16; i++) if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+// ACPI 2.0 RSDP if the firmware has one, else ACPI 1.0
+static UINT64 find_acpi_rsdp(EFI_SYSTEM_TABLE* st) {
+    EFI_GUID acpi20 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
+    EFI_GUID acpi10 = { 0xeb9d2d30, 0x2d88, 0x11d3, { 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } };
+    EFI_CONFIGURATION_TABLE* tables = (EFI_CONFIGURATION_TABLE*)st->ConfigurationTable;
+    UINT64 found = 0;
+    for (UINTN i = 0; i < st->NumberOfTableEntries; i++) {
+        if (guid_eq(&tables[i].VendorGuid, &acpi20)) return (UINT64)tables[i].VendorTable;
+        if (guid_eq(&tables[i].VendorGuid, &acpi10)) found = (UINT64)tables[i].VendorTable;
+    }
+    return found;
+}
+
 typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
 typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
 
@@ -935,6 +960,29 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                     }
                                 }
                                 
+                                // RSDP request: hand the kernel the ACPI root table from the UEFI configuration table
+                                UINT64 rsdp_req_sig[4] = {
+                                    0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+                                    0xc5e77b6b397e7b43, 0x27637845accdcf3c
+                                };
+                                UINT8* rsdp_req_ptr = find_signature((void*)min_paddr, (void*)max_paddr, rsdp_req_sig, 32);
+                                if (rsdp_req_ptr != 0) {
+                                    UINT64 rsdp_phys = find_acpi_rsdp(SystemTable);
+                                    UINT64* rsdp_resp = 0;
+                                    SystemTable->BootServices->AllocatePool(2, 16, (void**)&rsdp_resp);
+                                    if (rsdp_phys != 0 && rsdp_resp != 0) {
+                                        rsdp_resp[0] = 0;          // revision
+                                        rsdp_resp[1] = rsdp_phys;  // physical address
+                                        UINT64* response_field = (UINT64*)(rsdp_req_ptr + 40);
+                                        *response_field = (UINT64)rsdp_resp + 0xffffffff80000000;
+                                        print_serial("[BL] Limine RSDP response set up: ");
+                                        print_hex(rsdp_phys);
+                                        print_serial("\n");
+                                    } else {
+                                        print_serial("[BL] No ACPI RSDP in the configuration table\n");
+                                    }
+                                }
+
                                 // Set up page tables
                                 UINT64* pml4 = 0;
                                 UINT64* pdpt = 0;
