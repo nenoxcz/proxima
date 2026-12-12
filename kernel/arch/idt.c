@@ -57,7 +57,17 @@ uint64_t interrupt_handler(struct regs* r) {
     if (r->int_no == LAPIC_TIMER_VECTOR) {
         smp_timer_tick();
         lapic_eoi();
-        return schedule((uint64_t)r, 1000 / SMP_TIMER_HZ);
+        return schedule((uint64_t)r, smp_timer_period_ms(this_cpu()));
+    }
+
+    if (r->int_no == LAPIC_RESCHED_VECTOR) {   // another core woke us
+        this_cpu()->ticks++;                   // counted with timer ticks in irq/s
+        lapic_eoi();
+        return schedule((uint64_t)r, 0);
+    }
+
+    if (r->int_no == SCHED_YIELD_VECTOR) {     // kernel code gave up the core
+        return schedule((uint64_t)r, 0);
     }
 
     if (r->int_no == LAPIC_SPURIOUS_VECTOR) {
@@ -163,6 +173,18 @@ __asm__(
     "pushq $240\n\t"
     "jmp isr_common_stub\n\t"
 
+    ".global isr241\n\t"
+    "isr241:\n\t"
+    "pushq $0\n\t"
+    "pushq $241\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr242\n\t"
+    "isr242:\n\t"
+    "pushq $0\n\t"
+    "pushq $242\n\t"
+    "jmp isr_common_stub\n\t"
+
     ".global isr255\n\t"
     "isr255:\n\t"
     "pushq $0\n\t"
@@ -209,6 +231,8 @@ extern void isr14();
 extern void isr32();
 extern void isr33();
 extern void isr240();
+extern void isr241();
+extern void isr242();
 extern void isr255();
 extern void isr44();
 
@@ -232,6 +256,8 @@ void idt_init() {
     idt_set_gate(32, (uint64_t)isr32, 0x08, 0x8E);
     idt_set_gate(33, (uint64_t)isr33, 0x08, 0x8E);
     idt_set_gate(LAPIC_TIMER_VECTOR, (uint64_t)isr240, 0x08, 0x8E);
+    idt_set_gate(LAPIC_RESCHED_VECTOR, (uint64_t)isr241, 0x08, 0x8E);
+    idt_set_gate(SCHED_YIELD_VECTOR, (uint64_t)isr242, 0x08, 0x8E);
     idt_set_gate(LAPIC_SPURIOUS_VECTOR, (uint64_t)isr255, 0x08, 0x8E);
     idt_set_gate(44, (uint64_t)isr44, 0x08, 0x8E);
     

@@ -10,7 +10,20 @@
 #include "syscall.h"
 #include "cpu.h"
 #include "terminal.h"
+#include "smp.h"
 
+
+// --- Rabbit Gate --------------------------------------------------------
+// Every trip from a program into the kernel passes here: one table lookup
+// picks the handler, and every pointer a program hands in is checked
+// against its own page tables before the kernel touches it.
+//
+// The cheapest calls never leave this assembly: getpid, getcpu and
+// uptime_ms are answered straight from this CPU's data (GS) without
+// switching stacks or saving registers.
+
+#define STR_(x) #x
+#define STR(x) STR_(x)
 
 // --- Syscall entry/exit ---
 // Per CPU: swapgs makes GS point at this CPU's struct cpu, which holds the
@@ -21,6 +34,12 @@ __asm__(
     ".global syscall_entry\n\t"
     "syscall_entry:\n\t"
     "swapgs\n\t"
+    "cmpq $" STR(SYS_GETPID) ", %rax\n\t"
+    "je 2f\n\t"
+    "cmpq $" STR(SYS_GETCPU) ", %rax\n\t"
+    "je 3f\n\t"
+    "cmpq $" STR(SYS_UPTIME_MS) ", %rax\n\t"
+    "je 4f\n\t"
     "movq %rsp, %gs:16\n\t"
     "movq %gs:8, %rsp\n\t"
     
@@ -55,160 +74,256 @@ __asm__(
     "swapgs\n\t"
     "popq %rsp\n\t"                    // Restore User RSP
     "sysretq\n\t"
+
+    // Fast paths: still on the user stack with interrupts off, so only
+    // RAX (and RDX, saved in the scratch slot) may change.
+    "2:\n\t"                           // getpid
+    "movslq %gs:" STR(CPU_OFF_CURRENT_PID) ", %rax\n\t"
+    "swapgs\n\t"
+    "sysretq\n\t"
+    "3:\n\t"                           // getcpu
+    "movslq %gs:" STR(CPU_OFF_INDEX) ", %rax\n\t"
+    "swapgs\n\t"
+    "sysretq\n\t"
+    "4:\n\t"                           // uptime_ms = timer_ticks * 54925 / 1000
+    "movq %rdx, %gs:16\n\t"
+    "movq timer_ticks(%rip), %rax\n\t"
+    "imulq $54925, %rax, %rax\n\t"
+    "shrq $3, %rax\n\t"
+    "movabsq $0x20C49BA5E353F7CF, %rdx\n\t"
+    "mulq %rdx\n\t"
+    "movq %rdx, %rax\n\t"
+    "shrq $4, %rax\n\t"
+    "movq %gs:16, %rdx\n\t"
+    "swapgs\n\t"
+    "sysretq\n\t"
 );
 
-void syscall_handler(struct regs* r) {
-    uint64_t syscall_num = r->rax;
-    
-    if (syscall_num == 1) { // sys_write(const char* str)
-        // Copy at most 255 chars; the terminal is drawn by core 0, so the
-        // text is queued for it instead of drawn from this core.
-        const char* str = (const char*)r->rdi;
-        char line[256];
-        int n = 0;
-        while (str && n < 255 && str[n]) { line[n] = str[n]; n++; }
-        line[n] = 0;
-        write_serial("[Syscall] sys_write: ");
+// Program output also goes to the serial port when this is on (slow: the
+// port is written one byte at a time). The terminal's `serial` command
+// flips it.
+volatile int syscall_serial_echo = 0;
+
+// --- Checking user pointers ---
+// A program may only hand the kernel addresses that are below the kernel
+// half and mapped in its own page tables with the user bit (and the write
+// bit when the kernel will write there).
+
+#define USER_TOP 0x0000800000000000ULL
+
+static int user_page_ok(uint64_t* pml4, uint64_t va, int write) {
+    uint64_t need = PTE_PRESENT | PTE_USER | (write ? PTE_WRITE : 0);
+    uint64_t* t = pml4;
+    for (int level = 3; level >= 0; level--) {
+        uint64_t e = t[(va >> (12 + 9 * level)) & 0x1FF];
+        if ((e & need) != need) return 0;
+        if (level == 0 || ((e & PTE_HUGE) && level <= 2)) return 1;
+        t = (uint64_t*)((e & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
+    }
+    return 1;
+}
+
+static inline uint64_t* user_pml4(void) {
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    return (uint64_t*)((cr3 & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
+}
+
+// 1 when [addr, addr+len) is all usable by the program
+int user_range_ok(uint64_t addr, uint64_t len, int write) {
+    if (addr == 0) return 0;
+    if (len == 0) return 1;
+    uint64_t end = addr + len;
+    if (end < addr || end > USER_TOP) return 0;
+    uint64_t* pml4 = user_pml4();
+    for (uint64_t va = addr & ~0xFFFULL; va < end; va += PAGE_SIZE) {
+        if (!user_page_ok(pml4, va, write)) return 0;
+    }
+    return 1;
+}
+
+// Copy a NUL-terminated string from the program, checking each page as the
+// copy reaches it. Returns its length, or -1 for a bad pointer. The copy
+// is cut at max-1 chars and always terminated.
+static long copy_user_string(char* dst, const char* src, long max) {
+    uint64_t a = (uint64_t)src;
+    if (a == 0 || a >= USER_TOP) return -1;
+    uint64_t* pml4 = user_pml4();
+    uint64_t checked_page = 1;   // not a page address
+    long n = 0;
+    while (n < max - 1) {
+        uint64_t va = a + (uint64_t)n;
+        if (va >= USER_TOP) return -1;
+        if ((va & ~0xFFFULL) != checked_page) {
+            if (!user_page_ok(pml4, va, 0)) return -1;
+            checked_page = va & ~0xFFFULL;
+        }
+        char ch = src[n];
+        if (!ch) break;
+        dst[n++] = ch;
+    }
+    dst[n] = 0;
+    return n;
+}
+
+// --- System calls ---
+
+static void sys_write(struct regs* r) {
+    // The terminal is drawn by core 0, so the text is queued for it instead
+    // of drawn from this core.
+    char line[256];
+    if (copy_user_string(line, (const char*)r->rdi, sizeof line) < 0) {
+        r->rax = (uint64_t)-1;
+        return;
+    }
+    if (syscall_serial_echo) {
         write_serial(line);
-        write_serial("\n");
-        terminal_post(line);
+    }
+    if (line[0]) terminal_post(line);
+    r->rax = 0;
+}
+
+static void sys_exit(struct regs* r) {
+    (void)r;
+    sched_exit();
+}
+
+static void sys_sleep(struct regs* r) {
+    uint64_t ms = r->rdi;
+    if (ms > 600000) ms = 600000;
+    sched_sleep((uint32_t)ms);
+    r->rax = 0;
+}
+
+// Only reached when the assembly fast path is skipped (it never is today),
+// kept so the table stays complete.
+static void sys_getcpu(struct regs* r) { r->rax = (uint64_t)this_cpu()->index; }
+static void sys_uptime_ms(struct regs* r) { r->rax = sched_now_ms(); }
+static void sys_getpid(struct regs* r) {
+    r->rax = current_process ? (uint64_t)current_process->id : 0;
+}
+
+static void sys_open(struct regs* r) {
+    char buf[64];
+    if (!current_process || copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0) {
+        r->rax = (uint64_t)-1;
+        return;
+    }
+    const char* path = buf;
+    while (*path == '/' || *path == '\\') path++;
+
+    char name[9] = {0};
+    char ext[4] = {0};
+    int idx = 0;
+    while (*path && *path != '.' && idx < 8) {
+        name[idx++] = *path++;
+    }
+    while (*path && *path != '.') path++;
+    if (*path == '.') {
+        path++;
+        idx = 0;
+        while (*path && idx < 3) {
+            ext[idx++] = *path++;
+        }
+    }
+
+    uint32_t cluster = 0;
+    uint32_t size = 0;
+    if (!fat32_find_file(name, ext, &cluster, &size)) {
+        r->rax = (uint64_t)-1;
+        return;
+    }
+
+    int fd = -1;
+    for (int i = 0; i < MAX_FD; i++) {
+        if (!current_process->fds[i].is_open) {
+            fd = i;
+            break;
+        }
+    }
+    if (fd == -1) {
+        r->rax = (uint64_t)-1;
+        return;
+    }
+
+    current_process->fds[fd].start_cluster = cluster;
+    current_process->fds[fd].size = size;
+    current_process->fds[fd].offset = 0;
+    current_process->fds[fd].is_open = 1;
+    r->rax = (uint64_t)fd;
+}
+
+static void sys_read(struct regs* r) {
+    int fd = (int)r->rdi;
+    uint64_t buf = r->rsi;
+    uint64_t count = r->rdx;
+
+    if (!current_process || fd < 0 || fd >= MAX_FD || !current_process->fds[fd].is_open) {
+        r->rax = (uint64_t)-1;
+        return;
+    }
+
+    file_t* f = &current_process->fds[fd];
+    if (f->offset >= f->size) {
         r->rax = 0;
+        return;
     }
-    else if (syscall_num == 2) { // sys_exit
-        write_serial("[Syscall] sys_exit: program exited cleanly.\n");
-        sched_exit();
+
+    uint32_t to_read = count > f->size - f->offset ? f->size - f->offset : (uint32_t)count;
+    if (!user_range_ok(buf, to_read, 1)) {
+        r->rax = (uint64_t)-1;
+        return;
     }
-    else if (syscall_num == 6) { // sys_sleep(uint64_t ms)
-        uint64_t ms = r->rdi;
-        if (ms > 600000) ms = 600000;
-        sched_sleep((uint32_t)ms);
-        r->rax = 0;
+
+    // TODO(Zero-copy Hop): reads the whole file each call; a page cache
+    // will hand back only the clusters asked for.
+    uint8_t* temp = (uint8_t*)kmalloc(f->size);
+    if (!temp) {
+        r->rax = (uint64_t)-1;
+        return;
     }
-    else if (syscall_num == 7) { // sys_getcpu: core this program runs on
-        r->rax = (uint64_t)this_cpu()->index;
-    }
-    else if (syscall_num == 8) { // sys_uptime_ms
-        r->rax = sched_now_ms();
-    }
-    else if (syscall_num == 9) { // sys_getpid
-        r->rax = current_process ? (uint64_t)current_process->id : 0;
-    }
-    else if (syscall_num == 3) { // sys_open(const char* path)
-        const char* path = (const char*)r->rdi;
-        if (!path || !current_process) {
-            r->rax = -1;
-            return;
-        }
-        while (*path == '/' || *path == '\\') path++;
-        
-        char name[9] = {0};
-        char ext[4] = {0};
-        int idx = 0;
-        while (*path && *path != '.' && idx < 8) {
-            name[idx++] = *path++;
-        }
-        while (*path && *path != '.') path++;
-        if (*path == '.') {
-            path++;
-            idx = 0;
-            while (*path && idx < 3) {
-                ext[idx++] = *path++;
-            }
-        }
-        
-        uint32_t cluster = 0;
-        uint32_t size = 0;
-        if (!fat32_find_file(name, ext, &cluster, &size)) {
-            r->rax = -1;
-            return;
-        }
-        
-        // Find empty fd slot
-        int fd = -1;
-        for (int i = 0; i < MAX_FD; i++) {
-            if (!current_process->fds[i].is_open) {
-                fd = i;
-                break;
-            }
-        }
-        
-        if (fd == -1) {
-            r->rax = -1;
-            return;
-        }
-        
-        current_process->fds[fd].start_cluster = cluster;
-        current_process->fds[fd].size = size;
-        current_process->fds[fd].offset = 0;
-        current_process->fds[fd].is_open = 1;
-        
-        r->rax = fd;
-        write_serial("[Syscall] sys_open: opened fd ");
-        write_serial_hex(fd);
-        write_serial("\n");
-    }
-    else if (syscall_num == 4) { // sys_read(int fd, void* buf, size_t count)
-        int fd = (int)r->rdi;
-        void* buf = (void*)r->rsi;
-        size_t count = (size_t)r->rdx;
-        
-        if (!current_process || fd < 0 || fd >= MAX_FD || !current_process->fds[fd].is_open || !buf) {
-            r->rax = -1;
-            return;
-        }
-        
-        file_t* f = &current_process->fds[fd];
-        if (f->offset >= f->size) {
-            r->rax = 0;
-            return;
-        }
-        
-        uint32_t to_read = count;
-        if (f->offset + to_read > f->size) {
-            to_read = f->size - f->offset;
-        }
-        
-        uint8_t* temp = (uint8_t*)kmalloc(f->size);
-        if (!temp) {
-            r->rax = -1;
-            return;
-        }
-        
-        uint32_t read_bytes = fat32_read_file(f->start_cluster, f->size, temp);
-        if (read_bytes != f->size) {
-            kfree(temp);
-            r->rax = -1;
-            return;
-        }
-        
-        memcpy(buf, temp + f->offset, to_read);
-        
-        f->offset += to_read;
+    uint32_t read_bytes = fat32_read_file(f->start_cluster, f->size, temp);
+    if (read_bytes != f->size) {
         kfree(temp);
-        r->rax = to_read;
-        
-        write_serial("[Syscall] sys_read: read ");
-        write_serial_hex(to_read);
-        write_serial(" bytes from fd ");
-        write_serial_hex(fd);
-        write_serial("\n");
+        r->rax = (uint64_t)-1;
+        return;
     }
-    else if (syscall_num == 5) { // sys_close(int fd)
-        int fd = (int)r->rdi;
-        if (!current_process || fd < 0 || fd >= MAX_FD || !current_process->fds[fd].is_open) {
-            r->rax = -1;
-            return;
-        }
-        
-        current_process->fds[fd].is_open = 0;
-        r->rax = 0;
-        write_serial("[Syscall] sys_close: closed fd ");
-        write_serial_hex(fd);
-        write_serial("\n");
+    memcpy((void*)buf, temp + f->offset, to_read);
+    f->offset += to_read;
+    kfree(temp);
+    r->rax = to_read;
+}
+
+static void sys_close(struct regs* r) {
+    int fd = (int)r->rdi;
+    if (!current_process || fd < 0 || fd >= MAX_FD || !current_process->fds[fd].is_open) {
+        r->rax = (uint64_t)-1;
+        return;
     }
-    else {
-        write_serial("[Syscall] Unknown syscall triggered!\n");
-        r->rax = -1;
+    current_process->fds[fd].is_open = 0;
+    r->rax = 0;
+}
+
+typedef void (*syscall_fn)(struct regs*);
+
+static const syscall_fn syscall_table[SYS_COUNT] = {
+    [SYS_WRITE]     = sys_write,
+    [SYS_EXIT]      = sys_exit,
+    [SYS_OPEN]      = sys_open,
+    [SYS_READ]      = sys_read,
+    [SYS_CLOSE]     = sys_close,
+    [SYS_SLEEP]     = sys_sleep,
+    [SYS_GETCPU]    = sys_getcpu,
+    [SYS_UPTIME_MS] = sys_uptime_ms,
+    [SYS_GETPID]    = sys_getpid,
+};
+
+void syscall_handler(struct regs* r) {
+    uint64_t n = r->rax;
+    if (n < SYS_COUNT && syscall_table[n]) {
+        syscall_table[n](r);
+    } else {
+        r->rax = (uint64_t)-1;
     }
 }
 

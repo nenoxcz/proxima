@@ -120,6 +120,8 @@ extern const uint8_t tramp_cr3[], tramp_stack[], tramp_cpu[], tramp_entry[];
 _Static_assert(__builtin_offsetof(struct cpu, syscall_stack) == CPU_OFF_SYSCALL_STACK, "gs:8");
 _Static_assert(__builtin_offsetof(struct cpu, user_rsp) == CPU_OFF_USER_RSP, "gs:16");
 _Static_assert(__builtin_offsetof(struct cpu, switch_from) == CPU_OFF_SWITCH_FROM, "gs:24");
+_Static_assert(__builtin_offsetof(struct cpu, index) == CPU_OFF_INDEX, "gs:32");
+_Static_assert(__builtin_offsetof(struct cpu, current_pid) == CPU_OFF_CURRENT_PID, "gs:72");
 
 // Kernel GS = this CPU's entry, user GS = 0 (swapped on ring 3 entry/exit)
 static void cpu_set_gs(struct cpu* c) {
@@ -144,6 +146,40 @@ struct cpu* smp_this_cpu(void) {
 
 void smp_timer_tick(void) {
     this_cpu()->ticks++;
+}
+
+uint64_t tsc_per_ms = 0;
+
+static inline uint64_t rdtsc_now(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void tsc_calibrate(void) {
+    uint64_t t0 = rdtsc_now();
+    pit_delay_us(10000);
+    tsc_per_ms = (rdtsc_now() - t0) / 10;
+    write_serial("[SMP] TSC per ms: "); write_serial_hex(tsc_per_ms); write_serial("\n");
+}
+
+void smp_set_timer_mode(struct cpu* c, int mode) {
+    if (c->index == 0 || c->timer_mode == mode) return;
+    c->timer_mode = (uint8_t)mode;
+    if (mode == SMP_TIMER_OFF) lapic_timer_stop();
+    else if (mode == SMP_TIMER_SLOW) lapic_timer_start(lapic_timer_count * (SMP_SLOW_MS * SMP_TIMER_HZ / 1000));
+    else lapic_timer_start(lapic_timer_count);
+}
+
+uint32_t smp_timer_period_ms(struct cpu* c) {
+    return c->timer_mode == SMP_TIMER_SLOW ? SMP_SLOW_MS : 1000 / SMP_TIMER_HZ;
+}
+
+void smp_kick(int cpu) {
+    struct cpu* c = &cpus[cpu];
+    if (cpu == 0 || !c->online || c->kicked || c == this_cpu()) return;
+    c->kicked = 1;
+    lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
 }
 
 uint64_t smp_ap_mask(void) {
@@ -198,6 +234,7 @@ void smp_init(uint64_t rsdp_phys) {
     __asm__ volatile("mov %%cr0, %0" : "=r"(bsp_cr0));
     __asm__ volatile("mov %%cr4, %0" : "=r"(bsp_cr4));
     bsp_efer = rdmsr(MSR_EFER);
+    tsc_calibrate();
 
     if (!acpi_init(rsdp_phys)) {
         write_serial("[SMP] No MADT; running on one CPU\n");

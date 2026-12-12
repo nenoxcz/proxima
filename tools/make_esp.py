@@ -183,6 +183,8 @@ def main():
         spin_data = f.read()
     with open("nap.elf", "rb") as f:
         nap_data = f.read()
+    with open("bench.elf", "rb") as f:
+        bench_data = f.read()
         
     def allocate_file(data):
         nonlocal next_cluster
@@ -220,6 +222,7 @@ def main():
     hello_cluster, hello_size = allocate_file(hello_data)
     spin_cluster, spin_size = allocate_file(spin_data)
     nap_cluster, nap_size = allocate_file(nap_data)
+    bench_cluster, bench_size = allocate_file(bench_data)
     
     # Create BOOT directory data (Cluster next_cluster)
     boot_dir_cluster = next_cluster
@@ -251,6 +254,7 @@ def main():
     root_dir_data[128:160] = make_dir_entry("HELLO", "ELF", 0x00, hello_cluster, hello_size)
     root_dir_data[160:192] = make_dir_entry("SPIN", "ELF", 0x00, spin_cluster, spin_size)
     root_dir_data[192:224] = make_dir_entry("NAP", "ELF", 0x00, nap_cluster, nap_size)
+    root_dir_data[224:256] = make_dir_entry("BENCH", "ELF", 0x00, bench_cluster, bench_size)
     
     root_dir_offset = (start_lba + 2032) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data

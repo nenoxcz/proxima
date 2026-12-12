@@ -101,3 +101,14 @@ void lapic_timer_start(uint32_t count_per_tick) {
     wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | (1 << 17)); // periodic
     wr(LAPIC_TIMER_INIT, count_per_tick);
 }
+
+void lapic_timer_stop(void) {
+    wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | (1 << 16)); // masked
+    wr(LAPIC_TIMER_INIT, 0);
+}
+
+void lapic_send_ipi(uint32_t apic_id, uint8_t vector) {
+    icr_wait();
+    wr(LAPIC_ICR_HIGH, apic_id << 24);
+    wr(LAPIC_ICR_LOW, vector);      // fixed delivery, physical destination
+}

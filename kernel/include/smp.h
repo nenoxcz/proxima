@@ -26,11 +26,28 @@ struct cpu {
     uint64_t busy_ms;              // time spent running programs
     uint64_t busy_ms_mark;         // busy_ms at the last plan
     uint32_t load;                 // % busy over the last plan window
+    uint64_t ticks_mark;           // ticks at the last plan
+    uint32_t irq_rate;             // timer interrupts per second over the last plan window
+    uint64_t acct_tsc;             // TSC when this core last charged time to a program
+    uint32_t acct_rem_us;          // leftover microseconds not yet charged
+    uint8_t timer_mode;            // SMP_TIMER_FAST / SLOW / OFF (APs only)
+    volatile uint8_t kicked;       // a wake-up IPI is on its way
 };
+
+// Sleep Hop: an AP's LAPIC timer only ticks as often as it has to.
+//   FAST  10 ms   more than one program wants this core
+//   SLOW  250 ms  one program has the core to itself (Hail Mary own core)
+//   OFF           nothing to run; the core sleeps until an IPI wakes it
+#define SMP_TIMER_FAST 0
+#define SMP_TIMER_SLOW 1
+#define SMP_TIMER_OFF  2
+#define SMP_SLOW_MS    250
 
 #define CPU_OFF_SYSCALL_STACK 8
 #define CPU_OFF_USER_RSP      16
 #define CPU_OFF_SWITCH_FROM   24
+#define CPU_OFF_INDEX         32
+#define CPU_OFF_CURRENT_PID   72
 
 static inline struct cpu* this_cpu(void) {
     struct cpu* c;
@@ -53,5 +70,9 @@ void smp_init(uint64_t rsdp_phys);
 struct cpu* smp_this_cpu(void);
 void smp_timer_tick(void);     // LAPIC timer interrupt
 uint64_t smp_ap_mask(void);    // online CPUs except CPU 0, as a bit mask
+void smp_set_timer_mode(struct cpu* c, int mode); // call on that CPU
+uint32_t smp_timer_period_ms(struct cpu* c);
+void smp_kick(int cpu);        // wake-up IPI: makes that CPU run the scheduler
+extern uint64_t tsc_per_ms;    // TSC ticks per millisecond, 0 if unknown
 
 #endif

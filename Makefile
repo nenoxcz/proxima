@@ -15,9 +15,19 @@ BUILD   := build
 KERNEL_SRCS := $(shell find kernel -name '*.c' | sort)
 KERNEL_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(KERNEL_SRCS))
 
+# Link-time optimization: the source stays split into modules, the linker
+# sees the whole kernel at once and inlines across them. LTO=0 turns it off.
+# The GUI and the boot code are built for size (-Os) so the inliner spends
+# its budget on the hot paths (scheduler, system calls, interrupts) instead.
+LTO ?= 1
+ifeq ($(LTO),1)
+KERNEL_LTO := -flto
+KERNEL_LDFLAGS := --lto-O2
+endif
+
 KERNEL_CFLAGS := -target x86_64-none-elf -ffreestanding -mcmodel=kernel \
                  -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra \
-                 -Ikernel/include -MMD -MP
+                 -Ikernel/include -MMD -MP $(KERNEL_LTO)
 
 BOOT_CFLAGS := -target x86_64-unknown-windows-coff -nostdlib -fuse-ld=lld \
                -Wl,-entry:efi_main -Wl,-subsystem:efi_application -Wl,/opt:ref \
@@ -34,12 +44,12 @@ bootloader.efi: boot/bootloader.c
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+	$(CC) $(KERNEL_CFLAGS) $(if $(filter kernel/gui/% kernel/main.c,$<),-Os) -c $< -o $@
 
 kernel.elf: $(KERNEL_OBJS) linker.ld
-	$(LD) -T linker.ld -o $@ $(KERNEL_OBJS)
+	$(LD) $(KERNEL_LDFLAGS) -T linker.ld -o $@ $(KERNEL_OBJS)
 
-USER_PROGS := hello.elf spin.elf nap.elf
+USER_PROGS := hello.elf spin.elf nap.elf bench.elf
 
 $(BUILD)/user/%.o: user/%.c user/proxima.h
 	@mkdir -p $(dir $@)

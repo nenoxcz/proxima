@@ -10,7 +10,7 @@ set CLANG="C:\Program Files\LLVM\bin\clang.exe"
 set LLD="C:\Program Files\LLVM\bin\ld.lld.exe"
 set QEMU="C:\Program Files\qemu\qemu-system-x86_64.exe"
 
-set KCFLAGS=-target x86_64-none-elf -ffreestanding -mcmodel=kernel -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra -Ikernel\include
+set KCFLAGS=-target x86_64-none-elf -ffreestanding -mcmodel=kernel -mno-red-zone -mgeneral-regs-only -O2 -flto -Wall -Wextra -Ikernel\include
 
 :: Compile bootloader
 echo Compiling bootloader...
@@ -25,8 +25,12 @@ echo Compiling kernel...
 if not exist build\obj mkdir build\obj
 set KOBJS=
 for /r kernel %%F in (*.c) do (
+    rem GUI and boot code are built for size, the hot paths for speed
+    set "XF="
+    for %%D in ("%%~dpF.") do if /i "%%~nxD"=="gui" set "XF=-Os"
+    if /i "%%~nxF"=="main.c" set "XF=-Os"
     set "OBJ=build\obj\%%~nF_!RANDOM!.o"
-    %CLANG% %KCFLAGS% -c "%%F" -o "!OBJ!"
+    %CLANG% %KCFLAGS% !XF! -c "%%F" -o "!OBJ!"
     if !ERRORLEVEL! neq 0 (
         echo Kernel compilation failed: %%F
         exit /b 1
@@ -36,7 +40,7 @@ for /r kernel %%F in (*.c) do (
 
 :: Link kernel.elf
 echo Linking kernel...
-%LLD% -T linker.ld -o kernel.elf !KOBJS!
+%LLD% --lto-O2 -T linker.ld -o kernel.elf !KOBJS!
 if %ERRORLEVEL% neq 0 (
     echo Linking failed.
     exit /b %ERRORLEVEL%
@@ -44,7 +48,7 @@ if %ERRORLEVEL% neq 0 (
 rmdir /s /q build\obj
 
 :: Compile and link the user programs
-for %%P in (hello spin nap) do (
+for %%P in (hello spin nap bench) do (
     echo Compiling user\%%P.c...
     %CLANG% -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra -c user\%%P.c -o %%P.o
     if !ERRORLEVEL! neq 0 (

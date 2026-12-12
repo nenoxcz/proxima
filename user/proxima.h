@@ -8,12 +8,21 @@ static inline long px_syscall1(long n, long a) {
     return ret;
 }
 
+static inline long px_syscall3(long n, long a, long b, long c) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return ret;
+}
+
 static inline void px_write(const char* s) { px_syscall1(1, (long)s); }
 static inline void px_exit(void) { px_syscall1(2, 0); for (;;) {} }
 static inline void px_sleep(long ms) { px_syscall1(6, ms); }
 static inline long px_getcpu(void) { return px_syscall1(7, 0); }
 static inline long px_uptime_ms(void) { return px_syscall1(8, 0); }
 static inline long px_getpid(void) { return px_syscall1(9, 0); }
+static inline long px_open(const char* path) { return px_syscall1(3, (long)path); }
+static inline long px_read(long fd, void* buf, long n) { return px_syscall3(4, fd, (long)buf, n); }
+static inline long px_close(long fd) { return px_syscall1(5, fd); }
 
 // Append a number to buf at *pos
 static inline void px_putnum(char* buf, int* pos, unsigned long v) {

@@ -8,7 +8,9 @@
 #include "idt.h"
 #include "sched.h"
 #include "gui.h"
+#include "syscall.h"
 #include "terminal.h"
+#include "syscall.h"
 #include "smp.h"
 #include "spinlock.h"
 
@@ -247,6 +249,7 @@ static void cmd_cpus(void) {
         terminal_puts("  CPU"); terminal_putnum((uint64_t)i);
         if (!cpus[i].online) { terminal_puts("  offline\n"); continue; }
         terminal_puts("  busy"); terminal_putpad(cpus[i].load, 4); terminal_putc('%');
+        terminal_puts("  irq/s"); terminal_putpad(cpus[i].irq_rate, 4);
         int pid = cpus[i].current_pid;
         if (pid) { terminal_puts("  PID "); terminal_putnum((uint64_t)pid); }
         else terminal_puts("  idle");
@@ -271,6 +274,7 @@ static void cmd_help(void) {
     terminal_puts("  cpus        CPU cores and the Hail Mary plan\n");
     terminal_puts("  uptime      time since boot\n");
     terminal_puts("  echo TEXT   print text\n");
+    terminal_puts("  serial on   copy program output to the serial port\n");
     terminal_puts("  ver         system version\n");
     terminal_puts("  clear       clear the screen\n");
 }
@@ -308,6 +312,11 @@ static void terminal_execute(char* line) {
         terminal_puts(" s ("); terminal_putnum(timer_ticks); terminal_puts(" ticks)\n");
     } else if (str_eq(line, "echo")) {
         terminal_puts(arg); terminal_putc('\n');
+    } else if (str_eq(line, "serial")) {
+        if (str_eq(arg, "on")) syscall_serial_echo = 1;
+        else if (str_eq(arg, "off")) syscall_serial_echo = 0;
+        terminal_puts("Program output to serial: ");
+        terminal_puts(syscall_serial_echo ? "on\n" : "off\n");
     } else if (str_eq(line, "ver")) {
         terminal_puts("Proxima OS V2 (x86-64, UEFI)\n");
     } else {
