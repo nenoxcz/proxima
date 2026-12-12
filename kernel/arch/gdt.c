@@ -60,6 +60,27 @@ void gdt_set_gate(int num, uint32_t base, uint32_t limit, uint8_t access, uint8_
     gdt[num].access = access;
 }
 
+// Load the GDT and reload the segment registers on this CPU (no TSS)
+void gdt_load(void) {
+    __asm__ volatile(
+        "lgdt (%0)\n\t"
+        "push $0x08\n\t"
+        "lea 1f(%%rip), %%rax\n\t"
+        "push %%rax\n\t"
+        "lretq\n\t"
+        "1:\n\t"
+        "mov $0x10, %%ax\n\t"
+        "mov %%ax, %%ds\n\t"
+        "mov %%ax, %%es\n\t"
+        "mov %%ax, %%fs\n\t"
+        "mov %%ax, %%gs\n\t"
+        "mov %%ax, %%ss\n\t"
+        :
+        : "r"(&gp)
+        : "rax", "memory"
+    );
+}
+
 void gdt_init() {
     gp.limit = (sizeof(struct gdt_entry) * 7) - 1;
     gp.base = (uint64_t)&gdt;
@@ -92,23 +113,7 @@ void gdt_init() {
     desc->base_upper32 = (tss_base >> 32) & 0xFFFFFFFF;
     desc->reserved = 0;
     
-    __asm__ volatile(
-        "lgdt (%0)\n\t"
-        "push $0x08\n\t"
-        "lea 1f(%%rip), %%rax\n\t"
-        "push %%rax\n\t"
-        "lretq\n\t"
-        "1:\n\t"
-        "mov $0x10, %%ax\n\t"
-        "mov %%ax, %%ds\n\t"
-        "mov %%ax, %%es\n\t"
-        "mov %%ax, %%fs\n\t"
-        "mov %%ax, %%gs\n\t"
-        "mov %%ax, %%ss\n\t"
-        :
-        : "r"(&gp)
-        : "rax", "memory"
-    );
+    gdt_load();
     
     // Load Task Register (0x28 is selector for GDT entry 5)
     __asm__ volatile("ltr %%ax" : : "a"((uint16_t)0x28));

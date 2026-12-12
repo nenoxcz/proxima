@@ -54,7 +54,8 @@ proxima.img: bootloader.efi kernel.elf hello.elf limine/BOOTX64.EFI limine.cfg l
 
 image: proxima.img
 
-QEMU_FLAGS := -M q35 -m 512M -drive if=pflash,format=raw,readonly=on,file=ovmf.fd \
+SMP ?= 4
+QEMU_FLAGS := -M q35 -m 512M -smp $(SMP) -drive if=pflash,format=raw,readonly=on,file=ovmf.fd \
               -drive file=proxima.img,format=raw
 
 run: proxima.img

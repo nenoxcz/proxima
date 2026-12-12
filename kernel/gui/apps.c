@@ -6,6 +6,7 @@
 #include "idt.h"
 #include "sched.h"
 #include "fat32.h"
+#include "smp.h"
 
 // Write v in decimal into out (no terminator), return the length
 static int format_uint(char* out, uint64_t v) {
@@ -140,6 +141,15 @@ void draw_system_monitor_content(struct window* win) {
     while (*prefix) line[n++] = *prefix++;
     line[n] = 0;
     draw_string(line, cx, cy + 115, 0x333333, 1);
+
+    n = 0;
+    prefix = "CPU cores: ";
+    while (*prefix) line[n++] = *prefix++;
+    n += format_uint(line + n, (uint64_t)cpus_online);
+    prefix = " online";
+    while (*prefix) line[n++] = *prefix++;
+    line[n] = 0;
+    draw_string(line, cx, cy + 135, 0x333333, 1);
 }
 
 // The file list is read from disk once and cached, because the window is

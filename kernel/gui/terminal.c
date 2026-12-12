@@ -9,6 +9,8 @@
 #include "sched.h"
 #include "gui.h"
 #include "terminal.h"
+#include "smp.h"
+#include "sched_plan.h"
 
 // --- GUI Terminal with a small built-in shell ---
 #define TERM_COLS 52
@@ -166,6 +168,57 @@ static void cmd_mem(void) {
     terminal_putnum(free / 256); terminal_puts(" MB free)\n");
 }
 
+static void terminal_put_mask(uint64_t mask) {
+    int first = 1;
+    for (int cpu = 0; cpu < 64; cpu++) {
+        if (!(mask & (1ULL << cpu))) continue;
+        if (!first) terminal_putc(',');
+        terminal_putnum((uint64_t)cpu);
+        first = 0;
+    }
+    if (first) terminal_puts("none");
+}
+
+static void cmd_cpus(void) {
+    terminal_puts("CPUs: "); terminal_putnum((uint64_t)cpus_online);
+    terminal_puts(" of "); terminal_putnum((uint64_t)cpu_count); terminal_puts(" online\n");
+    for (int i = 0; i < cpu_count; i++) {
+        terminal_puts("  CPU"); terminal_putnum((uint64_t)i);
+        terminal_puts("  LAPIC "); terminal_putnum(cpus[i].lapic_id);
+        if (i == 0) {
+            terminal_puts("  boot CPU: GUI, IRQs\n");
+        } else if (cpus[i].online) {
+            terminal_puts("  ticks "); terminal_putnum(cpus[i].ticks); terminal_putc('\n');
+        } else {
+            terminal_puts("  offline\n");
+        }
+    }
+
+    // What the Tablely planner would do with today's user tasks
+    uint64_t ap_mask = smp_ap_mask();
+    process_t* tasks[8];
+    int n = 0;
+    if (current_process && current_process->state == TASK_RUNNING) tasks[n++] = current_process;
+    for (process_t* p = ready_queue; p && n < 8; p = p->next) tasks[n++] = p;
+    if (n == 0) {
+        terminal_puts("Plan: no user tasks, cores ");
+        terminal_put_mask(ap_mask); terminal_puts(" idle\n");
+        return;
+    }
+    cpu_demand_t demands[8];
+    uint32_t counts[8];
+    uint64_t masks[8];
+    for (int i = 0; i < n; i++) { demands[i].min = 0; demands[i].cap = 0; demands[i].weight = 1; }
+    uint32_t aps = 0;
+    for (uint64_t m = ap_mask; m; m &= m - 1) aps++;
+    sched_share_cpus(aps, demands, n, counts);
+    sched_pick_cpus(ap_mask, counts, NULL, masks, n);
+    for (int i = 0; i < n; i++) {
+        terminal_puts("Plan: PID "); terminal_putnum((uint64_t)tasks[i]->id);
+        terminal_puts(" -> cores "); terminal_put_mask(masks[i]); terminal_putc('\n');
+    }
+}
+
 static void cmd_help(void) {
     terminal_puts("Commands:\n");
     terminal_puts("  help        show this list\n");
@@ -174,6 +227,7 @@ static void cmd_help(void) {
     terminal_puts("  run FILE    start an ELF program\n");
     terminal_puts("  ps          list user tasks\n");
     terminal_puts("  mem         memory usage\n");
+    terminal_puts("  cpus        CPU cores and core plan\n");
     terminal_puts("  uptime      time since boot\n");
     terminal_puts("  echo TEXT   print text\n");
     terminal_puts("  ver         system version\n");
@@ -204,6 +258,8 @@ static void terminal_execute(char* line) {
         cmd_ps();
     } else if (str_eq(line, "mem")) {
         cmd_mem();
+    } else if (str_eq(line, "cpus")) {
+        cmd_cpus();
     } else if (str_eq(line, "uptime")) {
         terminal_puts("Uptime: "); terminal_putnum(timer_ticks / 18);
         terminal_puts(" s ("); terminal_putnum(timer_ticks); terminal_puts(" ticks)\n");

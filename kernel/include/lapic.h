@@ -1,0 +1,21 @@
+#ifndef PROXIMA_LAPIC_H
+#define PROXIMA_LAPIC_H
+#include <stdint.h>
+
+#define LAPIC_TIMER_VECTOR    0xF0
+#define LAPIC_SPURIOUS_VECTOR 0xFF
+
+// Local APIC (arch/lapic.c)
+void lapic_map(uint64_t phys);        // map the MMIO page uncached; call once on the BSP
+void lapic_enable(void);              // software-enable this CPU's LAPIC
+uint32_t lapic_id(void);
+void lapic_eoi(void);
+void lapic_send_init(uint32_t apic_id);
+void lapic_send_startup(uint32_t apic_id, uint8_t vector_page);
+uint32_t lapic_calibrate_timer(void); // LAPIC timer counts per 10 ms (divide 16)
+void lapic_timer_start(uint32_t count_per_tick); // periodic, LAPIC_TIMER_VECTOR
+
+// Busy-wait using PIT channel 2. Does not need interrupts.
+void pit_delay_us(uint32_t us);
+
+#endif

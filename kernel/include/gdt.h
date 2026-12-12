@@ -5,6 +5,7 @@
 // GDT + TSS (arch/gdt.c)
 void gdt_set_gate(int num, uint32_t base, uint32_t limit, uint8_t access, uint8_t gran);
 void gdt_init(void);
+void gdt_load(void);
 void tss_set_rsp0(uint64_t rsp0);
 
 #endif

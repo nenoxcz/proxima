@@ -6,6 +6,8 @@
 #include "keyboard.h"
 #include "gui.h"
 #include "sched.h"
+#include "lapic.h"
+#include "smp.h"
 
 // --- IDT (Interrupt Descriptor Table) & PIC ---
 struct idt_entry {
@@ -51,6 +53,16 @@ uint64_t interrupt_handler(struct regs* r) {
         return (uint64_t)r;
     }
     
+    if (r->int_no == LAPIC_TIMER_VECTOR) {
+        smp_timer_tick();
+        lapic_eoi();
+        return (uint64_t)r;
+    }
+
+    if (r->int_no == LAPIC_SPURIOUS_VECTOR) {
+        return (uint64_t)r; // spurious: no EOI
+    }
+
     if (r->int_no == 33) {
         uint8_t status = inb(0x64);
         if ((status & 0x01) && !(status & 0x20)) {
@@ -139,6 +151,18 @@ __asm__(
     "pushq $44\n\t"
     "jmp isr_common_stub\n\t"
     
+    ".global isr240\n\t"
+    "isr240:\n\t"
+    "pushq $0\n\t"
+    "pushq $240\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr255\n\t"
+    "isr255:\n\t"
+    "pushq $0\n\t"
+    "pushq $255\n\t"
+    "jmp isr_common_stub\n\t"
+
     "isr_common_stub:\n\t"
     "pushq %r15; pushq %r14; pushq %r13; pushq %r12\n\t"
     "pushq %r11; pushq %r10; pushq %r9; pushq %r8\n\t"
@@ -161,7 +185,14 @@ extern void isr13();
 extern void isr14();
 extern void isr32();
 extern void isr33();
+extern void isr240();
+extern void isr255();
 extern void isr44();
+
+// Load the IDT on this CPU (APs share the BSP's table)
+void idt_load(void) {
+    __asm__ volatile("lidt (%0)" : : "r"(&ip));
+}
 
 void idt_init() {
     ip.limit = (sizeof(struct idt_entry) * 256) - 1;
@@ -177,6 +208,8 @@ void idt_init() {
     idt_set_gate(14, (uint64_t)isr14, 0x08, 0x8E);
     idt_set_gate(32, (uint64_t)isr32, 0x08, 0x8E);
     idt_set_gate(33, (uint64_t)isr33, 0x08, 0x8E);
+    idt_set_gate(LAPIC_TIMER_VECTOR, (uint64_t)isr240, 0x08, 0x8E);
+    idt_set_gate(LAPIC_SPURIOUS_VECTOR, (uint64_t)isr255, 0x08, 0x8E);
     idt_set_gate(44, (uint64_t)isr44, 0x08, 0x8E);
     
     // Remap PIC offsets
@@ -195,7 +228,7 @@ void idt_init() {
     // Slave PIC: ~(0x10) = ~16 = 0xEF
     outb(0xA1, 0xEF);
     
-    __asm__ volatile("lidt (%0)" : : "r"(&ip));
+    idt_load();
     write_serial("[IDT] IDT populated with vectors.\n");
 }
 

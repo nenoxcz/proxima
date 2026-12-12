@@ -14,6 +14,7 @@
 #include "mouse.h"
 #include "keyboard.h"
 #include "terminal.h"
+#include "smp.h"
 #include "gui.h"
 #include "sched.h"
 #include "syscall.h"
@@ -36,7 +37,23 @@ static volatile struct limine_memmap_request memmap_request = {
     .revision = 0
 };
 
+// Request the ACPI RSDP (used to find the other CPUs)
+__attribute__((used, section(".limine_reqs")))
+static volatile struct limine_rsdp_request rsdp_request = {
+    .id = LIMINE_RSDP_REQUEST,
+    .revision = 0
+};
+
 static void halt(void);
+
+// Physical address of the RSDP, whichever way the loader reported it
+static uint64_t rsdp_phys_address(void) {
+    if (rsdp_request.response == NULL) return 0;
+    uint64_t addr = (uint64_t)rsdp_request.response->address;
+    if (addr >= BOOTLOADER_OFFSET) return addr - BOOTLOADER_OFFSET;
+    if (addr >= HHDM_OFFSET) return addr - HHDM_OFFSET;
+    return addr;
+}
 
 void setup_and_enter_user() {
     printk("[Kernel] Spawning processes from HELLO.ELF on disk...\n");
@@ -152,6 +169,12 @@ void kmain(void) {
     // Initialize Syscall Interface
     printk("[Kernel] Configuring system call interfaces...\n");
     syscall_init();
+
+    // Wake the other CPU cores (interrupts are still off here)
+    printk("[Kernel] Starting other CPU cores...\n");
+    smp_set_memmap(memmap_request.response);
+    smp_init(rsdp_phys_address());
+    printk("[Kernel] CPUs online: %u of %u\n", (unsigned int)cpus_online, (unsigned int)cpu_count);
 
     // Initialize GUI Backbuffer (Double Buffering)
     terminal_init();

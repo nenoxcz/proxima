@@ -2,6 +2,10 @@
 #include <stddef.h>
 #include "io.h"
 #include "serial.h"
+#include "spinlock.h"
+
+// One CPU writes a whole line at a time
+static spinlock_t serial_lock = SPINLOCK_INIT;
 
 // --- Serial Debugging (COM1) ---
 #define COM1 0x3F8
@@ -26,12 +30,14 @@ void write_serial_char(char a) {
 }
 
 void write_serial(const char* str) {
+    uint64_t flags = spin_lock_irqsave(&serial_lock);
     for (size_t i = 0; str[i] != '\0'; i++) {
         if (str[i] == '\n') {
             write_serial_char('\r');
         }
         write_serial_char(str[i]);
     }
+    spin_unlock_irqrestore(&serial_lock, flags);
 }
 
 void write_serial_hex(uint64_t val) {

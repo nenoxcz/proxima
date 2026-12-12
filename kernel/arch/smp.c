@@ -1,0 +1,245 @@
+// SMP bring-up: find CPUs in the MADT, then wake each AP with INIT-SIPI-SIPI.
+// The APs start in real mode at a low page we copy the trampoline below to,
+// climb to long mode on the kernel's page tables, and land in ap_main().
+#include <stdint.h>
+#include <stddef.h>
+#include "smp.h"
+#include "acpi.h"
+#include "lapic.h"
+#include "gdt.h"
+#include "idt.h"
+#include "mm.h"
+#include "serial.h"
+#include "kstring.h"
+#include "limine.h"
+
+struct cpu cpus[SMP_MAX_CPUS];
+int cpu_count = 1;
+volatile int cpus_online = 1;
+
+static uint8_t lapic_to_cpu[256];
+static int smp_ready = 0;
+static uint32_t lapic_timer_count = 0;
+
+#define AP_STACK_SIZE 16384
+
+// --- Trampoline -------------------------------------------------------------
+// Position independent: real mode uses CS-relative addressing, and the base
+// (CS << 4) is kept in EBX for the 32- and 64-bit parts. The BSP patches the
+// GDTR base, both far-jump targets and the parameters before each start-up.
+__asm__(
+    ".section .rodata.ap_trampoline, \"a\"\n"
+    ".balign 16\n"
+    ".global ap_trampoline_start\n"
+    "ap_trampoline_start:\n"
+    ".code16\n"
+    "    cli\n"
+    "    cld\n"
+    "    movw %cs, %ax\n"
+    "    movw %ax, %ds\n"
+    "    xorl %ebx, %ebx\n"
+    "    movw %cs, %bx\n"
+    "    shll $4, %ebx\n"
+    "    lgdtl (tramp_gdtr - ap_trampoline_start)\n"
+    "    movl %cr0, %eax\n"
+    "    orl $1, %eax\n"
+    "    movl %eax, %cr0\n"
+    "    ljmpl *(tramp_pm32_ptr - ap_trampoline_start)\n"
+    ".code32\n"
+    "tramp_pm32:\n"
+    "    movw $0x10, %ax\n"
+    "    movw %ax, %ds\n"
+    "    movw %ax, %es\n"
+    "    movw %ax, %ss\n"
+    "    movl %cr4, %eax\n"
+    "    orl $0x20, %eax\n"                       // PAE
+    "    movl %eax, %cr4\n"
+    "    movl (tramp_cr3 - ap_trampoline_start)(%ebx), %eax\n"
+    "    movl %eax, %cr3\n"
+    "    movl $0xC0000080, %ecx\n"                // EFER
+    "    rdmsr\n"
+    "    orl $0x100, %eax\n"                      // LME
+    "    wrmsr\n"
+    "    movl %cr0, %eax\n"
+    "    orl $0x80000000, %eax\n"                 // PG
+    "    movl %eax, %cr0\n"
+    "    ljmpl *(tramp_lm64_ptr - ap_trampoline_start)(%ebx)\n"
+    ".code64\n"
+    "tramp_lm64:\n"
+    "    movl %ebx, %ebx\n"
+    "    xorl %eax, %eax\n"
+    "    movw %ax, %ds\n"
+    "    movw %ax, %es\n"
+    "    movw %ax, %ss\n"
+    "    movq (tramp_stack - ap_trampoline_start)(%rbx), %rsp\n"
+    "    movq (tramp_cpu - ap_trampoline_start)(%rbx), %rdi\n"
+    "    movq (tramp_entry - ap_trampoline_start)(%rbx), %rax\n"
+    "    jmpq *%rax\n"
+    ".balign 8\n"
+    "tramp_gdt:\n"
+    "    .quad 0\n"
+    "    .quad 0x00CF9A000000FFFF\n"              // 0x08: 32-bit code
+    "    .quad 0x00CF92000000FFFF\n"              // 0x10: 32-bit data
+    "    .quad 0x00AF9A000000FFFF\n"              // 0x18: 64-bit code
+    "tramp_gdtr:\n"
+    "    .word 31\n"
+    "    .long 0\n"                               // base, patched
+    ".balign 4\n"
+    "tramp_pm32_ptr:\n"
+    "    .long 0\n"                               // offset, patched
+    "    .word 0x08\n"
+    ".balign 4\n"
+    "tramp_lm64_ptr:\n"
+    "    .long 0\n"                               // offset, patched
+    "    .word 0x18\n"
+    ".balign 8\n"
+    "tramp_cr3:   .quad 0\n"
+    "tramp_stack: .quad 0\n"
+    "tramp_cpu:   .quad 0\n"
+    "tramp_entry: .quad 0\n"
+    ".global ap_trampoline_end\n"
+    "ap_trampoline_end:\n"
+    ".text\n"
+);
+
+extern const uint8_t ap_trampoline_start[], ap_trampoline_end[];
+extern const uint8_t tramp_gdtr[], tramp_pm32_ptr[], tramp_lm64_ptr[];
+extern const uint8_t tramp_pm32[], tramp_lm64[], tramp_gdt[];
+extern const uint8_t tramp_cr3[], tramp_stack[], tramp_cpu[], tramp_entry[];
+
+#define TOFF(sym) ((uint64_t)(sym) - (uint64_t)ap_trampoline_start)
+
+// --- Per-CPU ------------------------------------------------------------------
+
+struct cpu* smp_this_cpu(void) {
+    if (!smp_ready) return &cpus[0];
+    return &cpus[lapic_to_cpu[lapic_id() & 0xFF]];
+}
+
+void smp_timer_tick(void) {
+    smp_this_cpu()->ticks++;
+}
+
+uint64_t smp_ap_mask(void) {
+    uint64_t mask = 0;
+    for (int i = 1; i < cpu_count && i < 64; i++) {
+        if (cpus[i].online) mask |= 1ULL << i;
+    }
+    return mask;
+}
+
+static void ap_main(uint64_t index) __attribute__((noreturn, used));
+static void ap_main(uint64_t index) {
+    struct cpu* me = &cpus[index];
+    gdt_load();
+    idt_load();
+    lapic_enable();
+    lapic_timer_start(lapic_timer_count);
+    __atomic_store_n(&me->online, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&cpus_online, 1, __ATOMIC_SEQ_CST);
+    for (;;) {
+        __asm__ volatile("sti; hlt");
+    }
+}
+
+// A free page below 1 MB for the trampoline. pmm_init reserves the first
+// 8 MB, so a page still marked usable here is never handed out later.
+static uint64_t find_trampoline_page(struct limine_memmap_response* mm) {
+    for (uint64_t i = 0; i < mm->entry_count; i++) {
+        struct limine_memmap_entry* e = mm->entries[i];
+        if (e->type != LIMINE_MEMMAP_USABLE) continue;
+        uint64_t start = (e->base + 0xFFF) & ~0xFFFULL;
+        if (start < 0x1000) start = 0x1000;
+        uint64_t end = e->base + e->length;
+        if (end > 0x100000) end = 0x100000;
+        if (start + 0x1000 <= end) return start;
+    }
+    return 0;
+}
+
+static struct limine_memmap_response* smp_memmap = NULL;
+void smp_set_memmap(struct limine_memmap_response* mm) { smp_memmap = mm; }
+
+void smp_init(uint64_t rsdp_phys) {
+    memset(cpus, 0, sizeof(cpus));
+    cpus[0].index = 0;
+    cpus[0].online = 1;
+
+    if (!acpi_init(rsdp_phys)) {
+        write_serial("[SMP] No MADT; running on one CPU\n");
+        return;
+    }
+
+    lapic_map(acpi_madt.lapic_phys);
+    lapic_enable();
+    uint32_t bsp_id = lapic_id();
+    lapic_timer_count = lapic_calibrate_timer() * 100 / SMP_TIMER_HZ; // calibrated over 10 ms
+    write_serial("[SMP] LAPIC timer counts per 10ms: "); write_serial_hex(lapic_timer_count); write_serial("\n");
+
+    // CPU 0 is the boot CPU; the rest follow MADT order
+    cpus[0].lapic_id = bsp_id;
+    lapic_to_cpu[bsp_id & 0xFF] = 0;
+    cpu_count = 1;
+    for (int i = 0; i < acpi_madt.cpu_count && cpu_count < SMP_MAX_CPUS; i++) {
+        uint32_t id = acpi_madt.lapic_ids[i];
+        if (id == bsp_id) continue;
+        cpus[cpu_count].index = cpu_count;
+        cpus[cpu_count].lapic_id = id;
+        lapic_to_cpu[id & 0xFF] = (uint8_t)cpu_count;
+        cpu_count++;
+    }
+    smp_ready = 1;
+
+    if (cpu_count == 1) {
+        write_serial("[SMP] Single CPU machine\n");
+        return;
+    }
+
+    uint64_t page = smp_memmap ? find_trampoline_page(smp_memmap) : 0;
+    uint64_t cr3_phys = (uint64_t)kernel_pml4 - HHDM_OFFSET;
+    if (page == 0 || cr3_phys >= 0x100000000ULL) {
+        write_serial("[SMP] No trampoline page or CR3 above 4GB; APs left asleep\n");
+        return;
+    }
+
+    // Identity-map the first 2 MB so the trampoline survives turning paging on
+    uint64_t saved_low = kernel_pml4[0];
+    vmm_map_page(kernel_pml4, 0, 0, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+
+    uint8_t* tramp = (uint8_t*)(page + HHDM_OFFSET);
+    memcpy(tramp, ap_trampoline_start, (size_t)(ap_trampoline_end - ap_trampoline_start));
+    *(uint32_t*)(tramp + TOFF(tramp_gdtr) + 2) = (uint32_t)(page + TOFF(tramp_gdt));
+    *(uint32_t*)(tramp + TOFF(tramp_pm32_ptr)) = (uint32_t)(page + TOFF(tramp_pm32));
+    *(uint32_t*)(tramp + TOFF(tramp_lm64_ptr)) = (uint32_t)(page + TOFF(tramp_lm64));
+    *(uint64_t*)(tramp + TOFF(tramp_cr3)) = cr3_phys;
+    *(uint64_t*)(tramp + TOFF(tramp_entry)) = (uint64_t)ap_main;
+
+    write_serial("[SMP] Trampoline at "); write_serial_hex(page); write_serial("\n");
+
+    for (int i = 1; i < cpu_count; i++) {
+        struct cpu* c = &cpus[i];
+        c->stack = kmalloc(AP_STACK_SIZE);
+        if (!c->stack) break;
+        *(uint64_t*)(tramp + TOFF(tramp_stack)) = ((uint64_t)c->stack + AP_STACK_SIZE) & ~0xFULL;
+        *(uint64_t*)(tramp + TOFF(tramp_cpu)) = (uint64_t)i;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+        lapic_send_init(c->lapic_id);
+        pit_delay_us(10000);
+        for (int tries = 0; tries < 2 && !c->online; tries++) {
+            lapic_send_startup(c->lapic_id, (uint8_t)(page >> 12));
+            for (int w = 0; w < 100 && !__atomic_load_n(&c->online, __ATOMIC_ACQUIRE); w++) {
+                pit_delay_us(1000);
+            }
+        }
+        write_serial(c->online ? "[SMP] CPU online, LAPIC id " : "[SMP] CPU did not start, LAPIC id ");
+        write_serial_hex(c->lapic_id); write_serial("\n");
+    }
+
+    // Drop the identity map again; nothing below 2 MB runs any more
+    kernel_pml4[0] = saved_low;
+    __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" : : : "rax", "memory");
+
+    write_serial("[SMP] CPUs online: "); write_serial_hex(cpus_online);
+    write_serial(" of "); write_serial_hex(cpu_count); write_serial("\n");
+}
