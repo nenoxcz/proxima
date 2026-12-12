@@ -5,7 +5,7 @@
 #include "spinlock.h"
 
 // One CPU writes a whole line at a time
-static spinlock_t serial_lock = SPINLOCK_INIT;
+spinlock_t serial_lock = SPINLOCK_INIT;
 
 // --- Serial Debugging (COM1) ---
 #define COM1 0x3F8

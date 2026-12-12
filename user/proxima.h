@@ -23,6 +23,7 @@ static inline long px_getpid(void) { return px_syscall1(9, 0); }
 static inline long px_open(const char* path) { return px_syscall1(3, (long)path); }
 static inline long px_read(long fd, void* buf, long n) { return px_syscall3(4, fd, (long)buf, n); }
 static inline long px_close(long fd) { return px_syscall1(5, fd); }
+static inline void px_yield(void) { px_syscall1(10, 0); }
 
 // Append a number to buf at *pos
 static inline void px_putnum(char* buf, int* pos, unsigned long v) {

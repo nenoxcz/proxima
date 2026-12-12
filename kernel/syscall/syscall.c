@@ -195,6 +195,11 @@ static void sys_sleep(struct regs* r) {
     r->rax = 0;
 }
 
+static void sys_yield(struct regs* r) {
+    sched_yield();
+    r->rax = 0;
+}
+
 // Only reached when the assembly fast path is skipped (it never is today),
 // kept so the table stays complete.
 static void sys_getcpu(struct regs* r) { r->rax = (uint64_t)this_cpu()->index; }
@@ -250,6 +255,7 @@ static void sys_open(struct regs* r) {
     current_process->fds[fd].size = size;
     current_process->fds[fd].offset = 0;
     current_process->fds[fd].is_open = 1;
+    current_process->fds[fd].data = NULL;
     r->rax = (uint64_t)fd;
 }
 
@@ -275,22 +281,23 @@ static void sys_read(struct regs* r) {
         return;
     }
 
-    // TODO(Zero-copy Hop): reads the whole file each call; a page cache
-    // will hand back only the clusters asked for.
-    uint8_t* temp = (uint8_t*)kmalloc(f->size);
-    if (!temp) {
-        r->rax = (uint64_t)-1;
-        return;
+    // Lazy Hop: the disk is read once, on the first read after open; every
+    // read after that is a copy from memory.
+    if (!f->data) {
+        uint8_t* data = (uint8_t*)kmalloc(f->size);
+        if (!data) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        if (fat32_read_file(f->start_cluster, f->size, data) != f->size) {
+            kfree(data);
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        f->data = data;
     }
-    uint32_t read_bytes = fat32_read_file(f->start_cluster, f->size, temp);
-    if (read_bytes != f->size) {
-        kfree(temp);
-        r->rax = (uint64_t)-1;
-        return;
-    }
-    memcpy((void*)buf, temp + f->offset, to_read);
+    memcpy((void*)buf, f->data + f->offset, to_read);
     f->offset += to_read;
-    kfree(temp);
     r->rax = to_read;
 }
 
@@ -301,6 +308,8 @@ static void sys_close(struct regs* r) {
         return;
     }
     current_process->fds[fd].is_open = 0;
+    kfree(current_process->fds[fd].data);
+    current_process->fds[fd].data = NULL;
     r->rax = 0;
 }
 
@@ -316,6 +325,7 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_GETCPU]    = sys_getcpu,
     [SYS_UPTIME_MS] = sys_uptime_ms,
     [SYS_GETPID]    = sys_getpid,
+    [SYS_YIELD]     = sys_yield,
 };
 
 void syscall_handler(struct regs* r) {

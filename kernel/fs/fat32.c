@@ -231,11 +231,6 @@ int fat32_find_file(const char* name, const char* ext,
             if (fat32_name_cmp(&dir[i], name, ext)) {
                 *out_cluster = ((uint32_t)dir[i].fst_clus_hi << 16) | dir[i].fst_clus_lo;
                 *out_size = dir[i].file_size;
-                write_serial("[FS] Found: cluster=");
-                write_serial_hex(*out_cluster);
-                write_serial(" size=");
-                write_serial_hex(*out_size);
-                write_serial("\n");
                 pmm_free_page(p);
                 return 1;
             }

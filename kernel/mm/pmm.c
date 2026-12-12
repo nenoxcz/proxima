@@ -5,6 +5,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "spinlock.h"
+#include "smp.h"
 
 // --- Physical Memory Manager (PMM) ---
 uint64_t phys_mem_offset = BOOTLOADER_OFFSET;
@@ -90,10 +91,10 @@ void pmm_init(struct limine_memmap_response* response) {
 }
 
 static size_t pmm_last_allocated_index = 0;
-static spinlock_t pmm_lock = SPINLOCK_INIT;
+spinlock_t pmm_lock = SPINLOCK_INIT;
 
-void* pmm_alloc_page() {
-    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+// First free page in the bitmap, or (size_t)-1 (pmm_lock held)
+static size_t take_one_locked(void) {
     size_t start = pmm_last_allocated_index;
     for (size_t i = 0; i < pmm_total_pages; i++) {
         size_t idx = (start + i) % pmm_total_pages;
@@ -101,21 +102,74 @@ void* pmm_alloc_page() {
             bitmap_set(idx);
             pmm_free_pages--;
             pmm_last_allocated_index = idx;
-            spin_unlock_irqrestore(&pmm_lock, fl);
-            return (void*)(idx * PAGE_SIZE);
+            return idx;
         }
     }
-    spin_unlock_irqrestore(&pmm_lock, fl);
-    return NULL;
+    return (size_t)-1;
 }
 
-void pmm_free_page(void* addr) {
-    size_t index = (size_t)addr / PAGE_SIZE;
-    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+static void give_back_locked(size_t index) {
     if (index < pmm_total_pages && bitmap_test(index)) {
         bitmap_clear(index);
         pmm_free_pages++;
     }
+}
+
+static inline uint64_t pmm_irq_off(void) {
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) : : "memory");
+    return fl;
+}
+
+static inline void pmm_irq_restore(uint64_t fl) {
+    if (fl & 0x200) __asm__ volatile("sti" : : : "memory");
+}
+
+// Each core keeps a small stack of free pages (a magazine). Taking or giving
+// one is a local push or pop; only when the magazine runs empty or full does
+// the core take pmm_lock, and then it moves SMP_PAGE_BATCH pages at once.
+void* pmm_alloc_page() {
+    if (smp_percpu_ready) {
+        uint64_t fl = pmm_irq_off();
+        struct cpu* c = this_cpu();
+        if (c->page_mag_n == 0) {
+            spin_lock(&pmm_lock);
+            while (c->page_mag_n < SMP_PAGE_BATCH) {
+                size_t idx = take_one_locked();
+                if (idx == (size_t)-1) break;
+                c->page_mag[c->page_mag_n++] = idx * PAGE_SIZE;
+            }
+            spin_unlock(&pmm_lock);
+        }
+        void* page = c->page_mag_n ? (void*)c->page_mag[--c->page_mag_n] : NULL;
+        pmm_irq_restore(fl);
+        return page;
+    }
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    size_t idx = take_one_locked();
+    spin_unlock_irqrestore(&pmm_lock, fl);
+    return idx == (size_t)-1 ? NULL : (void*)(idx * PAGE_SIZE);
+}
+
+void pmm_free_page(void* addr) {
+    size_t index = (size_t)addr / PAGE_SIZE;
+    if (index >= pmm_total_pages) return;
+    if (smp_percpu_ready) {
+        uint64_t fl = pmm_irq_off();
+        struct cpu* c = this_cpu();
+        if (c->page_mag_n == SMP_PAGE_MAG) {
+            spin_lock(&pmm_lock);
+            for (int i = 0; i < SMP_PAGE_BATCH; i++) {
+                give_back_locked(c->page_mag[--c->page_mag_n] / PAGE_SIZE);
+            }
+            spin_unlock(&pmm_lock);
+        }
+        c->page_mag[c->page_mag_n++] = index * PAGE_SIZE;
+        pmm_irq_restore(fl);
+        return;
+    }
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    give_back_locked(index);
     spin_unlock_irqrestore(&pmm_lock, fl);
 }
 
@@ -131,6 +185,9 @@ size_t pmm_total_page_count(void) {
     return pmm_usable_pages;
 }
 
+// Free pages, counting the ones cores keep in their magazines
 size_t pmm_free_page_count(void) {
-    return pmm_free_pages;
+    size_t n = pmm_free_pages;
+    for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) n += cpus[i].page_mag_n;
+    return n;
 }

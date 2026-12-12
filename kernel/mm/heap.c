@@ -3,6 +3,7 @@
 #include "serial.h"
 #include "mm.h"
 #include "spinlock.h"
+#include "smp.h"
 
 #define KERNEL_HEAP_START 0xffff900000000000ULL
 #define KERNEL_HEAP_INITIAL_PAGES 256 // 1 MB
@@ -16,7 +17,7 @@ typedef struct heap_block {
 } heap_block_t;
 
 static heap_block_t* heap_start = NULL;
-static spinlock_t heap_lock = SPINLOCK_INIT;
+spinlock_t heap_lock = SPINLOCK_INIT;
 
 void kheap_init() {
     // Map initial physical pages to virtual heap region
@@ -120,7 +121,45 @@ static void kfree_locked(void* ptr) {
 }
 
 
+// Small blocks come from per-core caches first (Local Hop). Requests up
+// to 2048 bytes are rounded up to a size class; a freed block of exactly a
+// class size goes back to the freeing core's cache, up to SMP_HEAP_KEEP per
+// class, and stays marked used in the shared list. Everything else, and
+// every miss, goes through heap_lock as before.
+static const uint32_t class_size[SMP_HEAP_CLASSES] = { 32, 64, 128, 256, 512, 1024, 2048 };
+
+static int size_class(size_t size) {
+    for (int i = 0; i < SMP_HEAP_CLASSES; i++) if (size <= class_size[i]) return i;
+    return -1;
+}
+
+static inline uint64_t heap_irq_off(void) {
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) : : "memory");
+    return fl;
+}
+
+static inline void heap_irq_restore(uint64_t fl) {
+    if (fl & 0x200) __asm__ volatile("sti" : : : "memory");
+}
+
 void* kmalloc(size_t size) {
+    int cls = size ? size_class(size) : -1;
+    if (cls >= 0) {
+        size = class_size[cls];
+        if (smp_percpu_ready) {
+            uint64_t fl = heap_irq_off();
+            struct cpu* c = this_cpu();
+            void* p = c->heap_cache[cls];
+            if (p) {
+                c->heap_cache[cls] = *(void**)p;
+                c->heap_cache_n[cls]--;
+                heap_irq_restore(fl);
+                return p;
+            }
+            heap_irq_restore(fl);
+        }
+    }
     uint64_t fl = spin_lock_irqsave(&heap_lock);
     void* p = kmalloc_locked(size);
     spin_unlock_irqrestore(&heap_lock, fl);
@@ -129,6 +168,22 @@ void* kmalloc(size_t size) {
 
 void kfree(void* ptr) {
     if (!ptr) return;
+    heap_block_t* block = (heap_block_t*)((uintptr_t)ptr - sizeof(heap_block_t));
+    if (smp_percpu_ready) {
+        int cls = size_class(block->size);
+        if (cls >= 0 && class_size[cls] == block->size) {
+            uint64_t fl = heap_irq_off();
+            struct cpu* c = this_cpu();
+            if (c->heap_cache_n[cls] < SMP_HEAP_KEEP) {
+                *(void**)ptr = c->heap_cache[cls];
+                c->heap_cache[cls] = ptr;
+                c->heap_cache_n[cls]++;
+                heap_irq_restore(fl);
+                return;
+            }
+            heap_irq_restore(fl);
+        }
+    }
     uint64_t fl = spin_lock_irqsave(&heap_lock);
     kfree_locked(ptr);
     spin_unlock_irqrestore(&heap_lock, fl);

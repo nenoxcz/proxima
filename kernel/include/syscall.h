@@ -13,7 +13,8 @@
 #define SYS_GETCPU     7
 #define SYS_UPTIME_MS  8
 #define SYS_GETPID     9
-#define SYS_COUNT      10
+#define SYS_YIELD     10
+#define SYS_COUNT      11
 
 #ifndef __ASSEMBLER__
 // syscall/syscall.c

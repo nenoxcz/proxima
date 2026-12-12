@@ -1,22 +1,29 @@
-// Multicore scheduler.
+// Multicore scheduler, one run queue per core (Rabbit Hop stage 2).
 //
-// One ready queue shared by every core, guarded by sched_lock. Each program
-// has a core mask, and a core only takes programs whose mask includes it.
-// The masks come from the Hail Mary planner (hailmary.c), which runs on the
-// boot CPU about once a second and whenever a program starts or ends: new
-// programs are thrown a whole core, then squeezed onto shared cores if they
-// turn out to sleep a lot. With other cores online, core 0 runs no programs
-// and keeps the GUI, keyboard and mouse.
+// Every program has a home core. Only the home core touches its run queue
+// and its sleep list, always with interrupts off, so switching programs,
+// yielding, sleeping and waking take no lock at all (Local Hop). When a
+// program has to go to another core - it was just started, or the planner
+// moved it - it is pushed onto that core's inbox, a lock-free list, and the
+// core is woken with an IPI (Cross Hop). The core empties its inbox the next
+// time it schedules.
 //
-// Cores other than core 0 only tick as often as they must (Sleep Hop):
-// 10 ms while more than one program wants the core, 250 ms while one
-// program has it to itself, and not at all while it is idle. A core that
-// queues work for a sleeping or slowed core wakes it with an IPI.
+// The Hail Mary planner (hailmary.c) runs on the boot CPU about once a
+// second and whenever a program starts or ends. It decides which cores each
+// program may use and picks a home for it; it never touches another core's
+// queues, it only writes want_home and asks that core to look (cpu->scan).
+// The list of all programs is behind proc_lock, which only the planner,
+// ps, kill, start and the reaper take.
+//
+// Cores other than core 0 have no periodic tick (Sleep Hop): the LAPIC
+// timer is armed once, 10 ms ahead while programs take turns, 250 ms ahead
+// while one program has the core, and not at all while the core is idle -
+// but never later than its next sleeper is due, so a nap ends on time.
 //
 // A core switching away from a program is still on that program's kernel
 // stack until the interrupt stub has moved to the next stack. on_cpu stays 1
-// until then (the stub clears it via cpu->switch_from), and no other core
-// takes or frees a program while on_cpu is set.
+// until then (the stub clears it via cpu->switch_from); a core that receives
+// the program waits for that, and the reaper never frees it before.
 #include <stdint.h>
 #include <stddef.h>
 #include "serial.h"
@@ -31,18 +38,28 @@
 #include "sched.h"
 #include "lapic.h"
 
-static spinlock_t sched_lock = SPINLOCK_INIT;
-static process_t* ready_head = NULL;
-static process_t* ready_tail = NULL;
+spinlock_t proc_lock = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
 static int next_pid = 1;
 
 static hm_state_t hm_state = { 0, 0 };
-static int plan_dirty = 0;
-static uint64_t last_plan_ms = 0;
+static volatile int plan_dirty = 0;     // a program started or ended
+static volatile int dead_pending = 0;   // programs waiting to be freed
+static uint64_t last_plan_tsc = 0;
+static uint32_t home_count[SMP_MAX_CPUS]; // shared programs homed on each core (planner)
 
 #define PLAN_PERIOD_MS 1000
 #define MIN_WINDOW_MS  250
+#define SLICE_MS       10
+#define ALONE_MS       250
+
+static inline uint64_t rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline uint64_t tsc_ms(void) { return tsc_per_ms ? tsc_per_ms : 1000000; }
 
 uint64_t sched_now_ms(void) {
     return timer_ticks * 54925 / 1000; // PIT runs at 18.2065 Hz
@@ -53,106 +70,139 @@ static uint64_t program_pool(void) {
     return aps ? aps : 1; // only core 0 when it is alone
 }
 
-// --- Ready queue (sched_lock held) -----------------------------------------
+static inline uint64_t irq_off(void) {
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) : : "memory");
+    return fl;
+}
 
-static void enqueue(process_t* p) {
+static inline void irq_restore(uint64_t fl) {
+    if (fl & 0x200) __asm__ volatile("sti" : : : "memory");
+}
+
+// --- Cross Hop: handing a program to another core ---------------------------
+
+// Push onto core c's inbox. Any core may call this; it never waits.
+static void inbox_push(struct cpu* c, process_t* p) {
+    process_t* old = __atomic_load_n(&c->inbox, __ATOMIC_RELAXED);
+    do {
+        p->next = old;
+    } while (!__atomic_compare_exchange_n(&c->inbox, &old, p, 1,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+// Give program p to core `to` (its new home) and wake that core
+static void send_home(process_t* p, int to) {
+    p->home = to;
+    inbox_push(&cpus[to], p);
+    if (&cpus[to] != this_cpu()) smp_kick(to);
+}
+
+// --- Local Hop: this core's own queues (interrupts off) ---------------------
+
+static void rq_push(struct cpu* c, process_t* p) {
     p->next = NULL;
-    if (ready_tail) ready_tail->next = p; else ready_head = p;
-    ready_tail = p;
+    if (c->rq_tail) c->rq_tail->next = p; else c->rq_head = p;
+    c->rq_tail = p;
 }
 
-// Wake every core in mask whose timer is slowed or off, so a program that
-// just became ready doesn't wait for a slow tick (Cross Hop).
-static void kick_mask(uint64_t mask) {
-    for (int i = 1; i < cpu_count && i < 64; i++) {
-        if (((mask >> i) & 1) && cpus[i].timer_mode != SMP_TIMER_FAST) smp_kick(i);
+static process_t* rq_pop(struct cpu* c) {
+    process_t* p = c->rq_head;
+    if (p) {
+        c->rq_head = p->next;
+        if (!c->rq_head) c->rq_tail = NULL;
+        p->next = NULL;
+    }
+    return p;
+}
+
+// Sleepers are kept soonest first, so waking only looks at the front
+static void sleep_insert(struct cpu* c, process_t* p) {
+    process_t** link = &c->sleepers;
+    while (*link && (*link)->wake_tsc <= p->wake_tsc) link = &(*link)->next;
+    p->next = *link;
+    *link = p;
+}
+
+static void mark_dead(process_t* p) {
+    p->state = TASK_DEAD;
+    __atomic_store_n(&dead_pending, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&plan_dirty, 1, __ATOMIC_RELEASE);
+}
+
+// Take a program that arrived here (new, moved, or forwarded): drop it if
+// it was killed, pass it on if the planner wants it elsewhere, else file it.
+static void settle(struct cpu* c, process_t* p) {
+    if (p->killed) { mark_dead(p); return; }
+    int want = __atomic_load_n(&p->want_home, __ATOMIC_ACQUIRE);
+    if (want != c->index) { send_home(p, want); return; }
+    p->home = c->index;
+    if (p->state == TASK_SLEEPING) sleep_insert(c, p);
+    else { p->state = TASK_READY; rq_push(c, p); }
+}
+
+// Empty the inbox into this core's queues, oldest arrival first
+static void drain_inbox(struct cpu* c) {
+    if (!__atomic_load_n(&c->inbox, __ATOMIC_RELAXED)) return;
+    process_t* p = __atomic_exchange_n(&c->inbox, NULL, __ATOMIC_ACQUIRE);
+    process_t* rev = NULL;          // the inbox is newest first
+    while (p) { process_t* n = p->next; p->next = rev; rev = p; p = n; }
+    while (rev) { process_t* n = rev->next; settle(c, rev); rev = n; }
+}
+
+// Wake every sleeper whose time has come
+static void wake_due(struct cpu* c, uint64_t now) {
+    while (c->sleepers && c->sleepers->wake_tsc <= now) {
+        process_t* p = c->sleepers;
+        c->sleepers = p->next;
+        p->sleep_tsc += now - p->sleep_start_tsc;
+        p->state = TASK_READY;
+        rq_push(c, p);
     }
 }
 
-// Queue a program that just became ready and wake a core for it
-static void enqueue_wake(process_t* p) {
-    enqueue(p);
-    kick_mask(p->mask ? p->mask : program_pool());
+// Someone killed one of our programs or the planner moved one: look over
+// the run queue and the sleep list and let settle() sort each one again.
+static void rescan(struct cpu* c) {
+    process_t* list = c->rq_head;
+    c->rq_head = c->rq_tail = NULL;
+    while (list) { process_t* n = list->next; settle(c, list); list = n; }
+    list = c->sleepers;
+    c->sleepers = NULL;
+    while (list) { process_t* n = list->next; settle(c, list); list = n; }
 }
 
-// 1 when the queue holds a program this core may run
-static int ready_for(struct cpu* c) {
-    uint64_t bit = 1ULL << c->index;
-    for (process_t* p = ready_head; p; p = p->next) {
-        uint64_t mask = p->mask ? p->mask : program_pool();
-        if (mask & bit) return 1;
-    }
-    return 0;
-}
-
-static inline uint64_t rdtsc(void) {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
-
-// Milliseconds the program on this core ran since the core last switched,
-// measured with the TSC so a slowed or stopped timer still counts right.
-static uint32_t charge_ms(struct cpu* c, uint32_t tick_ms) {
-    if (!tsc_per_ms) return tick_ms;
-    uint64_t now = rdtsc();
+// Charge the program running here for the time since this core last switched
+static void charge(struct cpu* c, uint64_t now) {
     uint64_t prev = c->acct_tsc;
     c->acct_tsc = now;
-    if (!prev || !c->current || now < prev) {
-        c->acct_rem_us = 0;
-        return 0;
-    }
-    uint64_t us = (now - prev) * 1000 / tsc_per_ms + c->acct_rem_us;
-    c->acct_rem_us = (uint32_t)(us % 1000);
-    return (uint32_t)(us / 1000);
+    if (!prev || !c->current || now < prev) return;
+    uint64_t d = now - prev;
+    c->current->run_tsc += d;
+    c->busy_tsc += d;
 }
 
-// Charge the program running on core c (this core or, from the planner,
-// another one) for the time since that core last switched.
-static void charge_running(struct cpu* c, uint32_t tick_ms) {
-    process_t* cur = c->current;
-    uint32_t ran = charge_ms(c, tick_ms);
-    if (cur) {
-        cur->run_ms += ran;
-        cur->win_run_ms += ran;
-        c->busy_ms += ran;
-    }
-}
-
-// Sleep Hop: tick fast only when this core has a choice to make
-static void pick_timer(struct cpu* c, process_t* running) {
+// Sleep Hop: arm the timer for the next moment this core must decide
+// something, and no sooner
+static void pick_timer(struct cpu* c, process_t* running, uint64_t now) {
     if (c->index == 0) return;   // core 0 keeps the PIT for the GUI and the clock
-    int mode;
-    if (ready_for(c)) mode = SMP_TIMER_FAST;
-    else mode = running ? SMP_TIMER_SLOW : SMP_TIMER_OFF;
-    smp_set_timer_mode(c, mode);
-}
-
-static void queue_remove(process_t* p) {
-    process_t* prev = NULL;
-    for (process_t* q = ready_head; q; prev = q, q = q->next) {
-        if (q != p) continue;
-        if (prev) prev->next = q->next; else ready_head = q->next;
-        if (ready_tail == q) ready_tail = prev;
-        q->next = NULL;
+    uint64_t want = 0;
+    if (c->rq_head) { want = now + SLICE_MS * tsc_ms(); c->timer_mode = SMP_TIMER_FAST; }
+    else if (running) { want = now + ALONE_MS * tsc_ms(); c->timer_mode = SMP_TIMER_SLOW; }
+    else c->timer_mode = SMP_TIMER_OFF;
+    if (c->sleepers) {
+        uint64_t w = c->sleepers->wake_tsc;
+        if (w <= now) w = now + 1;
+        if (!want || w < want) want = w;
+    }
+    if (!want) {
+        if (c->timer_deadline) { smp_timer_oneshot(0); c->timer_deadline = 0; }
         return;
     }
-}
-
-// First program in the queue that may run on this core
-static process_t* pick_next(struct cpu* c, process_t* cur) {
-    uint64_t bit = 1ULL << c->index;
-    process_t* prev = NULL;
-    for (process_t* p = ready_head; p; prev = p, p = p->next) {
-        uint64_t mask = p->mask ? p->mask : program_pool();
-        if (!(mask & bit)) continue;
-        if (p->on_cpu && p != cur) continue; // another core is still leaving it
-        if (prev) prev->next = p->next; else ready_head = p->next;
-        if (ready_tail == p) ready_tail = prev;
-        p->next = NULL;
-        return p;
-    }
-    return NULL;
+    // An earlier interrupt is already on its way: keep it
+    if (c->timer_deadline > now && c->timer_deadline <= want) return;
+    smp_timer_oneshot(want - now);
+    c->timer_deadline = want;
 }
 
 // --- Process lifetime -------------------------------------------------------
@@ -169,18 +219,31 @@ void sched_init_process(process_t* p, const char* name) {
     *(uint32_t*)&p->fpu[24] = 0x1F80;
 }
 
+// The core in mask with the fewest shared programs homed on it
+static int least_loaded(uint64_t mask) {
+    int best = -1;
+    for (int i = 0; i < cpu_count && i < 64; i++) {
+        if (!((mask >> i) & 1)) continue;
+        if (best < 0 || home_count[i] < home_count[best]) best = i;
+    }
+    return best < 0 ? 0 : best;
+}
+
 void sched_add(process_t* p) {
-    uint64_t now = sched_now_ms();
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    uint64_t now = rdtsc();
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
     p->demand = HM_NEW_DEMAND;   // Hail Mary: assume it wants a whole core
-    p->win_start_ms = now;
+    p->pl_win_start = now;
     p->mask = hm_state.spawn_mask ? hm_state.spawn_mask : program_pool();
+    int home = least_loaded(p->mask);
+    home_count[home]++;
+    p->home = p->want_home = home;
     p->all_next = all_procs;
     all_procs = p;
     p->state = TASK_READY;
-    enqueue_wake(p);
     plan_dirty = 1;
-    spin_unlock_irqrestore(&sched_lock, fl);
+    spin_unlock_irqrestore(&proc_lock, fl);
+    send_home(p, home);
 }
 
 // Free the user half of a page table tree and the PML4 itself
@@ -208,77 +271,92 @@ static void free_user_space(uint64_t pml4_phys) {
 }
 
 // Free programs that have ended and that no core is still standing on
+// (boot CPU, proc_lock held)
 static void reap_dead(void) {
+    __atomic_store_n(&dead_pending, 0, __ATOMIC_RELAXED);
     process_t** link = &all_procs;
     while (*link) {
         process_t* p = *link;
-        if (p->state == TASK_DEAD && !__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
-            *link = p->all_next;
-            write_serial("[Sched] Freed PID "); write_serial_hex((uint64_t)p->id); write_serial("\n");
-            if (p->cr3) free_user_space(p->cr3);
-            if (p->kernel_stack) kfree(p->kernel_stack);
-            kfree(p);
-            continue;
+        if (p->state == TASK_DEAD) {
+            if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
+                dead_pending = 1;   // try again next tick
+            } else {
+                *link = p->all_next;
+                for (int i = 0; i < MAX_FD; i++) {
+                    if (p->fds[i].is_open) kfree(p->fds[i].data);
+                }
+                if (p->cr3) free_user_space(p->cr3);
+                if (p->kernel_stack) kfree(p->kernel_stack);
+                kfree(p);
+                continue;
+            }
         }
         link = &p->all_next;
     }
 }
 
-static void wake_sleepers(uint64_t now) {
-    for (process_t* p = all_procs; p; p = p->all_next) {
-        if (p->state != TASK_SLEEPING || now < p->wake_ms) continue;
-        p->win_sleep_ms += now - p->sleep_start_ms;
-        p->state = TASK_READY;
-        enqueue_wake(p);
+// --- Hail Mary planning (boot CPU, proc_lock held) --------------------------
+
+// CPU time of p so far, counting the slice it is in right now
+static uint64_t run_estimate(process_t* p, uint64_t now) {
+    uint64_t t = p->run_tsc;
+    if (p->state == TASK_RUNNING && p->cpu >= 0) {
+        struct cpu* c = &cpus[p->cpu];
+        uint64_t since = c->acct_tsc;
+        if (c->current == p && since && now > since) t += now - since;
     }
+    return t;
 }
 
-// --- Hail Mary planning (boot CPU, sched_lock held) ------------------------
+static uint64_t sleep_estimate(process_t* p, uint64_t now) {
+    uint64_t t = p->sleep_tsc;
+    if (p->state == TASK_SLEEPING && now > p->sleep_start_tsc) t += now - p->sleep_start_tsc;
+    return t;
+}
 
 static void replan(uint64_t now) {
     static hm_task_t tasks[SCHED_MAX_CPUS];
     static process_t* procs[SCHED_MAX_CPUS];
     uint64_t pool = program_pool();
-    int periodic = now - last_plan_ms >= PLAN_PERIOD_MS;
+    uint64_t per_ms = tsc_ms();
+    int periodic = now - last_plan_tsc >= PLAN_PERIOD_MS * per_ms;
 
-    // Bring every core's time up to now: a core with its own program may
-    // not have ticked for a while (SMP_SLOW_MS)
-    for (int i = 0; i < cpu_count; i++) {
-        if (cpus[i].online) charge_running(&cpus[i], 0);
-    }
-
-    // Core busy % since the last periodic plan
+    // Core busy % and interrupt rate since the last periodic plan. Read
+    // only: each core keeps its own counters.
     if (periodic) {
-        uint64_t window = now - last_plan_ms;
+        uint64_t window = now - last_plan_tsc;
         for (int i = 0; i < cpu_count; i++) {
-            uint64_t busy = cpus[i].busy_ms - cpus[i].busy_ms_mark;
-            cpus[i].busy_ms_mark = cpus[i].busy_ms;
-            cpus[i].load = window ? (uint32_t)(busy * 100 / window) : 0;
-            if (cpus[i].load > 100) cpus[i].load = 100;
-            uint64_t t = cpus[i].ticks;
-            cpus[i].irq_rate = window ? (uint32_t)((t - cpus[i].ticks_mark) * 1000 / window) : 0;
-            cpus[i].ticks_mark = t;
+            struct cpu* c = &cpus[i];
+            uint64_t busy = c->busy_tsc;
+            uint64_t since = c->acct_tsc;
+            if (c->current && since && now > since) busy += now - since;
+            uint64_t d = busy > c->busy_mark ? busy - c->busy_mark : 0;
+            c->busy_mark = busy;
+            uint64_t load = window ? d * 100 / window : 0;
+            c->load = load > 100 ? 100 : (uint32_t)load;
+            uint64_t t = c->ticks;
+            c->irq_rate = window ? (uint32_t)((t - c->ticks_mark) * 1000 * per_ms / window) : 0;
+            c->ticks_mark = t;
         }
-        last_plan_ms = now;
+        last_plan_tsc = now;
     }
 
     int n = 0;
     for (process_t* p = all_procs; p; p = p->all_next) {
         if (p->state == TASK_DEAD) continue;
-        // Measure what it wanted over its window: time alive minus time asleep
-        uint64_t alive = now - p->win_start_ms;
-        if (alive >= MIN_WINDOW_MS) {
-            uint64_t slept = p->win_sleep_ms;
-            if (p->state == TASK_SLEEPING) {
-                slept += now - p->sleep_start_ms;
-                p->sleep_start_ms = now;
-            }
-            p->demand = hailmary_smooth(p->demand, hailmary_sample(alive, slept));
-            uint64_t used = p->win_run_ms * 100 / alive;
+        // What it wanted over its window: time alive minus time asleep
+        uint64_t alive = now - p->pl_win_start;
+        if (alive >= MIN_WINDOW_MS * per_ms) {
+            uint64_t run = run_estimate(p, now), slept = sleep_estimate(p, now);
+            uint64_t dr = run > p->pl_run_mark ? run - p->pl_run_mark : 0;
+            uint64_t ds = slept > p->pl_sleep_mark ? slept - p->pl_sleep_mark : 0;
+            if (ds > alive) ds = alive;
+            p->demand = hailmary_smooth(p->demand, hailmary_sample(alive / per_ms, ds / per_ms));
+            uint64_t used = dr * 100 / alive;
             p->usage = hailmary_smooth(p->usage, used > 100 ? 100 : (uint32_t)used);
-            p->win_start_ms = now;
-            p->win_run_ms = 0;
-            p->win_sleep_ms = 0;
+            p->pl_win_start = now;
+            p->pl_run_mark = run;
+            p->pl_sleep_mark = slept;
         }
         if (n < SCHED_MAX_CPUS) {
             procs[n] = p;
@@ -288,17 +366,15 @@ static void replan(uint64_t now) {
             tasks[n].mask = p->mask;
             n++;
         } else {
-            p->mask = hm_state.spawn_mask;
+            p->mask = hm_state.spawn_mask ? hm_state.spawn_mask : pool;
         }
     }
 
     hailmary_plan(pool, tasks, n, &hm_state);
 
-    int changed = 0;
     for (int i = 0; i < n; i++) {
         process_t* p = procs[i];
         if (p->mask != tasks[i].mask || p->dedicated != tasks[i].dedicated) {
-            changed = 1;
             write_serial("[HailMary] PID "); write_serial_hex((uint64_t)p->id);
             write_serial(tasks[i].dedicated ? " own core " : " shared cores ");
             write_serial_hex(tasks[i].mask);
@@ -309,7 +385,44 @@ static void replan(uint64_t now) {
         p->heavy = tasks[i].heavy;
         p->dedicated = tasks[i].dedicated;
     }
-    if (changed) kick_mask(pool);   // cores with slowed timers pick up the new plan
+
+    // Homes. A program with its own core lives there. Shared programs stay
+    // where they are while that core is still shared and not over its fair
+    // share; the rest go to the shared core with the fewest.
+    uint64_t shared_cores = 0;
+    int shared_progs = 0;
+    for (int i = 0; i < SMP_MAX_CPUS; i++) home_count[i] = 0;
+    for (int i = 0; i < n; i++) {
+        if (!procs[i]->dedicated) { shared_cores |= procs[i]->mask; shared_progs++; }
+    }
+    int ncores = __builtin_popcountll(shared_cores);
+    uint32_t cap = ncores ? (uint32_t)((shared_progs + ncores - 1) / ncores) : 0;
+    static int8_t keep[SCHED_MAX_CPUS];
+    for (int i = 0; i < n; i++) {
+        process_t* p = procs[i];
+        int w = p->want_home;
+        keep[i] = 0;
+        if (p->dedicated) continue;
+        if (w >= 0 && w < 64 && ((p->mask >> w) & 1) && home_count[w] < cap) {
+            home_count[w]++;
+            keep[i] = 1;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        process_t* p = procs[i];
+        int target;
+        if (p->dedicated && p->mask) target = __builtin_ctzll(p->mask);
+        else if (keep[i] || p->dedicated) continue;
+        else { target = least_loaded(p->mask); home_count[target]++; }
+        if (target == p->want_home) continue;
+        __atomic_store_n(&p->want_home, target, __ATOMIC_RELEASE);
+        // Its home core moves it; that may be the core it is on right now
+        int from = p->home;
+        cpus[from].scan = 1;
+        if (p->state == TASK_RUNNING && p->cpu >= 0) cpus[p->cpu].scan = 1;
+        if (from != 0) smp_kick(from);
+        if (p->state == TASK_RUNNING && p->cpu > 0) smp_kick(p->cpu);
+    }
     plan_dirty = 0;
 }
 
@@ -324,52 +437,51 @@ static inline void fpu_load(process_t* p) {
 }
 
 uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
+    (void)tick_ms;
     struct cpu* c = this_cpu();
-    uint64_t now = sched_now_ms();
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
-
+    uint64_t now = rdtsc();
     process_t* cur = c->current;
     c->kicked = 0;
-    charge_running(c, tick_ms);
+    charge(c, now);
 
-    wake_sleepers(now);
-    reap_dead();
-    if (c->index == 0 && (plan_dirty || now - last_plan_ms >= PLAN_PERIOD_MS)) replan(now);
+    drain_inbox(c);
+    if (c->scan) { c->scan = 0; rescan(c); }
+
+    // The boot CPU keeps the books: frees ended programs and replans
+    if (c->index == 0 && (plan_dirty || dead_pending ||
+                          now - last_plan_tsc >= PLAN_PERIOD_MS * tsc_ms())) {
+        spin_lock(&proc_lock);
+        if (dead_pending) reap_dead();
+        if (plan_dirty || now - last_plan_tsc >= PLAN_PERIOD_MS * tsc_ms()) replan(now);
+        spin_unlock(&proc_lock);
+    }
 
     if (cur) {
-        if (cur->killed && cur->state != TASK_DEAD) {
-            if (cur->state == TASK_READY) queue_remove(cur);
-            cur->state = TASK_DEAD;
-            plan_dirty = 1;
+        if (cur->killed && cur->state != TASK_DEAD) mark_dead(cur);
+        if (cur->state == TASK_RUNNING || cur->state == TASK_SLEEPING) {
+            if (cur->state == TASK_RUNNING) cur->state = TASK_READY;
+            int want = __atomic_load_n(&cur->want_home, __ATOMIC_ACQUIRE);
+            if (want != c->index) send_home(cur, want);  // the plan moved it
+            else if (cur->state == TASK_SLEEPING) sleep_insert(c, cur);
+            else rq_push(c, cur);
         }
-        if (cur->state == TASK_RUNNING) {
-            cur->state = TASK_READY;
-            enqueue(cur);
-        }
-        // TASK_READY: woken while still here, already queued.
-        // TASK_SLEEPING / TASK_DEAD: stays off the queue.
+        // TASK_DEAD: stays off every list until the reaper frees it
     }
+    wake_due(c, now);
 
-    process_t* next = pick_next(c, cur);
-    while (next && next->killed) {   // killed while waiting in the queue
-        next->state = TASK_DEAD;
-        plan_dirty = 1;
-        if (next == cur) break;
-        next = pick_next(c, cur);
-    }
-    if (next && next->state == TASK_DEAD) next = NULL;
-
-    // Leaving a program that still wants to run (preempted, or moved off
-    // this core by a new plan): wake the cores that may take it, since
-    // theirs may have looked at the queue before it was back in it.
-    if (cur && cur != next && cur->state == TASK_READY) {
-        kick_mask(cur->mask ? cur->mask : program_pool());
+    process_t* next;
+    for (;;) {
+        next = rq_pop(c);
+        if (!next) break;
+        if (next->killed) { mark_dead(next); continue; }
+        int want = __atomic_load_n(&next->want_home, __ATOMIC_ACQUIRE);
+        if (want != c->index) { send_home(next, want); continue; }
+        break;
     }
 
     if (next && next == cur) {
         cur->state = TASK_RUNNING;
-        pick_timer(c, cur);
-        spin_unlock_irqrestore(&sched_lock, fl);
+        pick_timer(c, cur, now);
         return current_rsp;
     }
 
@@ -382,6 +494,8 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     }
 
     if (next) {
+        // Just handed over by a core that may still be leaving its stack
+        while (__atomic_load_n(&next->on_cpu, __ATOMIC_ACQUIRE)) __asm__ volatile("pause");
         next->state = TASK_RUNNING;
         next->on_cpu = 1;
         next->cpu = c->index;
@@ -392,41 +506,29 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
         c->syscall_stack = top;
         fpu_load(next);
         __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3) : "memory");
-        pick_timer(c, next);
-        spin_unlock_irqrestore(&sched_lock, fl);
+        pick_timer(c, next, now);
         return next->rsp;
     }
 
     // Nothing to run here: back to this core's idle loop
     c->current = NULL;
     c->current_pid = 0;
-    pick_timer(c, NULL);
-    if (!cur) {
-        spin_unlock_irqrestore(&sched_lock, fl);
-        return current_rsp;
-    }
+    pick_timer(c, NULL, now);
+    if (!cur) return current_rsp;
     __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)kernel_pml4 - HHDM_OFFSET) : "memory");
-    spin_unlock_irqrestore(&sched_lock, fl);
     return c->idle_rsp;
 }
 
 uint64_t sched_exit_current(uint64_t current_rsp) {
     struct cpu* c = this_cpu();
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
-    if (c->current) {
-        c->current->state = TASK_DEAD;
-        plan_dirty = 1;
-    }
-    spin_unlock_irqrestore(&sched_lock, fl);
+    if (c->current) mark_dead(c->current);
     return schedule(current_rsp, 0);
 }
 
 void sched_exit(void) {
     process_t* p = this_cpu()->current;
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
-    if (p) p->state = TASK_DEAD;
-    plan_dirty = 1;
-    spin_unlock_irqrestore(&sched_lock, fl);
+    irq_off();
+    if (p) mark_dead(p);
     // Switch away now, for good
     for (;;) __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR));
 }
@@ -434,40 +536,43 @@ void sched_exit(void) {
 void sched_sleep(uint32_t ms) {
     process_t* p = this_cpu()->current;
     if (!p) return;
-    uint64_t now = sched_now_ms();
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
-    p->wake_ms = now + ms;
-    p->sleep_start_ms = now;
+    uint64_t fl = irq_off();
+    uint64_t now = rdtsc();
+    p->wake_tsc = now + (uint64_t)ms * tsc_ms();
+    p->sleep_start_tsc = now;
     p->state = TASK_SLEEPING;
-    spin_unlock_irqrestore(&sched_lock, fl);
-    // Switch away right now instead of waiting for a tick. A core (maybe
-    // another one) resumes us here once we are woken.
-    while (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == TASK_SLEEPING) {
-        __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
-    }
+    // Switch away right now. This core (or another, if the plan moves us
+    // meanwhile) resumes us here once we are woken.
+    __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
+    irq_restore(fl);
+}
+
+void sched_yield(void) {
+    if (!this_cpu()->current) return;
+    __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
 }
 
 int sched_kill(int pid) {
     int found = 0;
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
     for (process_t* p = all_procs; p; p = p->all_next) {
         if (p->id != pid || p->state == TASK_DEAD) continue;
         found = 1;
         p->killed = 1;
-        if (p->on_cpu && p->cpu > 0) smp_kick(p->cpu);
-        if (!p->on_cpu) {
-            if (p->state == TASK_READY) queue_remove(p);
-            if (p->state == TASK_READY || p->state == TASK_SLEEPING) p->state = TASK_DEAD;
-        }
-        plan_dirty = 1;
+        // Its home core (and the core running it) drop it at their next look
+        int home = p->home, on = p->cpu;
+        cpus[home].scan = 1;
+        if (home != 0) smp_kick(home);
+        if (on > 0 && on != home) smp_kick(on);
     }
-    spin_unlock_irqrestore(&sched_lock, fl);
+    spin_unlock_irqrestore(&proc_lock, fl);
     return found;
 }
 
 int sched_snapshot(sched_info_t* out, int max) {
     int n = 0;
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    uint64_t now = rdtsc();
     for (process_t* p = all_procs; p && n < max; p = p->all_next) {
         if (p->state == TASK_DEAD) continue;
         out[n].id = p->id;
@@ -477,11 +582,11 @@ int sched_snapshot(sched_info_t* out, int max) {
         out[n].usage = p->usage;
         out[n].mask = p->mask;
         out[n].dedicated = p->dedicated;
-        out[n].run_ms = p->run_ms;
+        out[n].run_ms = run_estimate(p, now) / tsc_ms();
         memcpy(out[n].name, p->name, sizeof(p->name));
         n++;
     }
-    spin_unlock_irqrestore(&sched_lock, fl);
+    spin_unlock_irqrestore(&proc_lock, fl);
     // Oldest first
     for (int i = 0; i < n / 2; i++) {
         sched_info_t t = out[i]; out[i] = out[n - 1 - i]; out[n - 1 - i] = t;
@@ -491,17 +596,17 @@ int sched_snapshot(sched_info_t* out, int max) {
 
 int sched_task_count(void) {
     int n = 0;
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
     for (process_t* p = all_procs; p; p = p->all_next) if (p->state != TASK_DEAD) n++;
-    spin_unlock_irqrestore(&sched_lock, fl);
+    spin_unlock_irqrestore(&proc_lock, fl);
     return n;
 }
 
 void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask) {
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
     *shared_mask = hm_state.shared_mask;
     *spawn_mask = hm_state.spawn_mask ? hm_state.spawn_mask : program_pool();
-    spin_unlock_irqrestore(&sched_lock, fl);
+    spin_unlock_irqrestore(&proc_lock, fl);
 }
 
 uint64_t create_process_pml4() {

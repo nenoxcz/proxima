@@ -63,7 +63,7 @@ void terminal_puts(const char* s) {
 #define TERM_INBOX_SIZE 2048
 static char term_inbox[TERM_INBOX_SIZE];
 static volatile uint32_t inbox_head = 0, inbox_tail = 0;
-static spinlock_t inbox_lock = SPINLOCK_INIT;
+spinlock_t inbox_lock = SPINLOCK_INIT;
 
 void terminal_post(const char* s) {
     uint64_t fl = spin_lock_irqsave(&inbox_lock);
@@ -262,6 +262,51 @@ static void cmd_cpus(void) {
     terminal_puts(", new programs go to "); terminal_put_mask(spawn); terminal_putc('\n');
 }
 
+// Each named lock: times taken, times a core had to wait, and the average
+// wait in TSC cycles. `locks reset` zeroes them before a measurement.
+static void locks_out(const char* s) {
+    terminal_puts(s);
+    write_serial(s);   // so a test run can read the numbers from the log
+}
+
+static void locks_num(uint64_t v, int width) {
+    char tmp[24], out[32];
+    int i = 0, n = 0;
+    if (v == 0) tmp[i++] = '0';
+    while (v > 0) { tmp[i++] = (char)('0' + v % 10); v /= 10; }
+    for (int k = i; k < width; k++) out[n++] = ' ';
+    while (i > 0) out[n++] = tmp[--i];
+    out[n] = 0;
+    locks_out(out);
+}
+
+// Each named lock: times taken, times a core had to wait, and the average
+// wait in TSC cycles. `locks reset` zeroes them before a measurement.
+static void cmd_locks(const char* arg) {
+    if (str_eq(arg, "reset")) {
+        lockstat_reset();
+        terminal_puts("Lock counters zeroed.\n");
+        return;
+    }
+    const lockstat_entry_t* e;
+    int n = lockstat_list(&e);
+    locks_out("LOCK      TAKEN   WAITED  AVG WAIT\n");
+    for (int i = 0; i < n; i++) {
+        spinlock_t* l = e[i].lock;
+        uint64_t taken = l->acquired, waited = l->contended;
+        char name[8];
+        int len = 0;
+        while (e[i].name[len] && len < 6) { name[len] = e[i].name[len]; len++; }
+        while (len < 6) name[len++] = ' ';
+        name[len] = 0;
+        locks_out(name);
+        locks_num(taken, 9);
+        locks_num(waited, 9);
+        locks_num(waited ? l->wait_cycles / waited : 0, 10);
+        locks_out("\n");
+    }
+}
+
 static void cmd_help(void) {
     terminal_puts("Commands:\n");
     terminal_puts("  help        show this list\n");
@@ -272,6 +317,7 @@ static void cmd_help(void) {
     terminal_puts("  kill PID    stop a program\n");
     terminal_puts("  mem         memory usage\n");
     terminal_puts("  cpus        CPU cores and the Hail Mary plan\n");
+    terminal_puts("  locks       how often cores waited on each lock\n");
     terminal_puts("  uptime      time since boot\n");
     terminal_puts("  echo TEXT   print text\n");
     terminal_puts("  serial on   copy program output to the serial port\n");
@@ -307,6 +353,8 @@ static void terminal_execute(char* line) {
         cmd_mem();
     } else if (str_eq(line, "cpus")) {
         cmd_cpus();
+    } else if (str_eq(line, "locks")) {
+        cmd_locks(arg);
     } else if (str_eq(line, "uptime")) {
         terminal_puts("Uptime: "); terminal_putnum(timer_ticks / 18);
         terminal_puts(" s ("); terminal_putnum(timer_ticks); terminal_puts(" ticks)\n");

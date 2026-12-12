@@ -7,6 +7,11 @@
 
 struct process;
 
+#define SMP_PAGE_MAG     32   // free pages a core keeps for itself
+#define SMP_PAGE_BATCH   16   // pages moved to or from the shared pool at once
+#define SMP_HEAP_CLASSES 7    // small blocks of 32, 64, ... 2048 bytes
+#define SMP_HEAP_KEEP    32   // freed blocks a core keeps per size class
+
 // Per-CPU data. GS points at this CPU's entry while in the kernel (swapgs on
 // every entry from and exit to ring 3), so the first fields have fixed
 // offsets that the syscall and interrupt stubs use.
@@ -23,21 +28,40 @@ struct cpu {
     struct process* current;       // program running here, NULL when idle
     volatile int current_pid;      // its PID, 0 when idle (for display)
     uint64_t idle_rsp;             // saved idle context while a program runs
-    uint64_t busy_ms;              // time spent running programs
-    uint64_t busy_ms_mark;         // busy_ms at the last plan
-    uint32_t load;                 // % busy over the last plan window
-    uint64_t ticks_mark;           // ticks at the last plan
+    uint32_t load;                 // % busy over the last plan window (planner writes)
+    uint64_t ticks_mark;           // ticks at the last plan (planner only)
     uint32_t irq_rate;             // timer interrupts per second over the last plan window
+    uint64_t busy_tsc;             // TSC cycles spent running programs (this core writes)
+    uint64_t busy_mark;            // busy estimate at the last plan (planner only)
     uint64_t acct_tsc;             // TSC when this core last charged time to a program
-    uint32_t acct_rem_us;          // leftover microseconds not yet charged
-    uint8_t timer_mode;            // SMP_TIMER_FAST / SLOW / OFF (APs only)
+    uint8_t timer_mode;            // SMP_TIMER_FAST / SLOW / OFF, for display (APs only)
     volatile uint8_t kicked;       // a wake-up IPI is on its way
+    volatile uint8_t scan;         // someone asked this core to look over its programs
+    uint64_t timer_deadline;       // TSC when the armed one-shot timer fires, 0 = none
+
+    // Local Hop: this core's own programs. Only this core touches these,
+    // with interrupts off, so they need no lock.
+    struct process* rq_head;       // ready to run here, in order
+    struct process* rq_tail;
+    struct process* sleepers;      // asleep here, soonest wake first
+
+    // Cross Hop: other cores hand programs to this one by pushing them here
+    // (lock-free), then kick it with an IPI. This core empties it in schedule.
+    struct process* volatile inbox;
+
+    // Per-core memory caches (mm/pmm.c, mm/heap.c). Only this core touches
+    // them, with interrupts off, so most allocations take no lock.
+    uint32_t page_mag_n;
+    uint64_t page_mag[SMP_PAGE_MAG];   // free physical pages kept here
+    void* heap_cache[SMP_HEAP_CLASSES];    // freed small blocks, per size class
+    uint16_t heap_cache_n[SMP_HEAP_CLASSES];
 };
 
-// Sleep Hop: an AP's LAPIC timer only ticks as often as it has to.
+// Sleep Hop: an AP's LAPIC timer fires once, only when it has to:
 //   FAST  10 ms   more than one program wants this core
 //   SLOW  250 ms  one program has the core to itself (Hail Mary own core)
 //   OFF           nothing to run; the core sleeps until an IPI wakes it
+// and in every mode no later than the moment its next sleeper is due.
 #define SMP_TIMER_FAST 0
 #define SMP_TIMER_SLOW 1
 #define SMP_TIMER_OFF  2
@@ -58,6 +82,7 @@ static inline struct cpu* this_cpu(void) {
 extern struct cpu cpus[SMP_MAX_CPUS];
 extern int cpu_count;          // CPUs listed by ACPI
 extern volatile int cpus_online;
+extern volatile int smp_percpu_ready; // GS points at this CPU's entry
 
 // Bring up every CPU in the MADT. Call on the boot CPU with interrupts off,
 // after the heap, GDT and IDT exist. Safe when ACPI is missing (stays 1 CPU).
@@ -70,7 +95,7 @@ void smp_init(uint64_t rsdp_phys);
 struct cpu* smp_this_cpu(void);
 void smp_timer_tick(void);     // LAPIC timer interrupt
 uint64_t smp_ap_mask(void);    // online CPUs except CPU 0, as a bit mask
-void smp_set_timer_mode(struct cpu* c, int mode); // call on that CPU
+void smp_timer_oneshot(uint64_t tsc_from_now);    // arm this CPU's timer; 0 stops it
 uint32_t smp_timer_period_ms(struct cpu* c);
 void smp_kick(int cpu);        // wake-up IPI: makes that CPU run the scheduler
 extern uint64_t tsc_per_ms;    // TSC ticks per millisecond, 0 if unknown

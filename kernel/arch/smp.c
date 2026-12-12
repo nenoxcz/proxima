@@ -138,7 +138,10 @@ void smp_early_init(void) {
     cpus[0].index = 0;
     cpus[0].online = 1;
     cpu_set_gs(&cpus[0]);
+    smp_percpu_ready = 1;
 }
+
+volatile int smp_percpu_ready = 0;
 
 struct cpu* smp_this_cpu(void) {
     return this_cpu();
@@ -163,12 +166,14 @@ static void tsc_calibrate(void) {
     write_serial("[SMP] TSC per ms: "); write_serial_hex(tsc_per_ms); write_serial("\n");
 }
 
-void smp_set_timer_mode(struct cpu* c, int mode) {
-    if (c->index == 0 || c->timer_mode == mode) return;
-    c->timer_mode = (uint8_t)mode;
-    if (mode == SMP_TIMER_OFF) lapic_timer_stop();
-    else if (mode == SMP_TIMER_SLOW) lapic_timer_start(lapic_timer_count * (SMP_SLOW_MS * SMP_TIMER_HZ / 1000));
-    else lapic_timer_start(lapic_timer_count);
+// Fire this core's timer once, after the given number of TSC cycles
+void smp_timer_oneshot(uint64_t tsc_from_now) {
+    if (!tsc_from_now || !tsc_per_ms || !lapic_timer_count) { lapic_timer_stop(); return; }
+    // lapic_timer_count counts per (1000 / SMP_TIMER_HZ) ms
+    uint64_t count = tsc_from_now * lapic_timer_count / (tsc_per_ms * (1000 / SMP_TIMER_HZ));
+    if (count == 0) count = 1;
+    if (count > 0xFFFFFFFFULL) count = 0xFFFFFFFFULL;
+    lapic_timer_oneshot((uint32_t)count);
 }
 
 uint32_t smp_timer_period_ms(struct cpu* c) {
@@ -202,6 +207,7 @@ static void ap_main(uint64_t index) {
     syscall_init();   // syscall MSRs are per CPU
     lapic_enable();
     lapic_timer_start(lapic_timer_count);
+    me->timer_deadline = ~0ULL;   // periodic until the scheduler arms it once
     __atomic_store_n(&me->online, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&cpus_online, 1, __ATOMIC_SEQ_CST);
     // Idle loop. The scheduler runs programs on this core from the timer

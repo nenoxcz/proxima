@@ -11,6 +11,7 @@ typedef struct {
     uint32_t size;
     uint32_t offset;
     int is_open;
+    uint8_t* data;      // whole file, read from disk on the first read
 } file_t;
 
 // --- Process Control Block (PCB) & Scheduler ---
@@ -27,12 +28,18 @@ typedef struct process {
     uint64_t cr3;               // page table root physical address
     void* kernel_stack;         // base pointer of allocated kernel stack
     file_t fds[MAX_FD];
-    struct process* next;       // ready queue
-    struct process* all_next;   // list of every program
+    struct process* next;       // link in its core's run queue, sleep list or inbox
+    struct process* all_next;   // list of every program (proc_lock)
     char name[13];
     volatile uint32_t on_cpu;   // 1 while some CPU is still on its kernel stack
     int cpu;                    // core it last ran on
     volatile int killed;
+
+    // Which core owns it. Only the home core moves it between its run queue
+    // and sleep list. The planner writes want_home; the home core then hands
+    // the program over through the new core's inbox.
+    int home;
+    volatile int want_home;
 
     // Hail Mary core planning
     uint64_t mask;              // cores it may run on
@@ -40,10 +47,12 @@ typedef struct process {
     uint32_t demand;            // % of a core it wants (smoothed)
     uint32_t usage;             // % of a core it got (smoothed)
 
-    // Time accounting, in ms since boot
-    uint64_t wake_ms, sleep_start_ms;
-    uint64_t win_start_ms, win_run_ms, win_sleep_ms;
-    uint64_t run_ms;            // total CPU time
+    // Time, in TSC cycles. The home core only adds to run_tsc and sleep_tsc;
+    // the planner keeps its own marks, so the two never write the same field.
+    uint64_t wake_tsc, sleep_start_tsc;
+    uint64_t run_tsc;           // total CPU time
+    uint64_t sleep_tsc;         // total time asleep (finished naps)
+    uint64_t pl_win_start, pl_run_mark, pl_sleep_mark; // planner only
 } process_t;
 
 // Program running on this CPU (NULL when the CPU is idle)
@@ -68,6 +77,7 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms);  // timer interrupt
 uint64_t sched_exit_current(uint64_t current_rsp);  // a user fault: drop this program
 void sched_exit(void) __attribute__((noreturn));    // sys_exit
 void sched_sleep(uint32_t ms);                      // sys_sleep
+void sched_yield(void);                             // sys_yield: let others run
 int sched_kill(int pid);
 uint64_t sched_now_ms(void);
 int sched_snapshot(sched_info_t* out, int max);

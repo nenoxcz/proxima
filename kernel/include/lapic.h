@@ -16,6 +16,7 @@ void lapic_send_init(uint32_t apic_id);
 void lapic_send_startup(uint32_t apic_id, uint8_t vector_page);
 uint32_t lapic_calibrate_timer(void); // LAPIC timer counts per 10 ms (divide 16)
 void lapic_timer_start(uint32_t count_per_tick); // periodic, LAPIC_TIMER_VECTOR
+void lapic_timer_oneshot(uint32_t count);
 void lapic_timer_stop(void);
 void lapic_send_ipi(uint32_t apic_id, uint8_t vector);
 

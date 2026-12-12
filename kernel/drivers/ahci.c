@@ -194,7 +194,7 @@ void ahci_init() {
 }
 
 // One command slot, shared by every core
-static spinlock_t ahci_lock = SPINLOCK_INIT;
+spinlock_t ahci_lock = SPINLOCK_INIT;
 static int ahci_read_locked(uint64_t lba, uint32_t count, uint16_t* buf);
 
 int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {

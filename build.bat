@@ -48,7 +48,7 @@ if %ERRORLEVEL% neq 0 (
 rmdir /s /q build\obj
 
 :: Compile and link the user programs
-for %%P in (hello spin nap bench) do (
+for %%P in (hello spin nap bench storm) do (
     echo Compiling user\%%P.c...
     %CLANG% -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra -c user\%%P.c -o %%P.o
     if !ERRORLEVEL! neq 0 (

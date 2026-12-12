@@ -102,6 +102,12 @@ void lapic_timer_start(uint32_t count_per_tick) {
     wr(LAPIC_TIMER_INIT, count_per_tick);
 }
 
+void lapic_timer_oneshot(uint32_t count) {
+    wr(LAPIC_TIMER_DIV, 0x3);
+    wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR);             // one-shot
+    wr(LAPIC_TIMER_INIT, count);
+}
+
 void lapic_timer_stop(void) {
     wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | (1 << 16)); // masked
     wr(LAPIC_TIMER_INIT, 0);
