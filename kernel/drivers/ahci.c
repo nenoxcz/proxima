@@ -6,6 +6,7 @@
 #include "pci.h"
 #include "ahci.h"
 #include "spinlock.h"
+#include "smp.h"
 
 typedef volatile struct {
     uint32_t clb;
@@ -106,6 +107,7 @@ typedef struct {
 } FIS_REG_H2D_t;
 
 static HBA_mem_t* hba = NULL;
+static int ahci_slots = 1;
 
 void stop_port(HBA_port_t* port) {
     port->cmd &= ~0x0001;
@@ -177,100 +179,89 @@ void ahci_init() {
     
     uint8_t* fis_bytes = (uint8_t*)fis_page;
     for (int i = 0; i < 4096; i++) fis_bytes[i] = 0;
+    uint64_t ct_phys = 0;
     
+    // One command table per slot (256 bytes each, 16 to a page), so every
+    // core can have its own slot and issue commands without a shared lock
     HBA_cmd_header_t* cmd_hdr = (HBA_cmd_header_t*)cl_page;
-    void* ct_phys = pmm_alloc_page();
-    void* ct_page = (void*)((uint64_t)ct_phys + HHDM_OFFSET);
-    
-    uint8_t* ct_bytes = (uint8_t*)ct_page;
-    for (int i = 0; i < 4096; i++) ct_bytes[i] = 0;
-    
-    cmd_hdr[0].ctba = (uint32_t)(uint64_t)ct_phys;
-    cmd_hdr[0].ctbau = (uint32_t)((uint64_t)ct_phys >> 32);
-    cmd_hdr[0].prdtl = 1;
+    ahci_slots = (int)((hba->cap >> 8) & 0x1F) + 1;
+    for (int i = 0; i < ahci_slots; i++) {
+        if (i % 16 == 0) {
+            ct_phys = (uint64_t)pmm_alloc_page();
+            uint8_t* ct_bytes = (uint8_t*)(ct_phys + HHDM_OFFSET);
+            for (int k = 0; k < 4096; k++) ct_bytes[k] = 0;
+        }
+        uint64_t t = ct_phys + (uint64_t)(i % 16) * 256;
+        cmd_hdr[i].ctba = (uint32_t)t;
+        cmd_hdr[i].ctbau = (uint32_t)(t >> 32);
+        cmd_hdr[i].prdtl = 1;
+    }
+    write_serial("[AHCI] Command slots: "); write_serial_hex((uint64_t)ahci_slots); write_serial("\n");
     
     start_port(port);
     write_serial("[AHCI] Port 0 initialized.\n");
 }
 
-// One command slot, shared by every core
+// Each core issues on its own command slot (core index modulo the slot
+// count). The HBA runs queued slots one after another, so cores never wait
+// on each other in software; the per-slot lock only matters when there are
+// more cores than slots. ahci_lock is kept for `locks`: it counts commands.
 spinlock_t ahci_lock = SPINLOCK_INIT;
-static int ahci_read_locked(uint64_t lba, uint32_t count, uint16_t* buf);
+static spinlock_t slot_lock[32];
 
 int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
-    if (hba == NULL) return 0;
-    uint64_t fl = spin_lock_irqsave(&ahci_lock);
-    int ok = ahci_read_locked(lba, count, buf);
-    spin_unlock_irqrestore(&ahci_lock, fl);
-    return ok;
-}
-
-static int ahci_read_locked(uint64_t lba, uint32_t count, uint16_t* buf) {
+    if (hba == NULL || count == 0 || count > 8192) return 0;
+    int slot = smp_percpu_ready ? this_cpu()->index % ahci_slots : 0;
+    uint64_t fl = spin_lock_irqsave(&slot_lock[slot]);
+    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
     HBA_port_t* port = &hba->ports[0];
-    
-    port->is = (uint32_t)-1;
-    int spin = 0;
-    int slot = 0;
-    
+
     uint64_t cl_phys = ((uint64_t)port->clbu << 32) | port->clb;
-    HBA_cmd_header_t* cl = (HBA_cmd_header_t*)(cl_phys + HHDM_OFFSET);
-    HBA_cmd_header_t* cmd_hdr = &cl[slot];
-    
+    HBA_cmd_header_t* cmd_hdr = &((HBA_cmd_header_t*)(cl_phys + HHDM_OFFSET))[slot];
     cmd_hdr->cfl = sizeof(FIS_REG_H2D_t) / sizeof(uint32_t);
     cmd_hdr->w = 0;
     cmd_hdr->prdtl = 1;
-    
+    cmd_hdr->prdbc = 0;
+
     uint64_t ctba = ((uint64_t)cmd_hdr->ctbau << 32) | cmd_hdr->ctba;
     HBA_cmd_table_t* cmd_tbl = (HBA_cmd_table_t*)(ctba + HHDM_OFFSET);
     uint64_t buf_phys = (uint64_t)buf - HHDM_OFFSET;
     cmd_tbl->prdt_entry[0].dba = (uint32_t)buf_phys;
     cmd_tbl->prdt_entry[0].dbau = (uint32_t)(buf_phys >> 32);
     cmd_tbl->prdt_entry[0].dbc = (count * 512) - 1;
-    cmd_tbl->prdt_entry[0].i = 1;
-    
+    cmd_tbl->prdt_entry[0].i = 0;
+
     FIS_REG_H2D_t* fis = (FIS_REG_H2D_t*)(cmd_tbl->cfis);
     uint8_t* fis_bytes = (uint8_t*)fis;
     for (size_t i = 0; i < sizeof(FIS_REG_H2D_t); i++) fis_bytes[i] = 0;
-    
     fis->fis_type = 0x27;
     fis->c = 1;
-    fis->command = 0x25;
-    
+    fis->command = 0x25;          // READ DMA EXT
     fis->lba0 = (uint8_t)lba;
     fis->lba1 = (uint8_t)(lba >> 8);
     fis->lba2 = (uint8_t)(lba >> 16);
     fis->device = 0x40;
-    
     fis->lba3 = (uint8_t)(lba >> 24);
     fis->lba4 = (uint8_t)(lba >> 32);
     fis->lba5 = (uint8_t)(lba >> 40);
-    
     fis->countl = (uint8_t)count;
     fis->counth = (uint8_t)(count >> 8);
-    
-    while ((port->tfd & (0x80 | 0x08)) && spin < 1000000) {
-        spin++;
-    }
-    if (spin == 1000000) {
-        write_serial("[AHCI] Port hung!\n");
-        return 0;
-    }
-    
-    port->ci = (1 << slot);
-    
-    while (1) {
-        if ((port->ci & (1 << slot)) == 0) break;
-        if (port->is & (1 << 30)) {
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    port->ci = 1U << slot;        // write-1-to-set: other slots are untouched
+
+    int ok = 1;
+    while (port->ci & (1U << slot)) {
+        if (port->is & (1U << 30)) {   // task file error
             write_serial("[AHCI] Disk read error!\n");
-            return 0;
+            port->is = 1U << 30;
+            ok = 0;
+            break;
         }
+        __asm__ volatile("pause");
     }
-    
-    if (port->is & (1 << 30)) {
-        write_serial("[AHCI] Disk read error (post)!\n");
-        return 0;
-    }
-    return 1;
+    spin_unlock_irqrestore(&slot_lock[slot], fl);
+    return ok;
 }
 
 // --- GPT & FAT32 File System ---

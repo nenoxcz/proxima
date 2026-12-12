@@ -12,6 +12,8 @@
 #define PTE_WRITE   (1ULL << 1)
 #define PTE_USER    (1ULL << 2)
 #define PTE_HUGE    (1ULL << 7)
+#define PTE_SHARED  (1ULL << 9)   // available bit: page belongs to the file
+                                  // cache, not to the program; never freed
 
 // Physical memory manager (mm/pmm.c)
 extern uint64_t phys_mem_offset;

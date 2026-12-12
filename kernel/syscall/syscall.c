@@ -11,6 +11,7 @@
 #include "cpu.h"
 #include "terminal.h"
 #include "smp.h"
+#include "fcache.h"
 
 
 // --- Rabbit Gate --------------------------------------------------------
@@ -85,8 +86,20 @@ __asm__(
     "movslq %gs:" STR(CPU_OFF_INDEX) ", %rax\n\t"
     "swapgs\n\t"
     "sysretq\n\t"
-    "4:\n\t"                           // uptime_ms = timer_ticks * 54925 / 1000
+    "4:\n\t"                           // uptime_ms from the TSC, like sched_now_ms
     "movq %rdx, %gs:16\n\t"
+    "cmpq $0, tsc_ms_mult(%rip)\n\t"
+    "je 5f\n\t"
+    "rdtsc\n\t"
+    "shlq $32, %rdx\n\t"
+    "orq %rdx, %rax\n\t"
+    "subq tsc_boot(%rip), %rax\n\t"
+    "mulq tsc_ms_mult(%rip)\n\t"     // high half of (tsc - boot) * mult
+    "movq %rdx, %rax\n\t"
+    "movq %gs:16, %rdx\n\t"
+    "swapgs\n\t"
+    "sysretq\n\t"
+    "5:\n\t"                           // not calibrated yet: timer_ticks * 54925 / 1000
     "movq timer_ticks(%rip), %rax\n\t"
     "imulq $54925, %rax, %rax\n\t"
     "shrq $3, %rax\n\t"
@@ -256,6 +269,7 @@ static void sys_open(struct regs* r) {
     current_process->fds[fd].offset = 0;
     current_process->fds[fd].is_open = 1;
     current_process->fds[fd].data = NULL;
+    current_process->fds[fd].fc = NULL;
     r->rax = (uint64_t)fd;
 }
 
@@ -281,22 +295,28 @@ static void sys_read(struct regs* r) {
         return;
     }
 
-    // Lazy Hop: the disk is read once, on the first read after open; every
-    // read after that is a copy from memory.
-    if (!f->data) {
-        uint8_t* data = (uint8_t*)kmalloc(f->size);
-        if (!data) {
-            r->rax = (uint64_t)-1;
-            return;
+    // Zero-copy Hop: the file comes from the shared page cache, read from
+    // the disk once for the life of the system. Only when the cache is full
+    // does the program get its own copy (read once per open).
+    if (!f->fc && !f->data) f->fc = fcache_get(f->start_cluster, f->size);
+    if (f->fc) {
+        to_read = fcache_copy(f->fc, f->offset, (void*)buf, to_read);
+    } else {
+        if (!f->data) {
+            uint8_t* data = (uint8_t*)kmalloc(f->size);
+            if (!data) {
+                r->rax = (uint64_t)-1;
+                return;
+            }
+            if (fat32_read_file(f->start_cluster, f->size, data) != f->size) {
+                kfree(data);
+                r->rax = (uint64_t)-1;
+                return;
+            }
+            f->data = data;
         }
-        if (fat32_read_file(f->start_cluster, f->size, data) != f->size) {
-            kfree(data);
-            r->rax = (uint64_t)-1;
-            return;
-        }
-        f->data = data;
+        memcpy((void*)buf, f->data + f->offset, to_read);
     }
-    memcpy((void*)buf, f->data + f->offset, to_read);
     f->offset += to_read;
     r->rax = to_read;
 }
@@ -310,8 +330,60 @@ static void sys_close(struct regs* r) {
     current_process->fds[fd].is_open = 0;
     kfree(current_process->fds[fd].data);
     current_process->fds[fd].data = NULL;
+    current_process->fds[fd].fc = NULL;
     r->rax = 0;
 }
+
+// Map an open file into the program, read-only, and return its address.
+// The pages are the file cache's own: nothing is copied, and every program
+// that maps the same file shares the same memory.
+#define MAP_BASE 0x10000000ULL
+#define MAP_TOP  0x40000000ULL
+static void sys_map_file(struct regs* r) {
+    int fd = (int)r->rdi;
+    process_t* p = current_process;
+    if (!p || fd < 0 || fd >= MAX_FD || !p->fds[fd].is_open) {
+        r->rax = 0;
+        return;
+    }
+    file_t* f = &p->fds[fd];
+    if (!f->fc) f->fc = fcache_get(f->start_cluster, f->size);
+    if (!f->fc || f->fc->npages == 0) {
+        r->rax = 0;
+        return;
+    }
+    // A file is mapped once per program: mapping it again gives back the
+    // same address (the pages never change, so there is nothing to redo)
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (p->maps[i].fc == f->fc) {
+            r->rax = p->maps[i].at;
+            return;
+        }
+        if (!p->maps[i].fc && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+        r->rax = 0;
+        return;
+    }
+    if (p->map_next < MAP_BASE) p->map_next = MAP_BASE;
+    uint64_t at = p->map_next;
+    uint64_t len = (uint64_t)f->fc->npages * PAGE_SIZE;
+    if (at + len > MAP_TOP) {
+        r->rax = 0;
+        return;
+    }
+    p->map_next = at + len + PAGE_SIZE;   // leave a gap page between files
+    uint64_t* pml4 = (uint64_t*)(p->cr3 + HHDM_OFFSET);
+    for (uint32_t i = 0; i < f->fc->npages; i++)
+        vmm_map_page(pml4, at + (uint64_t)i * PAGE_SIZE, f->fc->phys[i],
+                     PTE_PRESENT | PTE_USER | PTE_SHARED);
+    p->maps[slot].fc = f->fc;
+    p->maps[slot].at = at;
+    r->rax = at;
+}
+
+static void sys_batch(struct regs* r);
 
 typedef void (*syscall_fn)(struct regs*);
 
@@ -326,7 +398,39 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_UPTIME_MS] = sys_uptime_ms,
     [SYS_GETPID]    = sys_getpid,
     [SYS_YIELD]     = sys_yield,
+    [SYS_MAP_FILE]  = sys_map_file,
+    [SYS_BATCH]     = sys_batch,
 };
+
+// Batch Hop: run up to BATCH_MAX system calls for one trip into the kernel.
+// Each entry goes through the same table and the same pointer checks as a
+// call on its own; a batch inside a batch is refused. Returns how many
+// entries ran.
+static void sys_batch(struct regs* r) {
+    uint64_t arr = r->rdi;
+    uint64_t n = r->rsi;
+    if (n > BATCH_MAX || !user_range_ok(arr, n * sizeof(sys_batch_t), 1)) {
+        r->rax = (uint64_t)-1;
+        return;
+    }
+    sys_batch_t* e = (sys_batch_t*)arr;
+    struct regs t = *r;
+    uint64_t i;
+    for (i = 0; i < n; i++) {
+        uint64_t nr = e[i].nr;
+        t.rax = nr;
+        t.rdi = e[i].a;
+        t.rsi = e[i].b;
+        t.rdx = e[i].c;
+        if (nr < SYS_COUNT && nr != SYS_BATCH && syscall_table[nr]) {
+            syscall_table[nr](&t);
+        } else {
+            t.rax = (uint64_t)-1;
+        }
+        e[i].ret = t.rax;
+    }
+    r->rax = i;
+}
 
 void syscall_handler(struct regs* r) {
     uint64_t n = r->rax;

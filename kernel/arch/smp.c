@@ -152,6 +152,8 @@ void smp_timer_tick(void) {
 }
 
 uint64_t tsc_per_ms = 0;
+uint64_t tsc_boot = 0, tsc_ms_mult = 0;
+extern uint64_t timer_ticks;
 
 static inline uint64_t rdtsc_now(void) {
     uint32_t lo, hi;
@@ -163,6 +165,10 @@ static void tsc_calibrate(void) {
     uint64_t t0 = rdtsc_now();
     pit_delay_us(10000);
     tsc_per_ms = (rdtsc_now() - t0) / 10;
+    // Carry on from the PIT's count, so uptime never jumps
+    uint64_t ms = timer_ticks * 54925 / 1000;
+    tsc_boot = rdtsc_now() - ms * tsc_per_ms;
+    __atomic_store_n(&tsc_ms_mult, ~0ULL / tsc_per_ms, __ATOMIC_RELEASE);
     write_serial("[SMP] TSC per ms: "); write_serial_hex(tsc_per_ms); write_serial("\n");
 }
 
@@ -195,6 +201,40 @@ uint64_t smp_ap_mask(void) {
     return mask;
 }
 
+// TSC sync. Some machines (and QEMU) start each AP's TSC from zero when it
+// wakes, so the same moment reads differently on each core. The kernel keeps
+// time and sleep deadlines in TSC cycles and programs move between cores, so
+// each AP asks the boot CPU for its TSC and sets its own to match. A core
+// already within 10 us is left alone (real machines are usually in step).
+static volatile int tsc_sync_req = 0;
+static volatile uint64_t tsc_sync_val = 0;
+static volatile int64_t tsc_skew[SMP_MAX_CPUS];
+
+static void ap_sync_tsc(int index) {
+    __atomic_store_n(&tsc_sync_req, index, __ATOMIC_RELEASE);
+    uint64_t v;
+    while (!(v = __atomic_load_n(&tsc_sync_val, __ATOMIC_ACQUIRE))) __asm__ volatile("pause");
+    int64_t skew = (int64_t)(rdtsc_now() - v);
+    tsc_skew[index] = skew;
+    int64_t limit = (int64_t)(tsc_per_ms / 100);
+    if (skew > limit || skew < -limit) wrmsr(0x10, v);   // IA32_TIME_STAMP_COUNTER
+    __atomic_store_n(&tsc_sync_val, 0, __ATOMIC_RELEASE);
+}
+
+// Boot CPU side: wait up to ms for core index to come online, answering its
+// TSC request on the way
+static void bsp_wait_ap(int index, int ms) {
+    struct cpu* c = &cpus[index];
+    uint64_t end = rdtsc_now() + (uint64_t)ms * (tsc_per_ms ? tsc_per_ms : 1000000);
+    while (!__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) && rdtsc_now() < end) {
+        if (__atomic_load_n(&tsc_sync_req, __ATOMIC_ACQUIRE) == index) {
+            tsc_sync_req = 0;
+            __atomic_store_n(&tsc_sync_val, rdtsc_now(), __ATOMIC_RELEASE);
+        }
+        __asm__ volatile("pause");
+    }
+}
+
 static void ap_main(uint64_t index) __attribute__((noreturn, used));
 static void ap_main(uint64_t index) {
     struct cpu* me = &cpus[index];
@@ -205,6 +245,7 @@ static void ap_main(uint64_t index) {
     cpu_set_gs(me);
     idt_load();
     syscall_init();   // syscall MSRs are per CPU
+    ap_sync_tsc((int)index);
     lapic_enable();
     lapic_timer_start(lapic_timer_count);
     me->timer_deadline = ~0ULL;   // periodic until the scheduler arms it once
@@ -304,12 +345,12 @@ void smp_init(uint64_t rsdp_phys) {
         pit_delay_us(10000);
         for (int tries = 0; tries < 2 && !c->online; tries++) {
             lapic_send_startup(c->lapic_id, (uint8_t)(page >> 12));
-            for (int w = 0; w < 100 && !__atomic_load_n(&c->online, __ATOMIC_ACQUIRE); w++) {
-                pit_delay_us(1000);
-            }
+            bsp_wait_ap(i, 100);
         }
         write_serial(c->online ? "[SMP] CPU online, LAPIC id " : "[SMP] CPU did not start, LAPIC id ");
-        write_serial_hex(c->lapic_id); write_serial("\n");
+        write_serial_hex(c->lapic_id);
+        if (c->online) { write_serial(", TSC was off by "); write_serial_hex((uint64_t)tsc_skew[i]); }
+        write_serial("\n");
     }
 
     // Drop the identity map again; nothing below 2 MB runs any more

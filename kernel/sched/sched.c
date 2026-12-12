@@ -61,8 +61,12 @@ static inline uint64_t rdtsc(void) {
 
 static inline uint64_t tsc_ms(void) { return tsc_per_ms ? tsc_per_ms : 1000000; }
 
+// Milliseconds since boot, to the cycle: from the TSC once it is calibrated,
+// from the PIT count (55 ms steps) before that
 uint64_t sched_now_ms(void) {
-    return timer_ticks * 54925 / 1000; // PIT runs at 18.2065 Hz
+    uint64_t m = __atomic_load_n(&tsc_ms_mult, __ATOMIC_ACQUIRE);
+    if (!m) return timer_ticks * 54925 / 1000; // PIT runs at 18.2065 Hz
+    return (uint64_t)(((unsigned __int128)(rdtsc() - tsc_boot) * m) >> 64);
 }
 
 static uint64_t program_pool(void) {
@@ -70,15 +74,7 @@ static uint64_t program_pool(void) {
     return aps ? aps : 1; // only core 0 when it is alone
 }
 
-static inline uint64_t irq_off(void) {
-    uint64_t fl;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) : : "memory");
-    return fl;
-}
-
-static inline void irq_restore(uint64_t fl) {
-    if (fl & 0x200) __asm__ volatile("sti" : : : "memory");
-}
+#define irq_off irq_save
 
 // --- Cross Hop: handing a program to another core ---------------------------
 
@@ -185,8 +181,24 @@ static void charge(struct cpu* c, uint64_t now) {
 // Sleep Hop: arm the timer for the next moment this core must decide
 // something, and no sooner
 static void pick_timer(struct cpu* c, process_t* running, uint64_t now) {
-    if (c->index == 0) return;   // core 0 keeps the PIT for the GUI and the clock
     uint64_t want = 0;
+    if (c->index == 0) {
+        // Core 0 keeps the PIT for the GUI and the clock, but the PIT only
+        // comes every 55 ms. Its own LAPIC timer covers anything due sooner:
+        // a sleeper's wake time and a fair 10 ms slice when programs queue.
+        if (c->rq_head) want = now + SLICE_MS * tsc_ms();
+        if (c->sleepers) {
+            uint64_t w = c->sleepers->wake_tsc;
+            if (w <= now) w = now + 1;
+            if (!want || w < want) want = w;
+        }
+        if (want && want - now >= PIT_TICK_MS * tsc_ms()) want = 0;
+        if (!want) return;      // the PIT is soon enough; a stale shot is harmless
+        if (c->timer_deadline > now && c->timer_deadline <= want) return;
+        smp_timer_oneshot(want - now);
+        c->timer_deadline = want;
+        return;
+    }
     if (c->rq_head) { want = now + SLICE_MS * tsc_ms(); c->timer_mode = SMP_TIMER_FAST; }
     else if (running) { want = now + ALONE_MS * tsc_ms(); c->timer_mode = SMP_TIMER_SLOW; }
     else c->timer_mode = SMP_TIMER_OFF;
@@ -259,7 +271,7 @@ static void free_user_space(uint64_t pml4_phys) {
                 if (!(pd[k] & PTE_PRESENT) || (pd[k] & PTE_HUGE)) continue;
                 uint64_t* pt = (uint64_t*)((pd[k] & ~0xFFFULL) + HHDM_OFFSET);
                 for (int l = 0; l < 512; l++) {
-                    if (pt[l] & PTE_PRESENT) pmm_free_page((void*)(pt[l] & 0x000FFFFFFFFFF000ULL));
+                    if ((pt[l] & PTE_PRESENT) && !(pt[l] & PTE_SHARED)) pmm_free_page((void*)(pt[l] & 0x000FFFFFFFFFF000ULL));
                 }
                 pmm_free_page((void*)(pd[k] & 0x000FFFFFFFFFF000ULL));
             }
@@ -547,9 +559,23 @@ void sched_sleep(uint32_t ms) {
     irq_restore(fl);
 }
 
+// Direct Hop for yield: when nothing else could run here and nothing is
+// waiting for this core's attention, a trip through the scheduler would
+// only pick the same program again, so skip it
 void sched_yield(void) {
-    if (!this_cpu()->current) return;
-    __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
+    uint64_t fl = irq_off();
+    struct cpu* c = this_cpu();
+    process_t* cur = c->current;
+    if (!cur) { irq_restore(fl); return; }
+    uint64_t now = rdtsc();
+    int nothing = !c->rq_head && !__atomic_load_n(&c->inbox, __ATOMIC_ACQUIRE) &&
+                  !c->scan && !cur->killed &&
+                  __atomic_load_n(&cur->want_home, __ATOMIC_ACQUIRE) == c->index &&
+                  (!c->sleepers || c->sleepers->wake_tsc > now) &&
+                  (c->index != 0 || (!plan_dirty && !dead_pending &&
+                                     now - last_plan_tsc < PLAN_PERIOD_MS * tsc_ms()));
+    if (!nothing) __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
+    irq_restore(fl);
 }
 
 int sched_kill(int pid) {

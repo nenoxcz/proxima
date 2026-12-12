@@ -24,6 +24,11 @@ static inline long px_open(const char* path) { return px_syscall1(3, (long)path)
 static inline long px_read(long fd, void* buf, long n) { return px_syscall3(4, fd, (long)buf, n); }
 static inline long px_close(long fd) { return px_syscall1(5, fd); }
 static inline void px_yield(void) { px_syscall1(10, 0); }
+// Map an open file read-only into this program; returns its address or 0
+static inline const unsigned char* px_map_file(long fd) { return (const unsigned char*)px_syscall1(11, fd); }
+// Run up to 64 system calls in one trip; each entry gets its result in ret
+typedef struct { unsigned long nr, a, b, c, ret; } px_batch_t;
+static inline long px_batch(px_batch_t* e, long n) { return px_syscall3(12, (long)e, n, 0); }
 
 // Append a number to buf at *pos
 static inline void px_putnum(char* buf, int* pos, unsigned long v) {

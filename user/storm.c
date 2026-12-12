@@ -26,6 +26,21 @@ void _start(void) {
     long start = (px_uptime_ms() / 10000 + 1) * 10000;
     while (px_uptime_ms() < start) px_sleep(20);
 
+    // First check that every way of reading gives the same bytes
+    {
+        static unsigned char whole[8192];
+        long fd = px_open("HELLO.ELF");
+        long got = 0, n;
+        while ((n = px_read(fd, whole + got, 512)) > 0) got += n;
+        const unsigned char* m = px_map_file(fd);
+        px_close(fd);
+        int same = got > 0 && m != 0;
+        for (long i = 0; same && i < got; i++) if (whole[i] != m[i]) same = 0;
+        same = same && whole[0] == 0x7F && whole[1] == 'E';
+        px_write(same ? "STORM read and map give the same bytes: ok\n"
+                      : "STORM read and map give the same bytes: FAILED\n");
+    }
+
     // Yield as fast as possible: a trip through the scheduler every time
     unsigned long count = 0;
     long t0 = px_uptime_ms();
@@ -46,6 +61,44 @@ void _start(void) {
         px_close(fd);
     }
     say("reads", count, (unsigned long)(px_uptime_ms() - t0));
+
+    // The same reads, 16 to a trip into the kernel (Batch Hop)
+    px_batch_t b[16];
+    count = 0;
+    t0 = px_uptime_ms();
+    while (px_uptime_ms() - t0 < 2000) {
+        long fd = px_open("HELLO.ELF");
+        if (fd < 0) break;
+        for (;;) {
+            for (int i = 0; i < 16; i++) {
+                b[i].nr = 4; b[i].a = (unsigned long)fd;
+                b[i].b = (unsigned long)buf; b[i].c = sizeof buf;
+            }
+            px_batch(b, 16);
+            int more = 0;
+            for (int i = 0; i < 16; i++) if ((long)b[i].ret > 0) { count++; more = 1; }
+            if (!more || (long)b[15].ret <= 0) break;
+        }
+        px_close(fd);
+    }
+    say("batched reads", count, (unsigned long)(px_uptime_ms() - t0));
+
+    // Map the file instead of reading it: no copy at all (Zero-copy Hop).
+    // Counts open, map, read the whole file, close; compare with reads/s
+    // divided by the 11 pieces a read loop takes.
+    unsigned long sum = 0;
+    count = 0;
+    t0 = px_uptime_ms();
+    while (px_uptime_ms() - t0 < 2000) {
+        long fd = px_open("HELLO.ELF");
+        if (fd < 0) break;
+        const unsigned char* m = px_map_file(fd);
+        px_close(fd);
+        if (!m) break;
+        for (int i = 0; i < 6000; i += 64) sum += m[i];
+        count++;
+    }
+    say(sum ? "mapped files" : "mapped files (empty?)", count, (unsigned long)(px_uptime_ms() - t0));
 
     // Ask for 1 ms naps: how soon the kernel really wakes us
     count = 0;

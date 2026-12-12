@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "ahci.h"
 #include "fat32.h"
+#include "bcache.h"
 
 
 typedef struct {
@@ -77,17 +78,52 @@ static uint64_t cluster_to_lba(uint32_t cluster) {
     return fat32_data_lba + (uint64_t)(cluster - 2) * fat32_spc;
 }
 
+// FAT sectors come from the lock-free sector cache, so walking a cluster
+// chain is memory reads after the first time
 static uint32_t fat32_next_cluster(uint32_t cluster) {
     uint32_t fat_offset = cluster * 4;
     uint32_t fat_sector = fat32_fat_lba + (fat_offset / 512);
     uint32_t entry_index = (fat_offset % 512) / 4;
 
+    const uint8_t* s = bcache_sector(fat_sector);
+    if (s) return ((const uint32_t*)s)[entry_index] & 0x0FFFFFFF;
+
     void* p = pmm_alloc_page();
     uint32_t* buf = (uint32_t*)((uint64_t)p + HHDM_OFFSET);
-    ahci_read(fat_sector, 1, (uint16_t*)buf);
-    uint32_t val = buf[entry_index] & 0x0FFFFFFF;
+    uint32_t val = 0x0FFFFFFF;
+    if (ahci_read(fat_sector, 1, (uint16_t*)buf)) val = buf[entry_index] & 0x0FFFFFFF;
     pmm_free_page(p);
     return val;
+}
+
+// Walk the root directory one sector at a time through the sector cache.
+// cb returns 1 to stop the walk. Returns 0 if the walk could not read the
+// disk, 1 otherwise.
+static int walk_root(int (*cb)(fat32_dirent_t* d, void* ctx), void* ctx) {
+    uint32_t cluster = fat32_root_cluster;
+    void* tp = NULL;
+    int ok = 1;
+    while (cluster >= 2 && cluster < 0x0FFFFFF8) {
+        uint64_t lba = cluster_to_lba(cluster);
+        for (uint32_t s = 0; s < fat32_spc; s++) {
+            fat32_dirent_t* dir = (fat32_dirent_t*)bcache_sector(lba + s);
+            if (!dir) {
+                if (!tp) tp = pmm_alloc_page();
+                dir = (fat32_dirent_t*)((uint64_t)tp + HHDM_OFFSET);
+                if (!tp || !ahci_read(lba + s, 1, (uint16_t*)dir)) { ok = 0; goto out; }
+            }
+            for (int i = 0; i < 16; i++) {
+                if (dir[i].name[0] == 0x00) goto out;
+                if (dir[i].name[0] == 0xE5) continue;
+                if (dir[i].attr == 0x0F) continue;   // long file name entry
+                if (cb(&dir[i], ctx)) goto out;
+            }
+        }
+        cluster = fat32_next_cluster(cluster);
+    }
+out:
+    if (tp) pmm_free_page(tp);
+    return ok;
 }
 
 static int fat32_read_cluster(uint32_t cluster, void* buf) {
@@ -209,36 +245,55 @@ static int fat32_name_cmp(fat32_dirent_t* d, const char* name, const char* ext) 
     return 1;
 }
 
+struct find_ctx { const char* name; const char* ext; uint32_t cluster, size; int found; };
+
+static int find_cb(fat32_dirent_t* d, void* c) {
+    struct find_ctx* f = (struct find_ctx*)c;
+    if (!fat32_name_cmp(d, f->name, f->ext)) return 0;
+    f->cluster = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
+    f->size = d->file_size;
+    f->found = 1;
+    return 1;
+}
+
 int fat32_find_file(const char* name, const char* ext,
                     uint32_t* out_cluster, uint32_t* out_size) {
     if (!fat32_ready) return 0;
+    struct find_ctx f = { name, ext, 0, 0, 0 };
+    walk_root(find_cb, &f);
+    if (!f.found) return 0;
+    *out_cluster = f.cluster;
+    *out_size = f.size;
+    return 1;
+}
 
-    uint32_t cluster = fat32_root_cluster;
-    void* p = pmm_alloc_page();
-    uint8_t* buf = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
-
-    while (cluster < 0x0FFFFFF8) {
-        if (!fat32_read_cluster(cluster, buf)) { pmm_free_page(p); return 0; }
-
-        int epc = (int)(fat32_cluster_bytes / 32);
-        fat32_dirent_t* dir = (fat32_dirent_t*)buf;
-
-        for (int i = 0; i < epc; i++) {
-            if (dir[i].name[0] == 0x00) { pmm_free_page(p); return 0; }
-            if (dir[i].name[0] == 0xE5) continue;
-            if (dir[i].attr == 0x0F)     continue;
-
-            if (fat32_name_cmp(&dir[i], name, ext)) {
-                *out_cluster = ((uint32_t)dir[i].fst_clus_hi << 16) | dir[i].fst_clus_lo;
-                *out_size = dir[i].file_size;
-                pmm_free_page(p);
-                return 1;
-            }
+// Read a whole file into whole pages (phys[i] is page i of the file, the
+// tail of the last page is zeroed). Runs of sectors that sit next to each
+// other on the disk and in the same page go to the disk as one command, so a
+// file on unfragmented clusters costs one command per page.
+int fat32_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys) {
+    if (!fat32_ready) return 0;
+    uint32_t sectors = (file_size + 511) / 512;
+    uint32_t cluster = start_cluster;
+    uint64_t run_lba = 0;
+    uint32_t run_n = 0;
+    uint8_t* run_dst = NULL;
+    for (uint32_t k = 0; k < sectors; k++) {
+        if (k && k % fat32_spc == 0) cluster = fat32_next_cluster(cluster);
+        if (cluster < 2 || cluster >= 0x0FFFFFF8) return 0;
+        uint64_t lba = cluster_to_lba(cluster) + k % fat32_spc;
+        uint8_t* dst = (uint8_t*)(phys[k / 8] + HHDM_OFFSET) + (k % 8) * 512;
+        if (run_n && k % 8 != 0 && lba == run_lba + run_n) {
+            run_n++;
+            continue;
         }
-        cluster = fat32_next_cluster(cluster);
+        if (run_n && !ahci_read(run_lba, run_n, (uint16_t*)run_dst)) return 0;
+        run_lba = lba; run_n = 1; run_dst = dst;
     }
-    pmm_free_page(p);
-    return 0;
+    if (run_n && !ahci_read(run_lba, run_n, (uint16_t*)run_dst)) return 0;
+    uint32_t tail = file_size % 4096;
+    if (tail) memset((uint8_t*)(phys[(file_size - 1) / 4096] + HHDM_OFFSET) + tail, 0, 4096 - tail);
+    return 1;
 }
 
 uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
@@ -270,81 +325,51 @@ uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* ou
     return done;
 }
 
-void fat32_list_root() {
-    if (!fat32_ready) return;
-
-    uint32_t cluster = fat32_root_cluster;
-    void* p = pmm_alloc_page();
-    uint8_t* buf = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
-
-    write_serial("[FS] Root directory:\n");
-
-    while (cluster < 0x0FFFFFF8) {
-        if (!fat32_read_cluster(cluster, buf)) break;
-
-        int epc = (int)(fat32_cluster_bytes / 32);
-        fat32_dirent_t* dir = (fat32_dirent_t*)buf;
-
-        for (int i = 0; i < epc; i++) {
-            if (dir[i].name[0] == 0x00) goto list_done;
-            if (dir[i].name[0] == 0xE5) continue;
-            if (dir[i].attr == 0x0F) continue;
-
-            write_serial("  ");
-            for (int j = 0; j < 8; j++) {
-                char c = dir[i].name[j];
-                if (c == ' ') break;
-                write_serial_char(c);
-            }
-            if (dir[i].ext[0] != ' ') {
-                write_serial(".");
-                for (int j = 0; j < 3; j++) {
-                    char c = dir[i].ext[j];
-                    if (c == ' ') break;
-                    write_serial_char(c);
-                }
-            }
-            if (dir[i].attr & 0x10) {
-                write_serial(" <DIR>");
-            } else {
-                write_serial(" size=");
-                write_serial_hex(dir[i].file_size);
-            }
-            write_serial("\n");
-        }
-        cluster = fat32_next_cluster(cluster);
+static int list_cb(fat32_dirent_t* d, void* ctx) {
+    (void)ctx;
+    write_serial("  ");
+    for (int j = 0; j < 8; j++) {
+        char c = d->name[j];
+        if (c == ' ') break;
+        write_serial_char(c);
     }
-list_done:
-    pmm_free_page(p);
+    if (d->ext[0] != ' ') {
+        write_serial(".");
+        for (int j = 0; j < 3; j++) {
+            char c = d->ext[j];
+            if (c == ' ') break;
+            write_serial_char(c);
+        }
+    }
+    if (d->attr & 0x10) {
+        write_serial(" <DIR>");
+    } else {
+        write_serial(" size=");
+        write_serial_hex(d->file_size);
+    }
+    write_serial("\n");
+    return 0;
 }
 
+void fat32_list_root() {
+    if (!fat32_ready) return;
+    write_serial("[FS] Root directory:\n");
+    walk_root(list_cb, NULL);
+}
 
 // Call cb for every live short-name entry in the root directory.
 // Returns 0 if the file system is not ready, 1 otherwise.
+struct each_ctx { void (*cb)(const fat32_dirent_t* entry, void* ctx); void* ctx; };
+
+static int each_cb(fat32_dirent_t* d, void* c) {
+    struct each_ctx* e = (struct each_ctx*)c;
+    if (!(d->attr & 0x08)) e->cb(d, e->ctx);   // skip the volume label
+    return 0;
+}
+
 int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx), void* ctx) {
     if (!fat32_ready) return 0;
-
-    uint32_t cluster = fat32_root_cluster;
-    void* p = pmm_alloc_page();
-    if (!p) return 0;
-    uint8_t* buf = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
-
-    while (cluster < 0x0FFFFFF8) {
-        if (!fat32_read_cluster(cluster, buf)) break;
-
-        int epc = (int)(fat32_cluster_bytes / 32);
-        fat32_dirent_t* dir = (fat32_dirent_t*)buf;
-
-        for (int i = 0; i < epc; i++) {
-            if (dir[i].name[0] == 0x00) goto walk_done;
-            if (dir[i].name[0] == 0xE5) continue;
-            if (dir[i].attr == 0x0F) continue;   // long file name entry
-            if (dir[i].attr & 0x08) continue;    // volume label
-            cb(&dir[i], ctx);
-        }
-        cluster = fat32_next_cluster(cluster);
-    }
-walk_done:
-    pmm_free_page(p);
+    struct each_ctx e = { cb, ctx };
+    walk_root(each_cb, &e);
     return 1;
 }

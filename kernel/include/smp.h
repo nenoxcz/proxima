@@ -99,5 +99,8 @@ void smp_timer_oneshot(uint64_t tsc_from_now);    // arm this CPU's timer; 0 sto
 uint32_t smp_timer_period_ms(struct cpu* c);
 void smp_kick(int cpu);        // wake-up IPI: makes that CPU run the scheduler
 extern uint64_t tsc_per_ms;    // TSC ticks per millisecond, 0 if unknown
+// Uptime from the TSC: ms = high 64 bits of (rdtsc - tsc_boot) * tsc_ms_mult.
+// Both stay 0 until the TSC is calibrated (the PIT count is used until then).
+extern uint64_t tsc_boot, tsc_ms_mult;
 
 #endif

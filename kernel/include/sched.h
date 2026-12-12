@@ -11,7 +11,9 @@ typedef struct {
     uint32_t size;
     uint32_t offset;
     int is_open;
-    uint8_t* data;      // whole file, read from disk on the first read
+    uint8_t* data;      // whole file, read from disk on the first read,
+                        // only when the file cache is full
+    const struct fcache_file* fc;   // the cached file (shared, never freed)
 } file_t;
 
 // --- Process Control Block (PCB) & Scheduler ---
@@ -28,6 +30,8 @@ typedef struct process {
     uint64_t cr3;               // page table root physical address
     void* kernel_stack;         // base pointer of allocated kernel stack
     file_t fds[MAX_FD];
+    uint64_t map_next;  // where SYS_MAP_FILE puts the next file
+    struct { const struct fcache_file* fc; uint64_t at; } maps[16];   // files mapped so far
     struct process* next;       // link in its core's run queue, sleep list or inbox
     struct process* all_next;   // list of every program (proc_lock)
     char name[13];

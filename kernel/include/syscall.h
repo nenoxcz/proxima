@@ -14,7 +14,18 @@
 #define SYS_UPTIME_MS  8
 #define SYS_GETPID     9
 #define SYS_YIELD     10
-#define SYS_COUNT      11
+#define SYS_MAP_FILE  11
+#define SYS_BATCH     12
+#define SYS_COUNT     13
+
+#define BATCH_MAX     64
+
+#ifndef __ASSEMBLER__
+// One entry of SYS_BATCH: nr and up to three arguments in, the result out
+typedef struct {
+    uint64_t nr, a, b, c, ret;
+} sys_batch_t;
+#endif
 
 #ifndef __ASSEMBLER__
 // syscall/syscall.c

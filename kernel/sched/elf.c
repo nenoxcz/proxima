@@ -6,6 +6,7 @@
 #include "fat32.h"
 #include "idt.h"
 #include "sched.h"
+#include "fcache.h"
 
 // --- ELF64 Structures ---
 #define EI_NIDENT 16
@@ -40,6 +41,86 @@ typedef struct {
 } Elf64_Phdr;
 
 
+#define PF_W 2
+#define USER_STACK_TOP   0x701000ULL      // stack grows down from here
+#define USER_STACK_PAGES 4
+#define ELF_LOAD_TOP     (USER_STACK_TOP - USER_STACK_PAGES * 4096ULL - 0x10000)
+
+// Where the bytes come from: the shared file cache, or (only when the cache
+// is full) a private copy of the file
+typedef struct {
+    const fcache_file_t* fc;
+    uint8_t* buf;
+    uint32_t size;
+} elf_src_t;
+
+static int src_copy(const elf_src_t* s, uint64_t off, void* dst, uint64_t len) {
+    if (off > s->size || len > s->size - off) return 0;
+    if (s->fc) return fcache_copy(s->fc, (uint32_t)off, dst, (uint32_t)len) == len;
+    memcpy(dst, s->buf + off, len);
+    return 1;
+}
+
+// The page table entry for virt, making the tables on the way if needed
+static uint64_t* pte_for(uint64_t* pml4, uint64_t virt) {
+    uint64_t* pdpt = vmm_get_next_level(pml4, (virt >> 39) & 0x1FF, 1);
+    uint64_t* pd = pdpt ? vmm_get_next_level(pdpt, (virt >> 30) & 0x1FF, 1) : NULL;
+    uint64_t* pt = pd ? vmm_get_next_level(pd, (virt >> 21) & 0x1FF, 1) : NULL;
+    return pt ? &pt[(virt >> 12) & 0x1FF] : NULL;
+}
+
+#define PTE_ADDR 0x000FFFFFFFFFF000ULL
+
+// Put one page of one segment in place. Read-only pages whose bytes are the
+// file's own bytes are not copied at all: the program maps the file cache's
+// page (Zero-copy Hop), and every copy of the program shares it. A page that
+// is writable, or holds zero fill, or is shared by two segments that
+// disagree, gets a private page of its own. A page that two segments share
+// is filled once, not allocated twice.
+static int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph, uint64_t v) {
+    uint64_t* pte = pte_for(pml4, v);
+    if (!pte) return 0;
+    int writable = (ph->p_flags & PF_W) != 0;
+    int shareable = src->fc && !writable && ph->p_filesz == ph->p_memsz &&
+                    ((ph->p_vaddr ^ ph->p_offset) & 0xFFF) == 0;
+    // (offset and address agree modulo the page, so this is page aligned)
+    uint64_t file_page = (ph->p_offset + v - ph->p_vaddr) / 4096;
+
+    if (shareable && file_page < src->fc->npages) {
+        uint64_t phys = src->fc->phys[file_page];
+        if (!(*pte & PTE_PRESENT)) {
+            *pte = phys | PTE_PRESENT | PTE_USER | PTE_SHARED;
+            return 1;
+        }
+        if ((*pte & PTE_SHARED) && (*pte & PTE_ADDR) == phys) return 1;
+    }
+
+    // Private page: make one, or turn a shared one into a copy of it
+    uint8_t* page;
+    if (!(*pte & PTE_PRESENT) || (*pte & PTE_SHARED)) {
+        void* phys = pmm_alloc_page();
+        if (!phys) return 0;
+        page = (uint8_t*)((uint64_t)phys + HHDM_OFFSET);
+        if (*pte & PTE_PRESENT) memcpy(page, (void*)((*pte & PTE_ADDR) + HHDM_OFFSET), 4096);
+        else memset(page, 0, 4096);
+        *pte = (uint64_t)phys | PTE_PRESENT | PTE_USER;
+    } else {
+        page = (uint8_t*)((*pte & PTE_ADDR) + HHDM_OFFSET);
+    }
+    if (writable) *pte |= PTE_WRITE;
+
+    // This segment's bytes in this page: file bytes, then zero fill
+    uint64_t lo = v > ph->p_vaddr ? v : ph->p_vaddr;
+    uint64_t mem_end = ph->p_vaddr + ph->p_memsz;
+    uint64_t file_end = ph->p_vaddr + ph->p_filesz;
+    uint64_t hi = v + 4096 < mem_end ? v + 4096 : mem_end;
+    uint64_t fhi = v + 4096 < file_end ? v + 4096 : file_end;
+    if (lo < hi) memset(page + (lo - v), 0, hi - lo);
+    if (lo < fhi && !src_copy(src, ph->p_offset + (lo - ph->p_vaddr), page + (lo - v), fhi - lo))
+        return 0;
+    return 1;
+}
+
 process_t* spawn_elf_process(const char* name, const char* ext) {
     uint32_t cluster = 0;
     uint32_t size = 0;
@@ -49,98 +130,82 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
         write_serial("[ELF] Failed to find ELF file\n");
         return NULL;
     }
-    
-    // Allocate buffer for ELF contents
-    uint8_t* elf_buf = (uint8_t*)kmalloc(size);
-    if (!elf_buf) {
-        write_serial("[ELF] Failed to allocate buffer for ELF file\n");
-        return NULL;
+
+    elf_src_t src = { fcache_get(cluster, size), NULL, size };
+    if (!src.fc) {
+        src.buf = (uint8_t*)kmalloc(size);
+        if (!src.buf || fat32_read_file(cluster, size, src.buf) != size) {
+            write_serial("[ELF] Failed to read ELF file\n");
+            kfree(src.buf);
+            return NULL;
+        }
     }
-    
-    // Read file from disk
-    uint32_t bytes_read = fat32_read_file(cluster, size, elf_buf);
-    if (bytes_read != size) {
-        write_serial("[ELF] Failed to read ELF file completely\n");
-        kfree(elf_buf);
-        return NULL;
-    }
-    
+
     // Validate ELF Header
-    Elf64_Ehdr* ehdr = (Elf64_Ehdr*)elf_buf;
-    if (ehdr->e_ident[0] != 0x7F || ehdr->e_ident[1] != 'E' ||
-        ehdr->e_ident[2] != 'L' || ehdr->e_ident[3] != 'F') {
+    Elf64_Ehdr eh;
+    Elf64_Ehdr* ehdr = &eh;
+    if (!src_copy(&src, 0, &eh, sizeof eh) ||
+        eh.e_ident[0] != 0x7F || eh.e_ident[1] != 'E' ||
+        eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F') {
         write_serial("[ELF] Invalid ELF Magic\n");
-        kfree(elf_buf);
+        kfree(src.buf);
         return NULL;
     }
-    if (ehdr->e_ident[4] != 2) { // ELFCLASS64
-        write_serial("[ELF] Not 64-bit ELF\n");
-        kfree(elf_buf);
+    if (eh.e_ident[4] != 2 || eh.e_machine != 62 ||        // ELFCLASS64, x86_64
+        eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum > 16) {
+        write_serial("[ELF] Not a 64-bit x86_64 ELF this loader takes\n");
+        kfree(src.buf);
         return NULL;
     }
-    if (ehdr->e_machine != 62) { // EM_X86_64
-        write_serial("[ELF] Not x86_64 ELF\n");
-        kfree(elf_buf);
+    Elf64_Phdr phdr[16];
+    if (!src_copy(&src, eh.e_phoff, phdr, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr))) {
+        write_serial("[ELF] Bad program headers\n");
+        kfree(src.buf);
         return NULL;
     }
-    
+
     // Create new process PML4 page tables
     uint64_t pml4_phys = create_process_pml4();
     if (!pml4_phys) {
         write_serial("[ELF] Failed to create process PML4\n");
-        kfree(elf_buf);
+        kfree(src.buf);
         return NULL;
     }
     uint64_t* pml4 = (uint64_t*)(pml4_phys + HHDM_OFFSET);
-    
-    // Loop program headers to map PT_LOAD segments
-    Elf64_Phdr* phdr = (Elf64_Phdr*)(elf_buf + ehdr->e_phoff);
-    for (int i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type == PT_LOAD) {
-            uint64_t p_vaddr = phdr[i].p_vaddr;
-            uint64_t p_offset = phdr[i].p_offset;
-            uint64_t p_filesz = phdr[i].p_filesz;
-            uint64_t p_memsz = phdr[i].p_memsz;
-            
-            uint64_t start_vaddr = p_vaddr & ~0xFFFULL;
-            uint64_t end_vaddr = (p_vaddr + p_memsz + 4095) & ~0xFFFULL;
-            
-            for (uint64_t v = start_vaddr; v < end_vaddr; v += 4096) {
-                void* phys = pmm_alloc_page();
-                vmm_map_page(pml4, v, (uint64_t)phys, PTE_PRESENT | PTE_WRITE | PTE_USER);
-                
-                // Zero the page
-                uint8_t* dest_page = (uint8_t*)((uint64_t)phys + HHDM_OFFSET);
-                memset(dest_page, 0, 4096);
-                
-                // Copy segment file data into this page
-                uint64_t file_start = p_vaddr;
-                uint64_t file_end = p_vaddr + p_filesz;
-                
-                uint64_t overlap_start = (v > file_start) ? v : file_start;
-                uint64_t overlap_end = ((v + 4096) < file_end) ? (v + 4096) : file_end;
-                
-                if (overlap_start < overlap_end) {
-                    uint64_t dest_offset = overlap_start - v;
-                    uint64_t src_offset = p_offset + (overlap_start - file_start);
-                    uint64_t copy_size = overlap_end - overlap_start;
-                    
-                    uint8_t* src = (uint8_t*)elf_buf + src_offset;
-                    uint8_t* dest = dest_page + dest_offset;
-                    memcpy(dest, src, copy_size);
-                }
+
+    for (int i = 0; i < eh.e_phnum; i++) {
+        const Elf64_Phdr* ph = &phdr[i];
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        if (ph->p_filesz > ph->p_memsz || ph->p_vaddr < 0x1000 ||
+            ph->p_memsz > ELF_LOAD_TOP || ph->p_vaddr > ELF_LOAD_TOP - ph->p_memsz) {
+            write_serial("[ELF] Segment out of range\n");
+            kfree(src.buf);
+            return NULL;   // (the half-built page tables are small; left as is)
+        }
+        uint64_t start = ph->p_vaddr & ~0xFFFULL;
+        uint64_t end = (ph->p_vaddr + ph->p_memsz + 4095) & ~0xFFFULL;
+        for (uint64_t v = start; v < end; v += 4096) {
+            if (!load_page(pml4, &src, ph, v)) {
+                write_serial("[ELF] Failed to load a page\n");
+                kfree(src.buf);
+                return NULL;
             }
         }
     }
-    
-    // Allocate stack page at 0x700000
-    uint64_t user_stack_virt = 0x700000;
-    void* stack_phys = pmm_alloc_page();
-    vmm_map_page(pml4, user_stack_virt, (uint64_t)stack_phys, PTE_PRESENT | PTE_WRITE | PTE_USER);
-    // Clear stack page
-    uint8_t* stack_page = (uint8_t*)((uint64_t)stack_phys + HHDM_OFFSET);
-    memset(stack_page, 0, 4096);
-    
+    kfree(src.buf);
+    src.buf = NULL;
+
+    // User stack: USER_STACK_PAGES pages below USER_STACK_TOP
+    for (int i = 1; i <= USER_STACK_PAGES; i++) {
+        void* sp = pmm_alloc_page();
+        if (!sp) return NULL;
+        memset((void*)((uint64_t)sp + HHDM_OFFSET), 0, 4096);
+        vmm_map_page(pml4, USER_STACK_TOP - (uint64_t)i * 4096, (uint64_t)sp,
+                     PTE_PRESENT | PTE_WRITE | PTE_USER);
+    }
+    uint64_t user_stack_virt = USER_STACK_TOP - 4096;
+    uint8_t* elf_buf = NULL;
+
     // Create process control block (PCB)
     process_t* proc = (process_t*)kmalloc(sizeof(process_t));
     if (!proc) {

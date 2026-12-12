@@ -13,6 +13,8 @@
 #include "syscall.h"
 #include "smp.h"
 #include "spinlock.h"
+#include "bcache.h"
+#include "fcache.h"
 
 // --- GUI Terminal with a small built-in shell ---
 #define TERM_COLS 52
@@ -305,6 +307,18 @@ static void cmd_locks(const char* arg) {
         locks_num(waited ? l->wait_cycles / waited : 0, 10);
         locks_out("\n");
     }
+    // The lock-free caches that took the disk off the hot paths
+    uint64_t h, m, held;
+    bcache_stats(&h, &m, &held);
+    locks_out("sector cache: ");
+    locks_num(held, 1); locks_out(" held, ");
+    locks_num(h, 1); locks_out(" hits, ");
+    locks_num(m, 1); locks_out(" misses\n");
+    fcache_stats(&h, &m, &held);
+    locks_out("file cache: ");
+    locks_num(h, 1); locks_out(" files, ");
+    locks_num(m, 1); locks_out(" pages, ");
+    locks_num(held, 1); locks_out(" hits\n");
 }
 
 static void cmd_help(void) {
@@ -356,8 +370,13 @@ static void terminal_execute(char* line) {
     } else if (str_eq(line, "locks")) {
         cmd_locks(arg);
     } else if (str_eq(line, "uptime")) {
-        terminal_puts("Uptime: "); terminal_putnum(timer_ticks / 18);
-        terminal_puts(" s ("); terminal_putnum(timer_ticks); terminal_puts(" ticks)\n");
+        uint64_t ms = sched_now_ms();
+        terminal_puts("Uptime: "); terminal_putnum(ms / 1000); terminal_putc('.');
+        terminal_putc((char)('0' + ms / 100 % 10)); terminal_putc((char)('0' + ms / 10 % 10));
+        terminal_putc((char)('0' + ms % 10));
+        terminal_puts(" s ("); terminal_putnum(timer_ticks); terminal_puts(" PIT ticks)\n");
+        write_serial("[Term] uptime ms "); write_serial_hex(ms);
+        write_serial(" ticks "); write_serial_hex(timer_ticks); write_serial("\n");
     } else if (str_eq(line, "echo")) {
         terminal_puts(arg); terminal_putc('\n');
     } else if (str_eq(line, "serial")) {
