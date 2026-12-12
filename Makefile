@@ -25,7 +25,7 @@ BOOT_CFLAGS := -target x86_64-unknown-windows-coff -nostdlib -fuse-ld=lld \
 
 USER_CFLAGS := -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra
 
-.PHONY: all image run run-headless clean
+.PHONY: all image run run-headless clean test
 
 all: image
 
@@ -62,6 +62,15 @@ run: proxima.img
 
 run-headless: proxima.img
 	$(QEMU) $(QEMU_FLAGS) -serial stdio -display none
+
+# Host unit tests for pure kernel code (built with the host compiler)
+HOSTCC ?= cc
+test: $(BUILD)/sched_plan_test
+	$(BUILD)/sched_plan_test
+
+$(BUILD)/sched_plan_test: tests/sched_plan_test.c kernel/sched/plan.c kernel/include/sched_plan.h
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -Ikernel/include tests/sched_plan_test.c kernel/sched/plan.c -o $@
 
 clean:
 	rm -rf $(BUILD) bootloader.efi kernel.elf hello.elf proxima.img
