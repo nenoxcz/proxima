@@ -11,6 +11,7 @@ static uint8_t* pmm_bitmap = NULL;
 static size_t pmm_total_pages = 0;
 static size_t pmm_free_pages = 0;
 static size_t pmm_bitmap_size = 0;
+static size_t pmm_usable_pages = 0; // RAM the allocator can hand out (excludes MMIO holes)
 
 void bitmap_set(size_t index) {
     pmm_bitmap[index / 8] |= (1 << (index % 8));
@@ -73,6 +74,7 @@ void pmm_init(struct limine_memmap_response* response) {
             }
         }
     }
+    pmm_usable_pages = pmm_free_pages;
     // Prevent first 8MB (0x0 to 0x800000) from ever being allocated.
     // This protects Page 0 (NULL safety), Low Memory, and the Kernel itself.
     uint64_t reserve_pages = 0x800000 / PAGE_SIZE; // 2048 pages (8MB)
@@ -116,8 +118,10 @@ void pmm_rebase_bitmap(uint64_t old_offset, uint64_t new_offset) {
     pmm_bitmap = (uint8_t*)((uint64_t)pmm_bitmap - old_offset + new_offset);
 }
 
+// Usable RAM in pages. The bitmap itself spans up to the highest address in
+// the memory map, which includes firmware/MMIO regions near 4GB.
 size_t pmm_total_page_count(void) {
-    return pmm_total_pages;
+    return pmm_usable_pages;
 }
 
 size_t pmm_free_page_count(void) {

@@ -25,5 +25,6 @@ int fat32_find_file(const char* name, const char* ext,
                     uint32_t* out_cluster, uint32_t* out_size);
 uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out);
 void fat32_list_root(void);
+int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx), void* ctx);
 
 #endif

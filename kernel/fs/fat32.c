@@ -323,3 +323,33 @@ list_done:
     pmm_free_page(p);
 }
 
+
+// Call cb for every live short-name entry in the root directory.
+// Returns 0 if the file system is not ready, 1 otherwise.
+int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx), void* ctx) {
+    if (!fat32_ready) return 0;
+
+    uint32_t cluster = fat32_root_cluster;
+    void* p = pmm_alloc_page();
+    if (!p) return 0;
+    uint8_t* buf = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
+
+    while (cluster < 0x0FFFFFF8) {
+        if (!fat32_read_cluster(cluster, buf)) break;
+
+        int epc = (int)(fat32_cluster_bytes / 32);
+        fat32_dirent_t* dir = (fat32_dirent_t*)buf;
+
+        for (int i = 0; i < epc; i++) {
+            if (dir[i].name[0] == 0x00) goto walk_done;
+            if (dir[i].name[0] == 0xE5) continue;
+            if (dir[i].attr == 0x0F) continue;   // long file name entry
+            if (dir[i].attr & 0x08) continue;    // volume label
+            cb(&dir[i], ctx);
+        }
+        cluster = fat32_next_cluster(cluster);
+    }
+walk_done:
+    pmm_free_page(p);
+    return 1;
+}
