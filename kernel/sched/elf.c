@@ -143,21 +143,24 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     
     // Create process control block (PCB)
     process_t* proc = (process_t*)kmalloc(sizeof(process_t));
-    proc->id = next_pid++;
-    proc->state = TASK_READY;
-    proc->next = NULL;
-    proc->cr3 = pml4_phys;
-    
-    // Initialize file descriptors
-    for (int i = 0; i < MAX_FD; i++) {
-        proc->fds[i].is_open = 0;
-        proc->fds[i].offset = 0;
-        proc->fds[i].size = 0;
-        proc->fds[i].start_cluster = 0;
+    if (!proc) {
+        kfree(elf_buf);
+        return NULL;
     }
+    char pname[13];
+    int pn = 0;
+    for (int i = 0; name[i] && pn < 8; i++) pname[pn++] = name[i];
+    pname[pn] = 0;
+    sched_init_process(proc, pname);
+    proc->cr3 = pml4_phys;
     
     // Allocate kernel stack
     proc->kernel_stack = kmalloc(KERNEL_STACK_SIZE);
+    if (!proc->kernel_stack) {
+        kfree(proc);
+        kfree(elf_buf);
+        return NULL;
+    }
     uint8_t* kstack_top = (uint8_t*)proc->kernel_stack + KERNEL_STACK_SIZE;
     struct regs* r = (struct regs*)(kstack_top - sizeof(struct regs));
     

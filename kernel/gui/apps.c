@@ -130,9 +130,7 @@ void draw_system_monitor_content(struct window* win) {
     line[n] = 0;
     draw_string(line, cx, cy + 95, 0x333333, 1);
 
-    int tasks = 0;
-    if (current_process && current_process->state == TASK_RUNNING) tasks++;
-    for (process_t* p = ready_queue; p; p = p->next) tasks++;
+    int tasks = sched_task_count();
     n = 0;
     prefix = "User tasks: ";
     while (*prefix) line[n++] = *prefix++;

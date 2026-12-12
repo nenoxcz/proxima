@@ -39,17 +39,19 @@ $(BUILD)/%.o: %.c
 kernel.elf: $(KERNEL_OBJS) linker.ld
 	$(LD) -T linker.ld -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/user/hello.o: user/hello.c
+USER_PROGS := hello.elf spin.elf nap.elf
+
+$(BUILD)/user/%.o: user/%.c user/proxima.h
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-hello.elf: $(BUILD)/user/hello.o
+%.elf: $(BUILD)/user/%.o
 	$(LD) -Ttext 0x400000 -o $@ $<
 
 limine/BOOTX64.EFI:
 	@echo "limine/BOOTX64.EFI is missing. Run: git submodule update --init" && exit 1
 
-proxima.img: bootloader.efi kernel.elf hello.elf limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
+proxima.img: bootloader.efi kernel.elf $(USER_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img
@@ -66,14 +68,19 @@ run-headless: proxima.img
 
 # Host unit tests for pure kernel code (built with the host compiler)
 HOSTCC ?= cc
-test: $(BUILD)/sched_plan_test
+test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test
 	$(BUILD)/sched_plan_test
+	$(BUILD)/hailmary_test
 
 $(BUILD)/sched_plan_test: tests/sched_plan_test.c kernel/sched/plan.c kernel/include/sched_plan.h
 	@mkdir -p $(BUILD)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -Ikernel/include tests/sched_plan_test.c kernel/sched/plan.c -o $@
 
+$(BUILD)/hailmary_test: tests/hailmary_test.c kernel/sched/hailmary.c kernel/sched/plan.c kernel/include/hailmary.h kernel/include/sched_plan.h
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -Ikernel/include tests/hailmary_test.c kernel/sched/hailmary.c kernel/sched/plan.c -o $@
+
 clean:
-	rm -rf $(BUILD) bootloader.efi kernel.elf hello.elf proxima.img
+	rm -rf $(BUILD) bootloader.efi kernel.elf $(USER_PROGS) proxima.img
 
 -include $(KERNEL_OBJS:.o=.d)

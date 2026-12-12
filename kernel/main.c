@@ -55,41 +55,18 @@ static uint64_t rsdp_phys_address(void) {
     return addr;
 }
 
-void setup_and_enter_user() {
+// Start the first programs. The scheduler runs them on the other cores
+// (or on this one when it is alone) from the next timer tick.
+static void start_first_programs(void) {
     printk("[Kernel] Spawning processes from HELLO.ELF on disk...\n");
-    write_serial("[Kernel] Spawning Task A from HELLO.ELF\n");
-    process_t* proc_a = spawn_elf_process("HELLO", "ELF");
-    if (!proc_a) {
-        printk("[Kernel ERROR] Failed to spawn Task A from HELLO.ELF!\n");
-        halt();
+    for (int i = 0; i < 2; i++) {
+        process_t* proc = spawn_elf_process("HELLO", "ELF");
+        if (!proc) {
+            printk("[Kernel ERROR] Failed to spawn HELLO.ELF!\n");
+            return;
+        }
+        sched_add(proc);
     }
-    
-    write_serial("[Kernel] Spawning Task B from HELLO.ELF\n");
-    process_t* proc_b = spawn_elf_process("HELLO", "ELF");
-    if (!proc_b) {
-        printk("[Kernel ERROR] Failed to spawn Task B from HELLO.ELF!\n");
-        halt();
-    }
-    
-    // Add B to scheduler queue
-    add_to_queue(proc_b);
-    
-    proc_a->state = TASK_RUNNING;
-    current_process = proc_a;
-    
-    uint64_t rsp0 = (uint64_t)proc_a->kernel_stack + KERNEL_STACK_SIZE;
-    tss_set_rsp0(rsp0);
-    kernel_syscall_stack_top = rsp0;
-    
-    printk("[Kernel] Starting isolated multitask scheduler. Swapping CR3 to Task A...\n");
-    
-    // Switch CPU to Task A's page table root
-    __asm__ volatile("mov %0, %%cr3" : : "r"(proc_a->cr3));
-    
-    uintptr_t entry_point = 0x400000;
-    uintptr_t user_stack = 0x700000 + 4088;
-    
-    enter_user_mode(entry_point, user_stack);
 }
 
 // --- Halt Helper ---
@@ -164,6 +141,7 @@ void kmain(void) {
     // Initialize GDT and IDT
     printk("[Kernel] Setting up GDT and IDT descriptors...\n");
     gdt_init();
+    smp_early_init();   // GS -> this CPU's data; needed by the scheduler
     idt_init();
     
     // Initialize Syscall Interface
@@ -236,13 +214,15 @@ void kmain(void) {
     mouse_init();
     keyboard_init();
 
+    start_first_programs();
+
     // Enable hardware interrupts
     printk("[Kernel] Activating CPU interrupts (sti)...\n");
     __asm__ volatile("sti");
 
-    // Launch User Space task (Ring 3)
-    setup_and_enter_user();
-
-    halt();
+    // Core 0's idle loop. Timer, keyboard and mouse interrupts do the rest.
+    for (;;) {
+        __asm__ volatile("sti; hlt");
+    }
 }
 

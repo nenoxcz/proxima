@@ -5,6 +5,7 @@
 #include "mm.h"
 #include "pci.h"
 #include "ahci.h"
+#include "spinlock.h"
 
 typedef volatile struct {
     uint32_t clb;
@@ -192,8 +193,19 @@ void ahci_init() {
     write_serial("[AHCI] Port 0 initialized.\n");
 }
 
+// One command slot, shared by every core
+static spinlock_t ahci_lock = SPINLOCK_INIT;
+static int ahci_read_locked(uint64_t lba, uint32_t count, uint16_t* buf);
+
 int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
     if (hba == NULL) return 0;
+    uint64_t fl = spin_lock_irqsave(&ahci_lock);
+    int ok = ahci_read_locked(lba, count, buf);
+    spin_unlock_irqrestore(&ahci_lock, fl);
+    return ok;
+}
+
+static int ahci_read_locked(uint64_t lba, uint32_t count, uint16_t* buf) {
     HBA_port_t* port = &hba->ports[0];
     
     port->is = (uint32_t)-1;

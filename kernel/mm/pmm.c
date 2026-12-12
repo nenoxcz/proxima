@@ -4,6 +4,7 @@
 #include "serial.h"
 #include "kstring.h"
 #include "mm.h"
+#include "spinlock.h"
 
 // --- Physical Memory Manager (PMM) ---
 uint64_t phys_mem_offset = BOOTLOADER_OFFSET;
@@ -89,8 +90,10 @@ void pmm_init(struct limine_memmap_response* response) {
 }
 
 static size_t pmm_last_allocated_index = 0;
+static spinlock_t pmm_lock = SPINLOCK_INIT;
 
 void* pmm_alloc_page() {
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
     size_t start = pmm_last_allocated_index;
     for (size_t i = 0; i < pmm_total_pages; i++) {
         size_t idx = (start + i) % pmm_total_pages;
@@ -98,18 +101,22 @@ void* pmm_alloc_page() {
             bitmap_set(idx);
             pmm_free_pages--;
             pmm_last_allocated_index = idx;
+            spin_unlock_irqrestore(&pmm_lock, fl);
             return (void*)(idx * PAGE_SIZE);
         }
     }
+    spin_unlock_irqrestore(&pmm_lock, fl);
     return NULL;
 }
 
 void pmm_free_page(void* addr) {
     size_t index = (size_t)addr / PAGE_SIZE;
-    if (index < pmm_total_pages) {
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    if (index < pmm_total_pages && bitmap_test(index)) {
         bitmap_clear(index);
         pmm_free_pages++;
     }
+    spin_unlock_irqrestore(&pmm_lock, fl);
 }
 
 

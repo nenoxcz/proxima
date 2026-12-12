@@ -8,6 +8,7 @@
 #include "sched.h"
 #include "lapic.h"
 #include "smp.h"
+#include "terminal.h"
 
 // --- IDT (Interrupt Descriptor Table) & PIC ---
 struct idt_entry {
@@ -56,7 +57,7 @@ uint64_t interrupt_handler(struct regs* r) {
     if (r->int_no == LAPIC_TIMER_VECTOR) {
         smp_timer_tick();
         lapic_eoi();
-        return (uint64_t)r;
+        return schedule((uint64_t)r, 1000 / SMP_TIMER_HZ);
     }
 
     if (r->int_no == LAPIC_SPURIOUS_VECTOR) {
@@ -74,22 +75,27 @@ uint64_t interrupt_handler(struct regs* r) {
 
     if (r->int_no == 32) {
         timer_ticks++;
-        write_serial("[Timer] Tick!\n");
+        this_cpu()->ticks++;
         outb(0x20, 0x20); // Master PIC EOI
         
+        terminal_drain();   // text programs wrote from any core
         if (timer_ticks % 18 == 0) {
             graphics_compose();
         }
         
-        if (timer_ticks % 5 == 0) {
-            return schedule((uint64_t)r);
-        }
-        return (uint64_t)r;
+        return schedule((uint64_t)r, PIT_TICK_MS);
     }
     
     // Exception Handler
+    if (r->int_no < 32 && (r->cs & 3)) {
+        // A user program faulted: stop just that program
+        write_serial("[INT] User program fault, vector "); write_serial_hex(r->int_no);
+        write_serial(" at RIP "); write_serial_hex(r->rip); write_serial("\n");
+        return sched_exit_current((uint64_t)r);
+    }
     if (r->int_no < 32) {
         write_serial("[INT] Exception occurred. System halted.\n");
+        write_serial("CPU:    "); write_serial_hex((uint64_t)this_cpu()->index); write_serial("\n");
         write_serial("Vector: "); write_serial_hex(r->int_no); write_serial("\n");
         write_serial("RIP:    "); write_serial_hex(r->rip);    write_serial("\n");
         write_serial("CS:     "); write_serial_hex(r->cs);     write_serial("\n");
@@ -164,6 +170,11 @@ __asm__(
     "jmp isr_common_stub\n\t"
 
     "isr_common_stub:\n\t"
+    // Coming from ring 3: switch GS to this CPU's data (CS is at 24 here)
+    "testb $3, 24(%rsp)\n\t"
+    "jz 1f\n\t"
+    "swapgs\n\t"
+    "1:\n\t"
     "pushq %r15; pushq %r14; pushq %r13; pushq %r12\n\t"
     "pushq %r11; pushq %r10; pushq %r9; pushq %r8\n\t"
     "pushq %rdi; pushq %rsi; pushq %rbp; pushq %rdx\n\t"
@@ -171,11 +182,23 @@ __asm__(
     "movq %rsp, %rdi\n\t"
     "call interrupt_handler\n\t"
     "movq %rax, %rsp\n\t"
+    // Now off the old program's stack: let other CPUs pick it up
+    "movq %gs:24, %rax\n\t"
+    "testq %rax, %rax\n\t"
+    "jz 2f\n\t"
+    "movl $0, (%rax)\n\t"
+    "movq $0, %gs:24\n\t"
+    "2:\n\t"
     "popq %rax; popq %rbx; popq %rcx; popq %rdx\n\t"
     "popq %rbp; popq %rsi; popq %rdi; popq %r8\n\t"
     "popq %r9; popq %r10; popq %r11; popq %r12\n\t"
     "popq %r13; popq %r14; popq %r15\n\t"
     "addq $16, %rsp\n\t"
+    // Going back to ring 3: give GS back to the user (CS is at 8 here)
+    "testb $3, 8(%rsp)\n\t"
+    "jz 3f\n\t"
+    "swapgs\n\t"
+    "3:\n\t"
     "iretq\n\t"
 );
 

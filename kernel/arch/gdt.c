@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include "serial.h"
 #include "gdt.h"
+#include "smp.h"
 
 struct gdt_entry {
     uint16_t limit_low;
@@ -46,10 +47,14 @@ struct tss_entry {
     uint16_t iomap_base;
 } __attribute__((packed));
 
-static struct gdt_entry gdt[7];
-static struct gdt_ptr gp;
-static struct tss_entry tss;
-static uint8_t tss_kernel_stack[16384];
+// One GDT and TSS per CPU: a TSS is marked busy once loaded, and each CPU
+// needs its own ring-0 stack pointer (rsp0) for the program it runs.
+static struct gdt_entry gdts[SMP_MAX_CPUS][7];
+static struct gdt_ptr gps[SMP_MAX_CPUS];
+static struct tss_entry tsss[SMP_MAX_CPUS];
+static uint8_t tss_kernel_stack[16384]; // boot CPU's rsp0 before any program runs
+
+static struct gdt_entry* gdt = gdts[0];
 
 void gdt_set_gate(int num, uint32_t base, uint32_t limit, uint8_t access, uint8_t gran) {
     gdt[num].base_low = (base & 0xFFFF);
@@ -60,8 +65,8 @@ void gdt_set_gate(int num, uint32_t base, uint32_t limit, uint8_t access, uint8_
     gdt[num].access = access;
 }
 
-// Load the GDT and reload the segment registers on this CPU (no TSS)
-void gdt_load(void) {
+// Load a GDT and reload the segment registers (this resets the GS base)
+static void gdt_load_ptr(struct gdt_ptr* gp) {
     __asm__ volatile(
         "lgdt (%0)\n\t"
         "push $0x08\n\t"
@@ -76,14 +81,20 @@ void gdt_load(void) {
         "mov %%ax, %%gs\n\t"
         "mov %%ax, %%ss\n\t"
         :
-        : "r"(&gp)
+        : "r"(gp)
         : "rax", "memory"
     );
 }
 
-void gdt_init() {
-    gp.limit = (sizeof(struct gdt_entry) * 7) - 1;
-    gp.base = (uint64_t)&gdt;
+void gdt_load(void) { gdt_load_ptr(&gps[0]); }
+
+// Build CPU idx's GDT and TSS, load them and the task register
+void gdt_init_cpu(int idx, uint64_t rsp0) {
+    gdt = gdts[idx];
+    struct gdt_ptr* gp = &gps[idx];
+    struct tss_entry* t = &tsss[idx];
+    gp->limit = (sizeof(struct gdt_entry) * 7) - 1;
+    gp->base = (uint64_t)gdt;
     
     gdt_set_gate(0, 0, 0, 0, 0);                // Null
     gdt_set_gate(1, 0, 0xFFFFFFFF, 0x9A, 0xAF); // Kernel Code
@@ -92,15 +103,15 @@ void gdt_init() {
     gdt_set_gate(4, 0, 0xFFFFFFFF, 0xFA, 0xAF); // User Code
     
     // Initialize TSS
-    uint8_t* tss_ptr = (uint8_t*)&tss;
+    uint8_t* tss_ptr = (uint8_t*)t;
     for (size_t i = 0; i < sizeof(struct tss_entry); i++) {
         tss_ptr[i] = 0;
     }
     
-    tss.rsp0 = (uint64_t)&tss_kernel_stack[16384];
-    tss.iomap_base = sizeof(struct tss_entry);
+    t->rsp0 = rsp0;
+    t->iomap_base = sizeof(struct tss_entry);
     
-    uint64_t tss_base = (uint64_t)&tss;
+    uint64_t tss_base = (uint64_t)t;
     uint32_t tss_limit = sizeof(struct tss_entry) - 1;
     
     struct tss_descriptor* desc = (struct tss_descriptor*)&gdt[5];
@@ -113,24 +124,19 @@ void gdt_init() {
     desc->base_upper32 = (tss_base >> 32) & 0xFFFFFFFF;
     desc->reserved = 0;
     
-    gdt_load();
+    gdt_load_ptr(gp);
     
     // Load Task Register (0x28 is selector for GDT entry 5)
     __asm__ volatile("ltr %%ax" : : "a"((uint16_t)0x28));
-    
-    write_serial("[GDT Dump]\n");
-    uint64_t* gdt_raw = (uint64_t*)&gdt;
-    for (int i = 0; i < 7; i++) {
-        write_serial(" GDT["); write_serial_hex(i); write_serial("]: ");
-        write_serial_hex(gdt_raw[i]);
-        write_serial("\n");
-    }
-    
+    gdt = gdts[0];
+}
+
+void gdt_init() {
+    gdt_init_cpu(0, (uint64_t)&tss_kernel_stack[16384]);
     write_serial("[GDT] Segment selectors and TSS reloaded successfully.\n");
 }
 
-
-// Kernel stack used when the CPU enters ring 0 from ring 3
+// Kernel stack used when this CPU enters ring 0 from ring 3
 void tss_set_rsp0(uint64_t rsp0) {
-    tss.rsp0 = rsp0;
+    tsss[this_cpu()->index].rsp0 = rsp0;
 }

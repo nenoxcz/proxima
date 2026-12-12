@@ -12,13 +12,15 @@
 #include "serial.h"
 #include "kstring.h"
 #include "limine.h"
+#include "cpu.h"
+#include "syscall.h"
+#include "sched.h"
 
 struct cpu cpus[SMP_MAX_CPUS];
 int cpu_count = 1;
 volatile int cpus_online = 1;
 
 static uint8_t lapic_to_cpu[256];
-static int smp_ready = 0;
 static uint32_t lapic_timer_count = 0;
 
 #define AP_STACK_SIZE 16384
@@ -111,13 +113,37 @@ extern const uint8_t tramp_cr3[], tramp_stack[], tramp_cpu[], tramp_entry[];
 
 // --- Per-CPU ------------------------------------------------------------------
 
+#define MSR_EFER           0xC0000080
+#define MSR_GS_BASE        0xC0000101
+#define MSR_KERNEL_GS_BASE 0xC0000102
+
+_Static_assert(__builtin_offsetof(struct cpu, syscall_stack) == CPU_OFF_SYSCALL_STACK, "gs:8");
+_Static_assert(__builtin_offsetof(struct cpu, user_rsp) == CPU_OFF_USER_RSP, "gs:16");
+_Static_assert(__builtin_offsetof(struct cpu, switch_from) == CPU_OFF_SWITCH_FROM, "gs:24");
+
+// Kernel GS = this CPU's entry, user GS = 0 (swapped on ring 3 entry/exit)
+static void cpu_set_gs(struct cpu* c) {
+    c->self = c;
+    wrmsr(MSR_GS_BASE, (uint64_t)c);
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
+}
+
+// Control registers the APs copy from the boot CPU (SSE, NX, write protect)
+static uint64_t bsp_cr0, bsp_cr4, bsp_efer;
+
+void smp_early_init(void) {
+    memset(&cpus[0], 0, sizeof(cpus[0]));
+    cpus[0].index = 0;
+    cpus[0].online = 1;
+    cpu_set_gs(&cpus[0]);
+}
+
 struct cpu* smp_this_cpu(void) {
-    if (!smp_ready) return &cpus[0];
-    return &cpus[lapic_to_cpu[lapic_id() & 0xFF]];
+    return this_cpu();
 }
 
 void smp_timer_tick(void) {
-    smp_this_cpu()->ticks++;
+    this_cpu()->ticks++;
 }
 
 uint64_t smp_ap_mask(void) {
@@ -131,12 +157,19 @@ uint64_t smp_ap_mask(void) {
 static void ap_main(uint64_t index) __attribute__((noreturn, used));
 static void ap_main(uint64_t index) {
     struct cpu* me = &cpus[index];
-    gdt_load();
+    __asm__ volatile("mov %0, %%cr0" : : "r"(bsp_cr0) : "memory");
+    __asm__ volatile("mov %0, %%cr4" : : "r"(bsp_cr4) : "memory");
+    wrmsr(MSR_EFER, bsp_efer);
+    gdt_init_cpu((int)index, ((uint64_t)me->stack + AP_STACK_SIZE) & ~0xFULL);
+    cpu_set_gs(me);
     idt_load();
+    syscall_init();   // syscall MSRs are per CPU
     lapic_enable();
     lapic_timer_start(lapic_timer_count);
     __atomic_store_n(&me->online, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&cpus_online, 1, __ATOMIC_SEQ_CST);
+    // Idle loop. The scheduler runs programs on this core from the timer
+    // interrupt and comes back here when it has nothing to run.
     for (;;) {
         __asm__ volatile("sti; hlt");
     }
@@ -161,9 +194,10 @@ static struct limine_memmap_response* smp_memmap = NULL;
 void smp_set_memmap(struct limine_memmap_response* mm) { smp_memmap = mm; }
 
 void smp_init(uint64_t rsdp_phys) {
-    memset(cpus, 0, sizeof(cpus));
-    cpus[0].index = 0;
-    cpus[0].online = 1;
+    memset(&cpus[1], 0, sizeof(cpus) - sizeof(cpus[0]));
+    __asm__ volatile("mov %%cr0, %0" : "=r"(bsp_cr0));
+    __asm__ volatile("mov %%cr4, %0" : "=r"(bsp_cr4));
+    bsp_efer = rdmsr(MSR_EFER);
 
     if (!acpi_init(rsdp_phys)) {
         write_serial("[SMP] No MADT; running on one CPU\n");
@@ -188,7 +222,6 @@ void smp_init(uint64_t rsdp_phys) {
         lapic_to_cpu[id & 0xFF] = (uint8_t)cpu_count;
         cpu_count++;
     }
-    smp_ready = 1;
 
     if (cpu_count == 1) {
         write_serial("[SMP] Single CPU machine\n");

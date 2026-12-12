@@ -12,19 +12,21 @@
 #include "terminal.h"
 
 
-// --- Syscall variables and entry/exit mechanics ---
-volatile uint64_t tmp_user_rsp = 0;
-// Unused hardcoded tasks removed. User-space programs are loaded from disk now.
-
+// --- Syscall entry/exit ---
+// Per CPU: swapgs makes GS point at this CPU's struct cpu, which holds the
+// kernel stack of the program running here (gs:8) and a scratch slot for
+// the user stack pointer (gs:16). Interrupts stay off (FMASK) until the
+// handler turns them on itself.
 __asm__(
     ".global syscall_entry\n\t"
     "syscall_entry:\n\t"
-    "movq %rsp, tmp_user_rsp(%rip)\n\t"
-    "movq kernel_syscall_stack_top(%rip), %rsp\n\t"
+    "swapgs\n\t"
+    "movq %rsp, %gs:16\n\t"
+    "movq %gs:8, %rsp\n\t"
     
     // Construct interrupt regs struct layout on stack
     "pushq $0x1B\n\t"                  // User SS (0x1B)
-    "pushq tmp_user_rsp(%rip)\n\t"     // User RSP
+    "pushq %gs:16\n\t"                 // User RSP
     "pushq %r11\n\t"                   // User RFLAGS
     "pushq $0x23\n\t"                  // User CS (0x23)
     "pushq %rcx\n\t"                   // User RIP
@@ -49,6 +51,8 @@ __asm__(
     "popq %rcx\n\t"                    // Restore User RIP
     "addq $8, %rsp\n\t"                // Skip User CS
     "popq %r11\n\t"                    // Restore User RFLAGS
+    "cli\n\t"                          // no interrupt between swapgs and sysret
+    "swapgs\n\t"
     "popq %rsp\n\t"                    // Restore User RSP
     "sysretq\n\t"
 );
@@ -56,24 +60,38 @@ __asm__(
 void syscall_handler(struct regs* r) {
     uint64_t syscall_num = r->rax;
     
-    if (syscall_num == 1) { // sys_write
+    if (syscall_num == 1) { // sys_write(const char* str)
+        // Copy at most 255 chars; the terminal is drawn by core 0, so the
+        // text is queued for it instead of drawn from this core.
         const char* str = (const char*)r->rdi;
+        char line[256];
+        int n = 0;
+        while (str && n < 255 && str[n]) { line[n] = str[n]; n++; }
+        line[n] = 0;
         write_serial("[Syscall] sys_write: ");
-        write_serial(str);
+        write_serial(line);
         write_serial("\n");
-        printk("[Ring 3 Syscall] %s\n", str);
-        terminal_puts(str);
+        terminal_post(line);
         r->rax = 0;
     }
     else if (syscall_num == 2) { // sys_exit
         write_serial("[Syscall] sys_exit: program exited cleanly.\n");
-        if (current_process) {
-            current_process->state = TASK_BLOCKED;
-        }
-        __asm__ volatile("sti");
-        for (;;) {
-            __asm__ volatile("hlt");
-        }
+        sched_exit();
+    }
+    else if (syscall_num == 6) { // sys_sleep(uint64_t ms)
+        uint64_t ms = r->rdi;
+        if (ms > 600000) ms = 600000;
+        sched_sleep((uint32_t)ms);
+        r->rax = 0;
+    }
+    else if (syscall_num == 7) { // sys_getcpu: core this program runs on
+        r->rax = (uint64_t)this_cpu()->index;
+    }
+    else if (syscall_num == 8) { // sys_uptime_ms
+        r->rax = sched_now_ms();
+    }
+    else if (syscall_num == 9) { // sys_getpid
+        r->rax = current_process ? (uint64_t)current_process->id : 0;
     }
     else if (syscall_num == 3) { // sys_open(const char* path)
         const char* path = (const char*)r->rdi;
@@ -215,26 +233,3 @@ void syscall_init() {
     wrmsr(IA32_FMASK, 0x200); // Mask IF (disable interrupts)
     write_serial("[Syscall] MSRs initialized.\n");
 }
-
-void enter_user_mode(uintptr_t entry_point, uintptr_t user_stack) {
-    __asm__ volatile("cli");
-    
-    // SS: 0x1B (User Data, RPL 3), CS: 0x23 (User Code, RPL 3)
-    __asm__ volatile(
-        "mov $0x1B, %%cx\n\t"
-        "mov %%cx, %%ds\n\t"
-        "mov %%cx, %%es\n\t"
-        "mov %%cx, %%fs\n\t"
-        "mov %%cx, %%gs\n\t"
-        "pushq $0x1B\n\t"
-        "pushq %1\n\t"
-        "pushq $0x202\n\t" // EFLAGS with IF enabled
-        "pushq $0x23\n\t"
-        "pushq %0\n\t"
-        "iretq\n\t"
-        :
-        : "r"(entry_point), "r"(user_stack)
-        : "rcx", "memory"
-    );
-}
-

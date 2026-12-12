@@ -1,84 +1,415 @@
+// Multicore scheduler.
+//
+// One ready queue shared by every core, guarded by sched_lock. Each program
+// has a core mask, and a core only takes programs whose mask includes it.
+// The masks come from the Hail Mary planner (hailmary.c), which runs on the
+// boot CPU about once a second and whenever a program starts or ends: new
+// programs are thrown a whole core, then squeezed onto shared cores if they
+// turn out to sleep a lot. With other cores online, core 0 runs no programs
+// and keeps the GUI, keyboard and mouse.
+//
+// A core switching away from a program is still on that program's kernel
+// stack until the interrupt stub has moved to the next stack. on_cpu stays 1
+// until then (the stub clears it via cpu->switch_from), and no other core
+// takes or frees a program while on_cpu is set.
 #include <stdint.h>
 #include <stddef.h>
 #include "serial.h"
-#include "console.h"
 #include "kstring.h"
 #include "mm.h"
 #include "gdt.h"
 #include "idt.h"
+#include "smp.h"
+#include "spinlock.h"
+#include "hailmary.h"
+#include "sched_plan.h"
 #include "sched.h"
 
-volatile uint64_t kernel_syscall_stack_top = 0;
+static spinlock_t sched_lock = SPINLOCK_INIT;
+static process_t* ready_head = NULL;
+static process_t* ready_tail = NULL;
+static process_t* all_procs = NULL;
+static int next_pid = 1;
 
-process_t* ready_queue = NULL;
-process_t* current_process = NULL;
-int next_pid = 1;
+static hm_state_t hm_state = { 0, 0 };
+static int plan_dirty = 0;
+static uint64_t last_plan_ms = 0;
 
-void add_to_queue(process_t* proc) {
-    if (ready_queue == NULL) {
-        ready_queue = proc;
-    } else {
-        process_t* curr = ready_queue;
-        while (curr->next != NULL) {
-            curr = curr->next;
-        }
-        curr->next = proc;
+#define PLAN_PERIOD_MS 1000
+#define MIN_WINDOW_MS  250
+
+uint64_t sched_now_ms(void) {
+    return timer_ticks * 54925 / 1000; // PIT runs at 18.2065 Hz
+}
+
+static uint64_t program_pool(void) {
+    uint64_t aps = smp_ap_mask();
+    return aps ? aps : 1; // only core 0 when it is alone
+}
+
+// --- Ready queue (sched_lock held) -----------------------------------------
+
+static void enqueue(process_t* p) {
+    p->next = NULL;
+    if (ready_tail) ready_tail->next = p; else ready_head = p;
+    ready_tail = p;
+}
+
+static void queue_remove(process_t* p) {
+    process_t* prev = NULL;
+    for (process_t* q = ready_head; q; prev = q, q = q->next) {
+        if (q != p) continue;
+        if (prev) prev->next = q->next; else ready_head = q->next;
+        if (ready_tail == q) ready_tail = prev;
+        q->next = NULL;
+        return;
     }
 }
 
-uint64_t schedule(uint64_t current_rsp) {
-    write_serial("[Sched] schedule() called. Current PID: ");
-    if (current_process) {
-        write_serial_hex(current_process->id);
-    } else {
-        write_serial("NULL");
+// First program in the queue that may run on this core
+static process_t* pick_next(struct cpu* c, process_t* cur) {
+    uint64_t bit = 1ULL << c->index;
+    process_t* prev = NULL;
+    for (process_t* p = ready_head; p; prev = p, p = p->next) {
+        uint64_t mask = p->mask ? p->mask : program_pool();
+        if (!(mask & bit)) continue;
+        if (p->on_cpu && p != cur) continue; // another core is still leaving it
+        if (prev) prev->next = p->next; else ready_head = p->next;
+        if (ready_tail == p) ready_tail = prev;
+        p->next = NULL;
+        return p;
     }
-    write_serial(", Ready Queue: ");
-    if (ready_queue) {
-        write_serial_hex(ready_queue->id);
-        if (ready_queue->next) {
-            write_serial(" -> ");
-            write_serial_hex(ready_queue->next->id);
-        }
-    } else {
-        write_serial("NULL");
-    }
-    write_serial("\n");
+    return NULL;
+}
 
-    if (ready_queue == NULL) {
-        // Nothing else to run. If the current task has exited, we stay on its
-        // kernel stack inside sys_exit's sti/hlt loop, which acts as the idle
-        // loop: interrupts (keyboard, mouse, timer) keep working and new tasks
-        // started from the terminal get picked up on the next tick.
+// --- Process lifetime -------------------------------------------------------
+
+void sched_init_process(process_t* p, const char* name) {
+    memset(p, 0, sizeof(*p));
+    p->id = __atomic_fetch_add(&next_pid, 1, __ATOMIC_RELAXED);
+    p->state = TASK_READY;
+    p->cpu = -1;
+    int i = 0;
+    while (name && name[i] && i < 12) { p->name[i] = name[i]; i++; }
+    // Default x87/SSE state: x87 control word 0x37F, MXCSR 0x1F80
+    *(uint16_t*)&p->fpu[0] = 0x037F;
+    *(uint32_t*)&p->fpu[24] = 0x1F80;
+}
+
+void sched_add(process_t* p) {
+    uint64_t now = sched_now_ms();
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    p->demand = HM_NEW_DEMAND;   // Hail Mary: assume it wants a whole core
+    p->win_start_ms = now;
+    p->mask = hm_state.spawn_mask ? hm_state.spawn_mask : program_pool();
+    p->all_next = all_procs;
+    all_procs = p;
+    p->state = TASK_READY;
+    enqueue(p);
+    plan_dirty = 1;
+    spin_unlock_irqrestore(&sched_lock, fl);
+}
+
+// Free the user half of a page table tree and the PML4 itself
+static void free_user_space(uint64_t pml4_phys) {
+    uint64_t* pml4 = (uint64_t*)(pml4_phys + HHDM_OFFSET);
+    for (int i = 0; i < 256; i++) {
+        if (!(pml4[i] & PTE_PRESENT)) continue;
+        uint64_t* pdpt = (uint64_t*)((pml4[i] & ~0xFFFULL) + HHDM_OFFSET);
+        for (int j = 0; j < 512; j++) {
+            if (!(pdpt[j] & PTE_PRESENT) || (pdpt[j] & PTE_HUGE)) continue;
+            uint64_t* pd = (uint64_t*)((pdpt[j] & ~0xFFFULL) + HHDM_OFFSET);
+            for (int k = 0; k < 512; k++) {
+                if (!(pd[k] & PTE_PRESENT) || (pd[k] & PTE_HUGE)) continue;
+                uint64_t* pt = (uint64_t*)((pd[k] & ~0xFFFULL) + HHDM_OFFSET);
+                for (int l = 0; l < 512; l++) {
+                    if (pt[l] & PTE_PRESENT) pmm_free_page((void*)(pt[l] & 0x000FFFFFFFFFF000ULL));
+                }
+                pmm_free_page((void*)(pd[k] & 0x000FFFFFFFFFF000ULL));
+            }
+            pmm_free_page((void*)(pdpt[j] & 0x000FFFFFFFFFF000ULL));
+        }
+        pmm_free_page((void*)(pml4[i] & 0x000FFFFFFFFFF000ULL));
+    }
+    pmm_free_page((void*)pml4_phys);
+}
+
+// Free programs that have ended and that no core is still standing on
+static void reap_dead(void) {
+    process_t** link = &all_procs;
+    while (*link) {
+        process_t* p = *link;
+        if (p->state == TASK_DEAD && !__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
+            *link = p->all_next;
+            write_serial("[Sched] Freed PID "); write_serial_hex((uint64_t)p->id); write_serial("\n");
+            if (p->cr3) free_user_space(p->cr3);
+            if (p->kernel_stack) kfree(p->kernel_stack);
+            kfree(p);
+            continue;
+        }
+        link = &p->all_next;
+    }
+}
+
+static void wake_sleepers(uint64_t now) {
+    for (process_t* p = all_procs; p; p = p->all_next) {
+        if (p->state != TASK_SLEEPING || now < p->wake_ms) continue;
+        p->win_sleep_ms += now - p->sleep_start_ms;
+        p->state = TASK_READY;
+        enqueue(p);
+    }
+}
+
+// --- Hail Mary planning (boot CPU, sched_lock held) ------------------------
+
+static void replan(uint64_t now) {
+    static hm_task_t tasks[SCHED_MAX_CPUS];
+    static process_t* procs[SCHED_MAX_CPUS];
+    uint64_t pool = program_pool();
+    int periodic = now - last_plan_ms >= PLAN_PERIOD_MS;
+
+    // Core busy % since the last periodic plan
+    if (periodic) {
+        uint64_t window = now - last_plan_ms;
+        for (int i = 0; i < cpu_count; i++) {
+            uint64_t busy = cpus[i].busy_ms - cpus[i].busy_ms_mark;
+            cpus[i].busy_ms_mark = cpus[i].busy_ms;
+            cpus[i].load = window ? (uint32_t)(busy * 100 / window) : 0;
+            if (cpus[i].load > 100) cpus[i].load = 100;
+        }
+        last_plan_ms = now;
+    }
+
+    int n = 0;
+    for (process_t* p = all_procs; p; p = p->all_next) {
+        if (p->state == TASK_DEAD) continue;
+        // Measure what it wanted over its window: time alive minus time asleep
+        uint64_t alive = now - p->win_start_ms;
+        if (alive >= MIN_WINDOW_MS) {
+            uint64_t slept = p->win_sleep_ms;
+            if (p->state == TASK_SLEEPING) {
+                slept += now - p->sleep_start_ms;
+                p->sleep_start_ms = now;
+            }
+            p->demand = hailmary_smooth(p->demand, hailmary_sample(alive, slept));
+            uint64_t used = p->win_run_ms * 100 / alive;
+            p->usage = hailmary_smooth(p->usage, used > 100 ? 100 : (uint32_t)used);
+            p->win_start_ms = now;
+            p->win_run_ms = 0;
+            p->win_sleep_ms = 0;
+        }
+        if (n < SCHED_MAX_CPUS) {
+            procs[n] = p;
+            tasks[n].demand = p->demand;
+            tasks[n].heavy = p->heavy;
+            tasks[n].dedicated = p->dedicated;
+            tasks[n].mask = p->mask;
+            n++;
+        } else {
+            p->mask = hm_state.spawn_mask;
+        }
+    }
+
+    hailmary_plan(pool, tasks, n, &hm_state);
+
+    for (int i = 0; i < n; i++) {
+        process_t* p = procs[i];
+        if (p->mask != tasks[i].mask || p->dedicated != tasks[i].dedicated) {
+            write_serial("[HailMary] PID "); write_serial_hex((uint64_t)p->id);
+            write_serial(tasks[i].dedicated ? " own core " : " shared cores ");
+            write_serial_hex(tasks[i].mask);
+            write_serial(" demand "); write_serial_hex(tasks[i].demand);
+            write_serial("\n");
+        }
+        p->mask = tasks[i].mask;
+        p->heavy = tasks[i].heavy;
+        p->dedicated = tasks[i].dedicated;
+    }
+    plan_dirty = 0;
+}
+
+// --- Switching ----------------------------------------------------------------
+
+static inline void fpu_save(process_t* p) {
+    __asm__ volatile("fxsave64 (%0)" : : "r"(p->fpu) : "memory");
+}
+
+static inline void fpu_load(process_t* p) {
+    __asm__ volatile("fxrstor64 (%0)" : : "r"(p->fpu) : "memory");
+}
+
+uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
+    struct cpu* c = this_cpu();
+    uint64_t now = sched_now_ms();
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+
+    process_t* cur = c->current;
+    if (cur) {
+        cur->run_ms += tick_ms;
+        cur->win_run_ms += tick_ms;
+        c->busy_ms += tick_ms;
+    }
+
+    wake_sleepers(now);
+    reap_dead();
+    if (c->index == 0 && (plan_dirty || now - last_plan_ms >= PLAN_PERIOD_MS)) replan(now);
+
+    if (cur) {
+        if (cur->killed && cur->state != TASK_DEAD) {
+            if (cur->state == TASK_READY) queue_remove(cur);
+            cur->state = TASK_DEAD;
+            plan_dirty = 1;
+        }
+        if (cur->state == TASK_RUNNING) {
+            cur->state = TASK_READY;
+            enqueue(cur);
+        }
+        // TASK_READY: woken while still here, already queued.
+        // TASK_SLEEPING / TASK_DEAD: stays off the queue.
+    }
+
+    process_t* next = pick_next(c, cur);
+    while (next && next->killed) {   // killed while waiting in the queue
+        next->state = TASK_DEAD;
+        plan_dirty = 1;
+        if (next == cur) break;
+        next = pick_next(c, cur);
+    }
+    if (next && next->state == TASK_DEAD) next = NULL;
+
+    if (next && next == cur) {
+        cur->state = TASK_RUNNING;
+        spin_unlock_irqrestore(&sched_lock, fl);
         return current_rsp;
     }
-    
-    if (current_process != NULL) {
-        if (current_process->state == TASK_RUNNING || current_process->state == TASK_READY) {
-            current_process->rsp = current_rsp;
-            current_process->state = TASK_READY;
-            add_to_queue(current_process);
-        } else {
-            write_serial(" - Process PID ");
-            write_serial_hex(current_process->id);
-            write_serial(" exited/blocked, not adding back.\n");
-        }
+
+    if (cur) {
+        cur->rsp = current_rsp;
+        fpu_save(cur);
+        c->switch_from = &cur->on_cpu;   // cleared by the stub after the switch
+    } else if (next) {
+        c->idle_rsp = current_rsp;
     }
-    
-    process_t* next = ready_queue;
-    ready_queue = ready_queue->next;
-    next->next = NULL;
-    
-    next->state = TASK_RUNNING;
-    current_process = next;
-    
-    uint64_t rsp0 = (uint64_t)next->kernel_stack + KERNEL_STACK_SIZE;
-    tss_set_rsp0(rsp0);
-    kernel_syscall_stack_top = rsp0;
-    
-    __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3));
-    
-    return next->rsp;
+
+    if (next) {
+        next->state = TASK_RUNNING;
+        next->on_cpu = 1;
+        next->cpu = c->index;
+        c->current = next;
+        c->current_pid = next->id;
+        uint64_t top = (uint64_t)next->kernel_stack + KERNEL_STACK_SIZE;
+        tss_set_rsp0(top);
+        c->syscall_stack = top;
+        fpu_load(next);
+        __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3) : "memory");
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return next->rsp;
+    }
+
+    // Nothing to run here: back to this core's idle loop
+    c->current = NULL;
+    c->current_pid = 0;
+    if (!cur) {
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return current_rsp;
+    }
+    __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)kernel_pml4 - HHDM_OFFSET) : "memory");
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return c->idle_rsp;
+}
+
+uint64_t sched_exit_current(uint64_t current_rsp) {
+    struct cpu* c = this_cpu();
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    if (c->current) {
+        c->current->state = TASK_DEAD;
+        plan_dirty = 1;
+    }
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return schedule(current_rsp, 0);
+}
+
+void sched_exit(void) {
+    process_t* p = this_cpu()->current;
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    if (p) p->state = TASK_DEAD;
+    plan_dirty = 1;
+    spin_unlock_irqrestore(&sched_lock, fl);
+    // The next timer tick switches away for good
+    for (;;) __asm__ volatile("sti; hlt");
+}
+
+void sched_sleep(uint32_t ms) {
+    process_t* p = this_cpu()->current;
+    if (!p) return;
+    uint64_t now = sched_now_ms();
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    p->wake_ms = now + ms;
+    p->sleep_start_ms = now;
+    p->state = TASK_SLEEPING;
+    spin_unlock_irqrestore(&sched_lock, fl);
+    // Wait in the kernel with interrupts on. The timer switches away and a
+    // core (maybe another one) resumes us here once we are woken.
+    while (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == TASK_SLEEPING) {
+        __asm__ volatile("sti; hlt; cli" : : : "memory");
+    }
+    __asm__ volatile("cli");
+}
+
+int sched_kill(int pid) {
+    int found = 0;
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    for (process_t* p = all_procs; p; p = p->all_next) {
+        if (p->id != pid || p->state == TASK_DEAD) continue;
+        found = 1;
+        p->killed = 1;
+        if (!p->on_cpu) {
+            if (p->state == TASK_READY) queue_remove(p);
+            if (p->state == TASK_READY || p->state == TASK_SLEEPING) p->state = TASK_DEAD;
+        }
+        plan_dirty = 1;
+    }
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return found;
+}
+
+int sched_snapshot(sched_info_t* out, int max) {
+    int n = 0;
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    for (process_t* p = all_procs; p && n < max; p = p->all_next) {
+        if (p->state == TASK_DEAD) continue;
+        out[n].id = p->id;
+        out[n].state = p->state;
+        out[n].cpu = p->cpu;
+        out[n].demand = p->demand;
+        out[n].usage = p->usage;
+        out[n].mask = p->mask;
+        out[n].dedicated = p->dedicated;
+        out[n].run_ms = p->run_ms;
+        memcpy(out[n].name, p->name, sizeof(p->name));
+        n++;
+    }
+    spin_unlock_irqrestore(&sched_lock, fl);
+    // Oldest first
+    for (int i = 0; i < n / 2; i++) {
+        sched_info_t t = out[i]; out[i] = out[n - 1 - i]; out[n - 1 - i] = t;
+    }
+    return n;
+}
+
+int sched_task_count(void) {
+    int n = 0;
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    for (process_t* p = all_procs; p; p = p->all_next) if (p->state != TASK_DEAD) n++;
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return n;
+}
+
+void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask) {
+    uint64_t fl = spin_lock_irqsave(&sched_lock);
+    *shared_mask = hm_state.shared_mask;
+    *spawn_mask = hm_state.spawn_mask ? hm_state.spawn_mask : program_pool();
+    spin_unlock_irqrestore(&sched_lock, fl);
 }
 
 uint64_t create_process_pml4() {
@@ -95,36 +426,3 @@ uint64_t create_process_pml4() {
     
     return (uint64_t)page; // Return physical address
 }
-
-process_t* create_user_process(void (*entry_point)(), uint64_t user_stack_virt) {
-    process_t* proc = (process_t*)kmalloc(sizeof(process_t));
-    proc->id = next_pid++;
-    proc->state = TASK_READY;
-    proc->next = NULL;
-    
-    proc->kernel_stack = kmalloc(KERNEL_STACK_SIZE);
-    proc->cr3 = create_process_pml4();
-    
-    for (int i = 0; i < MAX_FD; i++) {
-        proc->fds[i].is_open = 0;
-        proc->fds[i].offset = 0;
-        proc->fds[i].size = 0;
-        proc->fds[i].start_cluster = 0;
-    }
-    
-    uint8_t* kstack_top = (uint8_t*)proc->kernel_stack + KERNEL_STACK_SIZE;
-    struct regs* r = (struct regs*)(kstack_top - sizeof(struct regs));
-    
-    memset(r, 0, sizeof(struct regs));
-    
-    r->ss = 0x1B;                              // User Data
-    r->rsp = user_stack_virt;                  // User stack
-    r->rflags = 0x202;                         // IF = 1
-    r->cs = 0x23;                              // User Code
-    r->rip = (uint64_t)entry_point;
-    
-    proc->rsp = (uint64_t)r;
-    
-    return proc;
-}
-

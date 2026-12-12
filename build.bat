@@ -43,17 +43,19 @@ if %ERRORLEVEL% neq 0 (
 )
 rmdir /s /q build\obj
 
-:: Compile and link the user test program
-echo Compiling user\hello.c...
-%CLANG% -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra -c user\hello.c -o hello.o
-if %ERRORLEVEL% neq 0 (
-    echo hello.c compilation failed.
-    exit /b %ERRORLEVEL%
-)
-%LLD% -Ttext 0x400000 -o hello.elf hello.o
-if %ERRORLEVEL% neq 0 (
-    echo hello.elf linking failed.
-    exit /b %ERRORLEVEL%
+:: Compile and link the user programs
+for %%P in (hello spin nap) do (
+    echo Compiling user\%%P.c...
+    %CLANG% -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra -c user\%%P.c -o %%P.o
+    if !ERRORLEVEL! neq 0 (
+        echo %%P.c compilation failed.
+        exit /b 1
+    )
+    %LLD% -Ttext 0x400000 -o %%P.elf %%P.o
+    if !ERRORLEVEL! neq 0 (
+        echo %%P.elf linking failed.
+        exit /b 1
+    )
 )
 
 :: Build the GPT FAT32 image

@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include "serial.h"
 #include "mm.h"
+#include "spinlock.h"
 
 #define KERNEL_HEAP_START 0xffff900000000000ULL
 #define KERNEL_HEAP_INITIAL_PAGES 256 // 1 MB
@@ -15,6 +16,7 @@ typedef struct heap_block {
 } heap_block_t;
 
 static heap_block_t* heap_start = NULL;
+static spinlock_t heap_lock = SPINLOCK_INIT;
 
 void kheap_init() {
     // Map initial physical pages to virtual heap region
@@ -35,7 +37,7 @@ void kheap_init() {
     write_serial("[Heap] Initialized kernel heap allocator.\n");
 }
 
-void* kmalloc(size_t size) {
+static void* kmalloc_locked(size_t size) {
     if (size == 0) return NULL;
     
     // Align to 16-byte boundary
@@ -94,11 +96,10 @@ void* kmalloc(size_t size) {
     
     last->next = new_block;
     
-    return kmalloc(size);
+    return kmalloc_locked(size);
 }
 
-void kfree(void* ptr) {
-    if (!ptr) return;
+static void kfree_locked(void* ptr) {
     
     heap_block_t* block = (heap_block_t*)((uintptr_t)ptr - sizeof(heap_block_t));
     block->is_free = 1;
@@ -118,3 +119,17 @@ void kfree(void* ptr) {
     }
 }
 
+
+void* kmalloc(size_t size) {
+    uint64_t fl = spin_lock_irqsave(&heap_lock);
+    void* p = kmalloc_locked(size);
+    spin_unlock_irqrestore(&heap_lock, fl);
+    return p;
+}
+
+void kfree(void* ptr) {
+    if (!ptr) return;
+    uint64_t fl = spin_lock_irqsave(&heap_lock);
+    kfree_locked(ptr);
+    spin_unlock_irqrestore(&heap_lock, fl);
+}

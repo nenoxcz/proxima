@@ -10,7 +10,7 @@
 #include "gui.h"
 #include "terminal.h"
 #include "smp.h"
-#include "sched_plan.h"
+#include "spinlock.h"
 
 // --- GUI Terminal with a small built-in shell ---
 #define TERM_COLS 52
@@ -55,6 +55,33 @@ void terminal_putc(char c) {
 
 void terminal_puts(const char* s) {
     while (s && *s) terminal_putc(*s++);
+}
+
+// Text from programs on other cores waits here until core 0 draws it
+#define TERM_INBOX_SIZE 2048
+static char term_inbox[TERM_INBOX_SIZE];
+static volatile uint32_t inbox_head = 0, inbox_tail = 0;
+static spinlock_t inbox_lock = SPINLOCK_INIT;
+
+void terminal_post(const char* s) {
+    uint64_t fl = spin_lock_irqsave(&inbox_lock);
+    while (s && *s) {
+        uint32_t next = (inbox_head + 1) % TERM_INBOX_SIZE;
+        if (next == inbox_tail) break; // full: drop the rest
+        term_inbox[inbox_head] = *s++;
+        inbox_head = next;
+    }
+    spin_unlock_irqrestore(&inbox_lock, fl);
+}
+
+void terminal_drain(void) {
+    if (inbox_head == inbox_tail) return;
+    uint64_t fl = spin_lock_irqsave(&inbox_lock);
+    while (inbox_tail != inbox_head) {
+        terminal_putc(term_inbox[inbox_tail]);
+        inbox_tail = (inbox_tail + 1) % TERM_INBOX_SIZE;
+    }
+    spin_unlock_irqrestore(&inbox_lock, fl);
 }
 
 static void terminal_putnum(uint64_t v) {
@@ -140,23 +167,57 @@ static void cmd_run(const char* arg) {
     if (ext[0] == 0) { ext[0] = 'E'; ext[1] = 'L'; ext[2] = 'F'; }
     process_t* proc = spawn_elf_process(name, ext);
     if (!proc) { terminal_puts("Failed to load program.\n"); return; }
-    add_to_queue(proc);
+    sched_add(proc);
     terminal_puts("Started PID ");
     terminal_putnum((uint64_t)proc->id);
     terminal_putc('\n');
 }
 
+static void terminal_putpad(uint64_t v, int width) {
+    char tmp[24];
+    int i = 0;
+    if (v == 0) tmp[i++] = '0';
+    while (v > 0) { tmp[i++] = '0' + (v % 10); v /= 10; }
+    for (int k = i; k < width; k++) terminal_putc(' ');
+    while (i > 0) terminal_putc(tmp[--i]);
+}
+
+static void terminal_put_mask(uint64_t mask);
+
 static void cmd_ps(void) {
-    int any = 0;
-    if (current_process && current_process->state == TASK_RUNNING) {
-        terminal_puts("  PID "); terminal_putnum((uint64_t)current_process->id); terminal_puts("  running\n");
-        any = 1;
+    static sched_info_t info[16];
+    int n = sched_snapshot(info, 16);
+    if (n == 0) { terminal_puts("  No user tasks. Kernel idle.\n"); return; }
+    terminal_puts(" PID NAME     STATE CPU NEED  USE CORES\n");
+    for (int i = 0; i < n; i++) {
+        sched_info_t* t = &info[i];
+        terminal_putpad((uint64_t)t->id, 4); terminal_putc(' ');
+        int len = 0;
+        while (t->name[len]) terminal_putc(t->name[len++]);
+        while (len++ < 9) terminal_putc(' ');
+        const char* st = t->state == TASK_RUNNING ? "run  " :
+                         t->state == TASK_SLEEPING ? "sleep" : "ready";
+        terminal_puts(st);
+        if (t->cpu < 0) terminal_puts("   -");
+        else terminal_putpad((uint64_t)t->cpu, 4);
+        terminal_putpad(t->demand, 4); terminal_putc('%');
+        terminal_putpad(t->usage, 4); terminal_putc('%');
+        terminal_putc(' ');
+        terminal_put_mask(t->mask);
+        if (t->dedicated) terminal_puts(" own");
+        terminal_putc('\n');
     }
-    for (process_t* p = ready_queue; p; p = p->next) {
-        terminal_puts("  PID "); terminal_putnum((uint64_t)p->id); terminal_puts("  ready\n");
-        any = 1;
+}
+
+static void cmd_kill(const char* arg) {
+    uint64_t pid = 0;
+    if (!arg || !*arg) { terminal_puts("Usage: kill PID\n"); return; }
+    while (*arg >= '0' && *arg <= '9') pid = pid * 10 + (uint64_t)(*arg++ - '0');
+    if (sched_kill((int)pid)) {
+        terminal_puts("Stopped PID "); terminal_putnum(pid); terminal_putc('\n');
+    } else {
+        terminal_puts("No such PID.\n");
     }
-    if (!any) terminal_puts("  No user tasks. Kernel idle.\n");
 }
 
 static void cmd_mem(void) {
@@ -184,39 +245,18 @@ static void cmd_cpus(void) {
     terminal_puts(" of "); terminal_putnum((uint64_t)cpu_count); terminal_puts(" online\n");
     for (int i = 0; i < cpu_count; i++) {
         terminal_puts("  CPU"); terminal_putnum((uint64_t)i);
-        terminal_puts("  LAPIC "); terminal_putnum(cpus[i].lapic_id);
-        if (i == 0) {
-            terminal_puts("  boot CPU: GUI, IRQs\n");
-        } else if (cpus[i].online) {
-            terminal_puts("  ticks "); terminal_putnum(cpus[i].ticks); terminal_putc('\n');
-        } else {
-            terminal_puts("  offline\n");
-        }
+        if (!cpus[i].online) { terminal_puts("  offline\n"); continue; }
+        terminal_puts("  busy"); terminal_putpad(cpus[i].load, 4); terminal_putc('%');
+        int pid = cpus[i].current_pid;
+        if (pid) { terminal_puts("  PID "); terminal_putnum((uint64_t)pid); }
+        else terminal_puts("  idle");
+        if (i == 0 && cpu_count > 1) terminal_puts("  (GUI, IRQs)");
+        terminal_putc('\n');
     }
-
-    // What the Tablely planner would do with today's user tasks
-    uint64_t ap_mask = smp_ap_mask();
-    process_t* tasks[8];
-    int n = 0;
-    if (current_process && current_process->state == TASK_RUNNING) tasks[n++] = current_process;
-    for (process_t* p = ready_queue; p && n < 8; p = p->next) tasks[n++] = p;
-    if (n == 0) {
-        terminal_puts("Plan: no user tasks, cores ");
-        terminal_put_mask(ap_mask); terminal_puts(" idle\n");
-        return;
-    }
-    cpu_demand_t demands[8];
-    uint32_t counts[8];
-    uint64_t masks[8];
-    for (int i = 0; i < n; i++) { demands[i].min = 0; demands[i].cap = 0; demands[i].weight = 1; }
-    uint32_t aps = 0;
-    for (uint64_t m = ap_mask; m; m &= m - 1) aps++;
-    sched_share_cpus(aps, demands, n, counts);
-    sched_pick_cpus(ap_mask, counts, NULL, masks, n);
-    for (int i = 0; i < n; i++) {
-        terminal_puts("Plan: PID "); terminal_putnum((uint64_t)tasks[i]->id);
-        terminal_puts(" -> cores "); terminal_put_mask(masks[i]); terminal_putc('\n');
-    }
+    uint64_t shared, spawn;
+    sched_plan_info(&shared, &spawn);
+    terminal_puts("Hail Mary: shared cores "); terminal_put_mask(shared);
+    terminal_puts(", new programs go to "); terminal_put_mask(spawn); terminal_putc('\n');
 }
 
 static void cmd_help(void) {
@@ -225,9 +265,10 @@ static void cmd_help(void) {
     terminal_puts("  ls          list files on disk\n");
     terminal_puts("  cat FILE    print a text file\n");
     terminal_puts("  run FILE    start an ELF program\n");
-    terminal_puts("  ps          list user tasks\n");
+    terminal_puts("  ps          list programs and their cores\n");
+    terminal_puts("  kill PID    stop a program\n");
     terminal_puts("  mem         memory usage\n");
-    terminal_puts("  cpus        CPU cores and core plan\n");
+    terminal_puts("  cpus        CPU cores and the Hail Mary plan\n");
     terminal_puts("  uptime      time since boot\n");
     terminal_puts("  echo TEXT   print text\n");
     terminal_puts("  ver         system version\n");
@@ -256,6 +297,8 @@ static void terminal_execute(char* line) {
         cmd_run(arg);
     } else if (str_eq(line, "ps")) {
         cmd_ps();
+    } else if (str_eq(line, "kill")) {
+        cmd_kill(arg);
     } else if (str_eq(line, "mem")) {
         cmd_mem();
     } else if (str_eq(line, "cpus")) {
