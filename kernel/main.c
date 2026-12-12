@@ -12,6 +12,8 @@
 #include "ahci.h"
 #include "fat32.h"
 #include "mouse.h"
+#include "keyboard.h"
+#include "terminal.h"
 #include "gui.h"
 #include "sched.h"
 #include "syscall.h"
@@ -152,6 +154,7 @@ void kmain(void) {
     syscall_init();
 
     // Initialize GUI Backbuffer (Double Buffering)
+    terminal_init();
     init_backbuffer();
 
     // Initialize AHCI SATA controller
@@ -208,6 +211,7 @@ void kmain(void) {
 
     // Initialize PS/2 Mouse auxiliary device
     mouse_init();
+    keyboard_init();
 
     // Enable hardware interrupts
     printk("[Kernel] Activating CPU interrupts (sti)...\n");

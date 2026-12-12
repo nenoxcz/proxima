@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "fb.h"
 #include "gui.h"
+#include "terminal.h"
 
 
 static struct window* window_list = NULL;
@@ -13,6 +14,24 @@ static struct window* dragged_window = NULL;
 
 static struct window win_file_manager;
 static struct window win_sys_monitor;
+static struct window win_terminal;
+
+// Put a window on top of the stack, opening it if it was closed
+static void wm_open_or_raise(struct window* win) {
+    struct window* prev = NULL;
+    for (struct window* c = window_list; c; prev = c, c = c->next) {
+        if (c == win) {
+            if (prev) {
+                prev->next = c->next;
+                c->next = window_list;
+                window_list = c;
+            }
+            return;
+        }
+    }
+    win->next = window_list;
+    window_list = win;
+}
 
 
 void draw_window(struct window* win, int is_active) {
@@ -32,6 +51,8 @@ void draw_window(struct window* win, int is_active) {
         draw_system_monitor_content(win);
     } else if (mystrcmp(win->title, "File Manager") == 0) {
         draw_file_manager_content(win);
+    } else if (win == &win_terminal) {
+        draw_terminal_content(win);
     }
 }
 
@@ -140,7 +161,16 @@ void init_backbuffer() {
     win_sys_monitor.is_dragging = 0;
     win_sys_monitor.next = NULL;
     
-    window_list = &win_file_manager;
+    win_terminal.x = 640;
+    win_terminal.y = 110;
+    win_terminal.width = 432;
+    win_terminal.height = 290;
+    win_terminal.title = "Terminal";
+    win_terminal.bg_color = 0x101418;
+    win_terminal.is_dragging = 0;
+    win_terminal.next = &win_file_manager;
+
+    window_list = &win_terminal;
     
     write_serial("[GUI] composing initial screen...\n");
     graphics_compose();
@@ -217,61 +247,12 @@ void wm_handle_mouse(int rel_x, int rel_y, int left_button) {
                 int icon_y_end = dock_y + 36;
                 
                 if (mouse_y >= icon_y_start && mouse_y <= icon_y_end) {
-                    // System Monitor Icon (S)
                     if (mouse_x >= dock_x + 30 && mouse_x <= dock_x + 58) {
-                        int in_list = 0;
-                        struct window* c = window_list;
-                        while (c) {
-                            if (c == &win_sys_monitor) { in_list = 1; break; }
-                            c = c->next;
-                        }
-                        if (!in_list) {
-                            win_sys_monitor.next = window_list;
-                            window_list = &win_sys_monitor;
-                        } else {
-                            struct window* p_prev = NULL;
-                            struct window* p_curr = window_list;
-                            while (p_curr) {
-                                if (p_curr == &win_sys_monitor) {
-                                    if (p_prev) {
-                                        p_prev->next = p_curr->next;
-                                        p_curr->next = window_list;
-                                        window_list = p_curr;
-                                    }
-                                    break;
-                                }
-                                p_prev = p_curr;
-                                p_curr = p_curr->next;
-                            }
-                        }
-                    }
-                    // File Manager Icon (F)
-                    else if (mouse_x >= dock_x + 90 && mouse_x <= dock_x + 118) {
-                        int in_list = 0;
-                        struct window* c = window_list;
-                        while (c) {
-                            if (c == &win_file_manager) { in_list = 1; break; }
-                            c = c->next;
-                        }
-                        if (!in_list) {
-                            win_file_manager.next = window_list;
-                            window_list = &win_file_manager;
-                        } else {
-                            struct window* p_prev = NULL;
-                            struct window* p_curr = window_list;
-                            while (p_curr) {
-                                if (p_curr == &win_file_manager) {
-                                    if (p_prev) {
-                                        p_prev->next = p_curr->next;
-                                        p_curr->next = window_list;
-                                        window_list = p_curr;
-                                    }
-                                    break;
-                                }
-                                p_prev = p_curr;
-                                p_curr = p_curr->next;
-                            }
-                        }
+                        wm_open_or_raise(&win_sys_monitor);      // S
+                    } else if (mouse_x >= dock_x + 90 && mouse_x <= dock_x + 118) {
+                        wm_open_or_raise(&win_file_manager);     // F
+                    } else if (mouse_x >= dock_x + 150 && mouse_x <= dock_x + 178) {
+                        wm_open_or_raise(&win_terminal);         // T
                     }
                 }
             }

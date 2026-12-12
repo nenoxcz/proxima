@@ -4,7 +4,7 @@
 #include "mm.h"
 
 #define KERNEL_HEAP_START 0xffff900000000000ULL
-#define KERNEL_HEAP_INITIAL_PAGES 64 // 256 KB
+#define KERNEL_HEAP_INITIAL_PAGES 256 // 1 MB
 
 typedef struct heap_block {
     size_t size;               // size of data portion (excluding metadata)

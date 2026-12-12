@@ -9,6 +9,7 @@
 #include "sched.h"
 #include "syscall.h"
 #include "cpu.h"
+#include "terminal.h"
 
 
 // --- Syscall variables and entry/exit mechanics ---
@@ -61,6 +62,7 @@ void syscall_handler(struct regs* r) {
         write_serial(str);
         write_serial("\n");
         printk("[Ring 3 Syscall] %s\n", str);
+        terminal_puts(str);
         r->rax = 0;
     }
     else if (syscall_num == 2) { // sys_exit

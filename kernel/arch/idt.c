@@ -3,6 +3,7 @@
 #include "serial.h"
 #include "idt.h"
 #include "mouse.h"
+#include "keyboard.h"
 #include "gui.h"
 #include "sched.h"
 
@@ -50,6 +51,15 @@ uint64_t interrupt_handler(struct regs* r) {
         return (uint64_t)r;
     }
     
+    if (r->int_no == 33) {
+        uint8_t status = inb(0x64);
+        if ((status & 0x01) && !(status & 0x20)) {
+            keyboard_handler_byte(inb(0x60));
+        }
+        outb(0x20, 0x20); // Master PIC EOI
+        return (uint64_t)r;
+    }
+
     if (r->int_no == 32) {
         timer_ticks++;
         write_serial("[Timer] Tick!\n");
@@ -117,6 +127,12 @@ __asm__(
     "pushq $32\n\t"
     "jmp isr_common_stub\n\t"
     
+    ".global isr33\n\t"
+    "isr33:\n\t"
+    "pushq $0\n\t"
+    "pushq $33\n\t"
+    "jmp isr_common_stub\n\t"
+
     ".global isr44\n\t"
     "isr44:\n\t"
     "pushq $0\n\t"
@@ -144,6 +160,7 @@ extern void isr8();
 extern void isr13();
 extern void isr14();
 extern void isr32();
+extern void isr33();
 extern void isr44();
 
 void idt_init() {
@@ -159,6 +176,7 @@ void idt_init() {
     idt_set_gate(13, (uint64_t)isr13, 0x08, 0x8E);
     idt_set_gate(14, (uint64_t)isr14, 0x08, 0x8E);
     idt_set_gate(32, (uint64_t)isr32, 0x08, 0x8E);
+    idt_set_gate(33, (uint64_t)isr33, 0x08, 0x8E);
     idt_set_gate(44, (uint64_t)isr44, 0x08, 0x8E);
     
     // Remap PIC offsets
@@ -171,9 +189,9 @@ void idt_init() {
     outb(0x21, 0x01);
     outb(0xA1, 0x01);
     
-    // Mask all interrupts except Master PIC IRQ0 (Timer), IRQ2 (Cascade to Slave), and Slave PIC IRQ12 (Mouse)
-    // Master PIC: ~(1 | 4) = ~5 = 0xFA
-    outb(0x21, 0xFA);
+    // Mask all interrupts except Master PIC IRQ0 (Timer), IRQ1 (Keyboard), IRQ2 (Cascade to Slave), and Slave PIC IRQ12 (Mouse)
+    // Master PIC: ~(1 | 2 | 4) = ~7 = 0xF8
+    outb(0x21, 0xF8);
     // Slave PIC: ~(0x10) = ~16 = 0xEF
     outb(0xA1, 0xEF);
     
