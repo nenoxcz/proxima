@@ -18,17 +18,9 @@
 #include "serial.h"
 #include "terminal.h"
 #include "idt.h"
+#include "net_int.h"
 
-static inline uint16_t be16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
-static inline uint32_t be32(const uint8_t* p) {
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-static inline void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
-static inline void put32(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
-
-static uint16_t csum(const uint8_t* p, uint32_t len, uint32_t sum) {
+uint16_t net_csum(const uint8_t* p, uint32_t len, uint32_t sum) {
     while (len > 1) { sum += be16(p); p += 2; len -= 2; }
     if (len) sum += (uint32_t)p[0] << 8;
     while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
@@ -44,8 +36,9 @@ static uint64_t now_us(void) {
 
 // --- State ------------------------------------------------------------------
 
-static spinlock_t net_lock = SPINLOCK_INIT;
-static uint32_t my_ip, my_mask, my_gw, my_dns;
+spinlock_t net_lock = SPINLOCK_INIT;
+uint32_t my_ip;
+static uint32_t my_mask, my_gw, my_dns;
 static int dhcp_done;
 static uint64_t st_rx, st_tx, st_arp_hits, st_arp_misses;
 static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -113,7 +106,7 @@ static void send_arp(uint16_t op, const uint8_t* tmac, uint32_t tip) {
 
 // Send an IPv4 packet whose payload is already at f + 34; called with
 // net_lock held
-static int ip_send_locked(uint8_t* f, uint32_t dst, uint8_t proto, uint32_t plen) {
+int ip_send_locked(uint8_t* f, uint32_t dst, uint8_t proto, uint32_t plen) {
     static uint16_t ip_id;
     uint8_t* h = f + 14;
     h[0] = 0x45; h[1] = 0;
@@ -124,7 +117,7 @@ static int ip_send_locked(uint8_t* f, uint32_t dst, uint8_t proto, uint32_t plen
     put16(h + 10, 0);
     put32(h + 12, my_ip);
     put32(h + 16, dst);
-    put16(h + 10, csum(h, 20, 0));
+    put16(h + 10, net_csum(h, 20, 0));
     uint32_t len = 14 + 20 + plen;
     if (len < 60) { memset(f + len, 0, 60 - len); len = 60; }
 
@@ -159,7 +152,7 @@ static int ip_send_locked(uint8_t* f, uint32_t dst, uint8_t proto, uint32_t plen
 
 static uint16_t udp_csum(const uint8_t* u, uint32_t ulen, uint32_t src, uint32_t dst) {
     uint32_t sum = (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + 17 + ulen;
-    uint16_t c = csum(u, ulen, sum);
+    uint16_t c = net_csum(u, ulen, sum);
     return c ? c : 0xFFFF;
 }
 
@@ -179,7 +172,7 @@ static int send_echo_locked(uint32_t ip, uint16_t id, uint16_t seq) {
     c[0] = 8; c[1] = 0;
     put16(c + 2, 0); put16(c + 4, id); put16(c + 6, seq);
     for (int i = 0; i < 32; i++) c[8 + i] = (uint8_t)('a' + i % 23);   // like other pings
-    put16(c + 2, csum(c, 40, 0));
+    put16(c + 2, net_csum(c, 40, 0));
     return ip_send_locked(f, ip, 1, 40);
 }
 
@@ -274,14 +267,14 @@ static void udp_in(uint32_t src, const uint8_t* u, uint32_t len) {
 }
 
 static void icmp_in(uint32_t src, const uint8_t* c, uint32_t len) {
-    if (len < 8 || csum(c, len, 0) != 0) return;
+    if (len < 8 || net_csum(c, len, 0) != 0) return;
     if (c[0] == 8) {                                // someone pings us: answer
         static uint8_t f[1514];
         if (len > 1480) return;
         memcpy(f + 34, c, len);
         f[34] = 0;
         put16(f + 36, 0);
-        put16(f + 36, csum(f + 34, len, 0));
+        put16(f + 36, net_csum(f + 34, len, 0));
         ip_send_locked(f, src, 1, len);
     } else if (c[0] == 0) {                         // an answer to ours
         uint16_t id = be16(c + 4), seq = be16(c + 6);
@@ -328,6 +321,7 @@ static void deliver(const uint8_t* f, uint32_t len) {
     if (my_ip && dst != my_ip && dst != 0xFFFFFFFF && dst != (my_ip | ~my_mask)) return;
     if (h[9] == 1) icmp_in(src, h + ihl, total - ihl);
     else if (h[9] == 17) udp_in(src, h + ihl, total - ihl);
+    else if (h[9] == 6) tcp_in(src, h + ihl, total - ihl);
 }
 
 static void deliver_locked(const uint8_t* f, uint32_t len) {
@@ -445,6 +439,7 @@ void net_tick(void) {
             }
         }
     }
+    tcp_tick_locked(now);
     // Packets nobody answered ARP for: drop after 2 s
     for (int i = 0; i < PEND_N; i++)
         if (pend_used[i] && now - pend[i].at_ms > 2000) pend_used[i] = 0;
@@ -546,7 +541,7 @@ static process_t* net_waiters[NET_WAITERS];
 static volatile int net_irq_ok;          // an interrupt came with frames
 uint64_t net_wakeups, net_sleeps;        // for `net`
 
-static int waiter_add(process_t* p) {
+int net_waiter_add(process_t* p) {
 #ifdef NET_NO_SLEEP
     (void)p; return 0;
 #endif
@@ -559,15 +554,23 @@ static int waiter_add(process_t* p) {
     return ok;
 }
 
-void net_forget(process_t* p) {
+void net_waiter_del(process_t* p) {
     uint64_t fl = spin_lock_irqsave(&net_lock);
     for (int i = 0; i < NET_WAITERS; i++) if (net_waiters[i] == p) net_waiters[i] = NULL;
     spin_unlock_irqrestore(&net_lock, fl);
 }
 
+// The reaper: p is gone. Stop waking it and close what it left open.
+void net_forget(process_t* p) {
+    uint64_t fl = spin_lock_irqsave(&net_lock);
+    for (int i = 0; i < NET_WAITERS; i++) if (net_waiters[i] == p) net_waiters[i] = NULL;
+    tcp_forget_locked(p);
+    spin_unlock_irqrestore(&net_lock, fl);
+}
+
 // One wait step: sleep until woken or the deadline (registered waiters),
 // otherwise the old look-again
-static void wait_step(int sleeper, uint64_t deadline_ms, int may_yield) {
+void net_wait_step(int sleeper, uint64_t deadline_ms, int may_yield) {
     if (!sleeper) { wait_a_bit(may_yield); return; }
     uint64_t now = sched_now_ms();
     uint32_t ms = deadline_ms > now ? (uint32_t)(deadline_ms - now) : 1;
@@ -601,15 +604,15 @@ long net_ping(uint32_t ip, uint32_t timeout_ms, int may_yield) {
     if (i < 0) return -1;
     long ret = -1;
     process_t* me = may_yield ? current_process : NULL;
-    int sleeper = waiter_add(me);
+    int sleeper = net_waiter_add(me);
     for (;;) {
         if (sleeper) __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
         net_poll();
         if (__atomic_load_n(&pings[i].done, __ATOMIC_ACQUIRE)) { ret = (long)pings[i].rtt_us; break; }
         if (sched_now_ms() > pings[i].deadline_ms) break;
-        wait_step(sleeper, pings[i].deadline_ms + 1, may_yield);
+        net_wait_step(sleeper, pings[i].deadline_ms + 1, may_yield);
     }
-    if (sleeper) net_forget(me);
+    if (sleeper) net_waiter_del(me);
     pings[i].active = 0;
     return ret;
 }
@@ -640,7 +643,7 @@ long net_udp_recv(uint16_t port, void* buf, uint32_t max, uint32_t timeout_ms,
     if (!e1000_ready || !port || port == 68) return -1;
     uint64_t deadline = sched_now_ms() + timeout_ms;
     process_t* me = may_yield ? current_process : NULL;
-    int sleeper = waiter_add(me);
+    int sleeper = net_waiter_add(me);
     long got = -1;
     for (;;) {
         if (sleeper) __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
@@ -662,9 +665,9 @@ long net_udp_recv(uint16_t port, void* buf, uint32_t max, uint32_t timeout_ms,
         }
         spin_unlock_irqrestore(&net_lock, fl);
         if (sched_now_ms() > deadline) break;
-        wait_step(sleeper, deadline + 1, may_yield);
+        net_wait_step(sleeper, deadline + 1, may_yield);
     }
-    if (sleeper) net_forget(me);
+    if (sleeper) net_waiter_del(me);
     return got;
 }
 

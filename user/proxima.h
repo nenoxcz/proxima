@@ -94,6 +94,30 @@ static inline long px_udp_recv(unsigned port, void* buf, long max, long timeout_
     return ret;
 }
 
+// TCP: handles from connect/listen/accept; errors are negative
+// (-110 timed out, -111 refused, -104 reset)
+static inline long px_tcp_connect(unsigned long ip, unsigned port, long timeout_ms) {
+    return px_syscall3(23, (long)(ip | ((unsigned long)port << 32)), timeout_ms, 0);
+}
+static inline long px_tcp_listen(unsigned port) { return px_syscall3(24, port, 0, 0); }
+// A connection that came to the listener; *from gets the peer (ip | port << 32)
+static inline long px_tcp_accept(long lh, long timeout_ms, unsigned long* from) {
+    long ret;
+    register long r8 __asm__("r8");
+    __asm__ volatile("syscall" : "=a"(ret), "=r"(r8)
+                     : "a"(25L), "D"(lh), "S"(timeout_ms), "d"(0L)
+                     : "rcx", "r11", "memory");
+    if (from && ret >= 0) *from = (unsigned long)r8;
+    return ret;
+}
+// Queues all of buf, waiting for room: the bytes queued
+static inline long px_tcp_send(long h, const void* buf, long n) { return px_syscall3(26, h, (long)buf, n); }
+// Up to max bytes; 0 once the other side closed and all was read
+static inline long px_tcp_recv(long h, void* buf, long max, long timeout_ms) {
+    return px_syscall3(27, h, (long)buf, max | (timeout_ms << 32));
+}
+static inline long px_tcp_close(long h) { return px_syscall3(28, h, 0, 0); }
+
 // Append a number to buf at *pos
 static inline void px_putnum(char* buf, int* pos, unsigned long v) {
     char tmp[24];

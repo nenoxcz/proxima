@@ -549,6 +549,41 @@ static void sys_ping(struct regs* r) {
     r->rax = us < 0 ? (uint64_t)-PX_EIO : (uint64_t)us;
 }
 
+// TCP: the handle's connection belongs to the calling program. Data is
+// copied straight between the program's buffer (checked here) and the
+// connection's rings.
+static void sys_tcp_connect(struct regs* r) {
+    uint32_t t = (uint32_t)r->rsi;
+    if (t == 0 || t > 60000) t = 5000;
+    r->rax = (uint64_t)tcp_connect((uint32_t)r->rdi, (uint16_t)(r->rdi >> 32), t);
+}
+
+static void sys_tcp_listen(struct regs* r) { r->rax = (uint64_t)tcp_listen((uint16_t)r->rdi); }
+
+static void sys_tcp_accept(struct regs* r) {
+    uint32_t t = (uint32_t)r->rsi, ip = 0;
+    uint16_t port = 0;
+    if (t > 600000) t = 600000;
+    long h = tcp_accept((long)r->rdi, t, &ip, &port);
+    if (h >= 0) r->r8 = (uint64_t)ip | ((uint64_t)port << 32);
+    r->rax = (uint64_t)h;
+}
+
+static void sys_tcp_send(struct regs* r) {
+    uint64_t len = r->rdx;
+    if (len > (1u << 24) || !user_range_ok(r->rsi, len, 0)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    r->rax = (uint64_t)tcp_send((long)r->rdi, (const void*)r->rsi, (uint32_t)len, 30000);
+}
+
+static void sys_tcp_recv(struct regs* r) {
+    uint32_t max = (uint32_t)r->rdx, t = (uint32_t)(r->rdx >> 32);
+    if (t > 600000) t = 600000;
+    if (!max || !user_range_ok(r->rsi, max, 1)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    r->rax = (uint64_t)tcp_recv((long)r->rdi, (void*)r->rsi, max, t);
+}
+
+static void sys_tcp_close(struct regs* r) { r->rax = (uint64_t)tcp_close((long)r->rdi); }
+
 static void sys_batch(struct regs* r);
 static void sys_ring_setup(struct regs* r);
 static void sys_ring_enter(struct regs* r);
@@ -578,6 +613,12 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_PING]      = sys_ping,
     [SYS_RING_SETUP] = sys_ring_setup,
     [SYS_RING_ENTER] = sys_ring_enter,
+    [SYS_TCP_CONNECT] = sys_tcp_connect,
+    [SYS_TCP_LISTEN] = sys_tcp_listen,
+    [SYS_TCP_ACCEPT] = sys_tcp_accept,
+    [SYS_TCP_SEND]  = sys_tcp_send,
+    [SYS_TCP_RECV]  = sys_tcp_recv,
+    [SYS_TCP_CLOSE] = sys_tcp_close,
 };
 
 // Rabbit Gate: the ability each call needs. One AND decides, before the
@@ -589,6 +630,12 @@ static const uint8_t syscall_need[SYS_COUNT] = {
     [SYS_UDP_SEND] = CAP_NET,
     [SYS_UDP_RECV] = CAP_NET,
     [SYS_PING]     = CAP_NET,
+    [SYS_TCP_CONNECT] = CAP_NET,
+    [SYS_TCP_LISTEN] = CAP_NET,
+    [SYS_TCP_ACCEPT] = CAP_NET,
+    [SYS_TCP_SEND] = CAP_NET,
+    [SYS_TCP_RECV] = CAP_NET,
+    [SYS_TCP_CLOSE] = CAP_NET,
 };
 uint64_t syscall_denied;   // refusals, all programs, for `locks`
 

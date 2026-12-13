@@ -26,7 +26,13 @@
 #define SYS_PING      20   // ip, timeout ms: round trip in microseconds
 #define SYS_RING_SETUP 21  // ring address (4 KB aligned, in the program's memory), 0 to drop it
 #define SYS_RING_ENTER 22  // run what is waiting in the ring: how many ran
-#define SYS_COUNT     23
+#define SYS_TCP_CONNECT 23 // ip | port << 32, timeout ms: handle
+#define SYS_TCP_LISTEN 24  // port: handle
+#define SYS_TCP_ACCEPT 25  // handle, timeout ms: new handle (peer ip | port << 32 in r8)
+#define SYS_TCP_SEND  26   // handle, buf, len: bytes queued
+#define SYS_TCP_RECV  27   // handle, buf, max | timeout ms << 32: bytes, 0 once the peer closed
+#define SYS_TCP_CLOSE 28   // handle
+#define SYS_COUNT     29
 
 // Errors (negative results)
 #define PX_EPERM   13      // the gate refused: an ability is missing
@@ -34,6 +40,7 @@
 #define PX_ENOSPC  28
 #define PX_EIO      5
 #define PX_EINVAL  22
+#define PX_ETIMEDOUT 110
 
 #define BATCH_MAX     64
 #define RING_SLOTS    64       // a power of two: slot = index & (RING_SLOTS-1)

@@ -193,6 +193,10 @@ def main():
         udp_data = f.read()
     with open("netwait.elf", "rb") as f:
         netwait_data = f.read()
+    with open("tcp.elf", "rb") as f:
+        tcp_data = f.read()
+    with open("httpd.elf", "rb") as f:
+        httpd_data = f.read()
         
     def allocate_file(data):
         nonlocal next_cluster
@@ -235,6 +239,8 @@ def main():
     perm_cluster, perm_size = allocate_file(perm_data)
     udp_cluster, udp_size = allocate_file(udp_data)
     netwait_cluster, netwait_size = allocate_file(netwait_data)
+    tcp_cluster, tcp_size = allocate_file(tcp_data)
+    httpd_cluster, httpd_size = allocate_file(httpd_data)
     
     # Create BOOT directory data (Cluster next_cluster)
     boot_dir_cluster = next_cluster
@@ -272,6 +278,8 @@ def main():
     root_dir_data[288:320] = make_dir_entry("PERM", "ELF", 0x00, perm_cluster, perm_size)
     root_dir_data[320:352] = make_dir_entry("UDP", "ELF", 0x00, udp_cluster, udp_size)
     root_dir_data[352:384] = make_dir_entry("NETWAIT", "ELF", 0x00, netwait_cluster, netwait_size)
+    root_dir_data[384:416] = make_dir_entry("TCP", "ELF", 0x00, tcp_cluster, tcp_size)
+    root_dir_data[416:448] = make_dir_entry("HTTPD", "ELF", 0x00, httpd_cluster, httpd_size)
     
     root_dir_offset = (start_lba + 2032) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data

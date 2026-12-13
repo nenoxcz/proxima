@@ -460,6 +460,47 @@ static int c_net(const char* a) {
     return 1;
 }
 
+// tcp: open connections and counters; `tcp drop N` loses every Nth
+// segment in each direction on purpose (0 stops), to watch retransmission work
+static int c_tcp(const char* a) {
+    while (*a == ' ') a++;
+    if (a[0] == 'd' && a[1] == 'r') {
+        if (!need(CAP_ADMIN)) return 0;
+        while (*a && *a != ' ') a++;
+        while (*a == ' ') a++;
+        uint32_t n = 0;
+        while (*a >= '0' && *a <= '9') n = n * 10 + (uint32_t)(*a++ - '0');
+        tcp_drop_every = n;
+        terminal_puts(n ? "Dropping every " : "Not dropping segments\n");
+        if (n) { terminal_putnum(n); terminal_puts("th segment each way\n"); }
+        return 1;
+    }
+    tcp_info_t ti[16];
+    int n = tcp_list(ti, 16);
+    if (!n) terminal_puts("No TCP connections.\n");
+    for (int i = 0; i < n; i++) {
+        terminal_putnum(ti[i].lport);
+        terminal_puts(" -> ");
+        put_ip(ti[i].rip);
+        terminal_putc(':');
+        terminal_putnum(ti[i].rport);
+        terminal_putc(' ');
+        terminal_puts(ti[i].state);
+        terminal_puts("  rtt ");
+        terminal_putnum(ti[i].srtt_us);
+        terminal_puts(" us\n");
+    }
+    terminal_puts("Segments in "); terminal_putnum(tcp_seg_in);
+    terminal_puts(", out "); terminal_putnum(tcp_seg_out);
+    terminal_puts(", sent again "); terminal_putnum(tcp_retrans);
+    terminal_puts(", out of order "); terminal_putnum(tcp_dropped_ooo); terminal_putc('\n');
+    write_serial("[TCPSTAT] in "); write_serial_hex(tcp_seg_in);
+    write_serial(" out "); write_serial_hex(tcp_seg_out);
+    write_serial(" again "); write_serial_hex(tcp_retrans);
+    write_serial(" ooo "); write_serial_hex(tcp_dropped_ooo); write_serial("\n");
+    return 1;
+}
+
 // pi IP [N]: N echo requests (4 if not given), answered as they come back
 static int c_ping(const char* a) {
     if (!need(CAP_NET)) return 0;
@@ -859,6 +900,7 @@ static const sh_cmd_t sh_cmds[] = {
     { "net",     "n",  "network setup",           c_net,       0 },
     { "ping",    "pi", "IP [N]  echo requests",   c_ping,      0 },
     { "udp",     "ud", "IP PORT TEXT  send",      c_udp,       0 },
+    { "tcp",     "tc", "connections [drop N]",    c_tcp,       0 },
     { "off",     "of", "power off",               c_off,       0 },
     { "reboot",  "rb", "restart",                 c_reboot,    0 },
 };
