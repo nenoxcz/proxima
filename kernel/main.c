@@ -108,6 +108,7 @@ void kmain(void) {
 
     // Initialize Memory Managers
     cpu_detect();          // the memory setup below uses 1 GB pages when it can
+    fpu_cpu_init(1);       // AVX for programs, before the other cores copy CR4
     cpu_print_features();
     printk("[Kernel] Initializing physical memory bitmap...\n");
     pmm_init(memmap_request.response);

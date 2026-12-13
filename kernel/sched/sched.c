@@ -36,6 +36,8 @@
 #include "hailmary.h"
 #include "sched_plan.h"
 #include "sched.h"
+#include "futex.h"
+#include "syscall.h"
 #include "lapic.h"
 #include "net.h"
 
@@ -243,7 +245,9 @@ void sched_init_process(process_t* p, const char* name) {
     while (name && name[i] && i < 12) { p->name[i] = name[i]; i++; }
     p->uid = 0;
     p->caps = CAP_ALL;
-    // Default x87/SSE state: x87 control word 0x37F, MXCSR 0x1F80
+    // Default x87/SSE state: x87 control word 0x37F, MXCSR 0x1F80. The xsave
+    // header (bytes 512..575) stays zero: every other register starts clean.
+    p->fpu = (uint8_t*)(((uintptr_t)p->fpu_raw + 63) & ~(uintptr_t)63);
     *(uint16_t*)&p->fpu[0] = 0x037F;
     *(uint32_t*)&p->fpu[24] = 0x1F80;
 }
@@ -321,6 +325,13 @@ static int lazy_holder(process_t* p, int self) {
     return 0;
 }
 
+// Some thread of leader g is still on the list (proc_lock held)
+static int has_threads(process_t* g) {
+    for (process_t* q = all_procs; q; q = q->all_next)
+        if (q->group == g) return 1;
+    return 0;
+}
+
 // Free programs that have ended and that no core is still standing on
 // (boot CPU, proc_lock held)
 static void reap_dead(void) {
@@ -329,8 +340,9 @@ static void reap_dead(void) {
     while (*link) {
         process_t* p = *link;
         if (p->state == TASK_DEAD) {
-            if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) || lazy_holder(p, 0)) {
-                dead_pending = 1;   // try again next tick
+            if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) || lazy_holder(p, 0) ||
+                (!p->group && has_threads(p))) {
+                dead_pending = 1;   // try again next tick (a leader goes after its threads)
             } else {
                 *link = p->all_next;
                 net_forget(p);          // killed while it waited for a frame
@@ -338,6 +350,13 @@ static void reap_dead(void) {
                 write_serial(" run "); write_serial_hex(p->run_tsc);
                 write_serial(" sleep "); write_serial_hex(p->sleep_tsc);
                 write_serial("\n");
+                futex_forget(p);
+                if (p->group) {         // a thread: the leader owns the rest
+                    p->group->threads--;
+                    if (p->kernel_stack) kfree(p->kernel_stack);
+                    kfree(p);
+                    continue;
+                }
                 for (int i = 0; i < MAX_FD; i++) {
                     if (p->fds[i].is_open) {
                         kfree(p->fds[i].data);
@@ -488,10 +507,22 @@ static void replan(uint64_t now) {
 // --- Switching ----------------------------------------------------------------
 
 static inline void fpu_save(process_t* p) {
+    if (fpu_xcr0) {
+        // xsaveopt skips the sets that did not change since this area was loaded
+        if (cpu_has(CPUF_XSAVEOPT))
+            __asm__ volatile("xsaveopt64 (%0)" : : "r"(p->fpu), "a"(-1), "d"(-1) : "memory");
+        else
+            __asm__ volatile("xsave64 (%0)" : : "r"(p->fpu), "a"(-1), "d"(-1) : "memory");
+        return;
+    }
     __asm__ volatile("fxsave64 (%0)" : : "r"(p->fpu) : "memory");
 }
 
 static inline void fpu_load(process_t* p) {
+    if (fpu_xcr0) {
+        __asm__ volatile("xrstor64 (%0)" : : "r"(p->fpu), "a"(-1), "d"(-1) : "memory");
+        return;
+    }
     __asm__ volatile("fxrstor64 (%0)" : : "r"(p->fpu) : "memory");
 }
 
@@ -607,7 +638,11 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
         tss_set_rsp0(top);
         c->syscall_stack = top;
         if (c->fpu_live != next) fpu_arm(c);
-        if (c->lazy_mm == next) c->cr3_kept++;   // its tables are still loaded
+        // Its tables are still loaded: a sleep ending here, or another thread
+        // of the same process
+        uint64_t live_cr3;
+        __asm__ volatile("mov %%cr3, %0" : "=r"(live_cr3));
+        if ((live_cr3 & ~0xFFFULL) == next->cr3) c->cr3_kept++;
         else __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3) : "memory");
         __atomic_store_n(&c->lazy_mm, NULL, __ATOMIC_RELEASE);
         pick_timer(c, next, now);
@@ -631,7 +666,10 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
 
 uint64_t sched_exit_current(uint64_t current_rsp) {
     struct cpu* c = this_cpu();
-    if (c->current) mark_dead(c->current);
+    if (c->current) {
+        sched_kill_group(c->current);   // a fault in one thread ends the process
+        mark_dead(c->current);
+    }
     return schedule(current_rsp, 0);
 }
 
@@ -707,21 +745,101 @@ void sched_yield(void) {
     irq_restore(fl);
 }
 
+// Mark one program killed; its home core (and the core running it) drop it
+// at their next look (proc_lock held)
+static void kill_one(process_t* p) {
+    if (p->state == TASK_DEAD || p->killed) return;
+    p->killed = 1;
+    int home = p->home, on = p->cpu;
+    cpus[home].scan = 1;
+    if (home != 0 && home != this_cpu()->index) smp_kick(home);
+    if (on > 0 && on != home && on != this_cpu()->index) smp_kick(on);
+}
+
+// Killing any thread of a process kills all of it
+static void kill_group_locked(process_t* g) {
+    for (process_t* p = all_procs; p; p = p->all_next)
+        if (p == g || p->group == g) kill_one(p);
+}
+
+void sched_kill_group(process_t* p) {
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    kill_group_locked(proc_group(p));
+    spin_unlock_irqrestore(&proc_lock, fl);
+}
+
 int sched_kill(int pid) {
     int found = 0;
     uint64_t fl = spin_lock_irqsave(&proc_lock);
     for (process_t* p = all_procs; p; p = p->all_next) {
         if (p->id != pid || p->state == TASK_DEAD) continue;
         found = 1;
-        p->killed = 1;
-        // Its home core (and the core running it) drop it at their next look
-        int home = p->home, on = p->cpu;
-        cpus[home].scan = 1;
-        if (home != 0) smp_kick(home);
-        if (on > 0 && on != home) smp_kick(on);
+        kill_group_locked(proc_group(p));
+        break;
     }
     spin_unlock_irqrestore(&proc_lock, fl);
     return found;
+}
+
+void sched_quiesce_group(process_t* cur) {
+    process_t* g = proc_group(cur);
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    int any = 0;
+    for (process_t* p = all_procs; p; p = p->all_next)
+        if (p != cur && (p == g || p->group == g)) { kill_one(p); any = 1; }
+    spin_unlock_irqrestore(&proc_lock, fl);
+    if (!any) return;
+    // A killed thread never runs again once it is off its core; wait for
+    // the ones still running elsewhere (bounded, in case a core is stuck)
+    uint64_t until = rdtsc() + 100 * tsc_ms();
+    for (;;) {
+        int busy = 0;
+        fl = spin_lock_irqsave(&proc_lock);
+        for (process_t* p = all_procs; p; p = p->all_next)
+            if (p != cur && (p == g || p->group == g) &&
+                __atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) busy = 1;
+        spin_unlock_irqrestore(&proc_lock, fl);
+        if (!busy || rdtsc() > until) return;
+        __asm__ volatile("pause");
+    }
+}
+
+#define MAX_THREADS 64
+long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg) {
+    process_t* cur = this_cpu()->current;
+    process_t* g = proc_group(cur);
+    if (!cur || g->killed) return -PX_EINVAL;
+    process_t* t = (process_t*)kmalloc(sizeof(process_t));
+    if (!t) return -PX_ENOMEM;
+    sched_init_process(t, g->name);
+    t->kernel_stack = kmalloc(KERNEL_STACK_SIZE);
+    if (!t->kernel_stack) { kfree(t); return -PX_ENOMEM; }
+    // Like a forked thread anywhere else, it starts with the creator's
+    // floating point settings (rounding, exception masks and flags in MXCSR)
+    struct cpu* c = this_cpu();
+    if (c->fpu_live == cur) fpu_save(cur);       // its registers are the newest copy
+    memcpy(t->fpu, cur->fpu, fpu_area_size);
+    t->group = g;
+    t->cr3 = g->cr3;
+    t->uid = g->uid;
+    t->caps = g->caps;
+    struct regs* r = (struct regs*)((uint8_t*)t->kernel_stack + KERNEL_STACK_SIZE - sizeof(struct regs));
+    memset(r, 0, sizeof *r);
+    r->ss = 0x1B;
+    r->cs = 0x23;
+    r->rflags = 0x202;
+    r->rip = entry;
+    r->rsp = (stack & ~0xFULL) - 8;      // as if called: rsp + 8 is 16-byte aligned
+    r->rdi = arg;
+    t->rsp = (uint64_t)r;
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    int ok = g->threads < MAX_THREADS && !g->killed;
+    if (ok) g->threads++;
+    spin_unlock_irqrestore(&proc_lock, fl);
+    if (!ok) { kfree(t->kernel_stack); kfree(t); return -PX_EFULL; }
+    long id = t->id;
+    sched_add(t);
+    return id;
 }
 
 int sched_owner(int pid, uint32_t* uid) {

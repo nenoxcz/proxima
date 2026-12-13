@@ -32,7 +32,13 @@
 #define SYS_TCP_SEND  26   // handle, buf, len: bytes queued
 #define SYS_TCP_RECV  27   // handle, buf, max | timeout ms << 32: bytes, 0 once the peer closed
 #define SYS_TCP_CLOSE 28   // handle
-#define SYS_COUNT     29
+#define SYS_MEM_MAP   29   // bytes: address of that many zeroed bytes (whole pages)
+#define SYS_THREAD_CREATE 30 // entry, stack top, arg: thread id
+#define SYS_THREAD_EXIT 31 // end this thread (the first thread ends the process)
+#define SYS_FUTEX_WAIT 32  // addr, expected, timeout ms (0: no limit): sleep while *addr == expected
+#define SYS_FUTEX_WAKE 33  // addr, count: how many woke
+#define SYS_NCPU      34   // cores online
+#define SYS_COUNT     35
 
 // Errors (negative results)
 #define PX_EPERM   13      // the gate refused: an ability is missing
@@ -40,6 +46,9 @@
 #define PX_ENOSPC  28
 #define PX_EIO      5
 #define PX_EINVAL  22
+#define PX_EAGAIN  11      // futex: the word no longer held the value
+#define PX_ENOMEM  12
+#define PX_EFULL   24
 #define PX_ETIMEDOUT 110
 
 #define BATCH_MAX     64

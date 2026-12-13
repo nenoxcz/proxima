@@ -2,6 +2,8 @@
 #define PROXIMA_SCHED_H
 #include <stdint.h>
 #include "smp.h"
+#include "cpu.h"
+#include "spinlock.h"
 
 // --- VFS File Structure ---
 #define MAX_FD 16
@@ -43,7 +45,10 @@ typedef struct {
 typedef enum { TASK_READY, TASK_RUNNING, TASK_BLOCKED, TASK_SLEEPING, TASK_DEAD } task_state_t;
 
 typedef struct process {
-    uint8_t fpu[512] __attribute__((aligned(16))); // SSE/x87 state (fxsave)
+    // x87/SSE/AVX state. xsave needs 64-byte alignment and the heap gives 16,
+    // so fpu points at the first 64-byte boundary inside fpu_raw.
+    uint8_t fpu_raw[FPU_AREA_MAX + 48] __attribute__((aligned(16)));
+    uint8_t* fpu;
     int id;
     volatile task_state_t state;
     uint64_t rsp;               // saved stack pointer (points to struct regs on stack)
@@ -82,7 +87,19 @@ typedef struct process {
     uint64_t run_tsc;           // total CPU time
     uint64_t sleep_tsc;         // total time asleep (finished naps)
     uint64_t pl_win_start, pl_run_mark, pl_sleep_mark; // planner only
+
+    // Thread Hop: a thread is a process_t that shares its leader's page
+    // tables, files and maps. group is the leader, NULL for the leader itself.
+    // The leader is freed last, after every thread of it.
+    struct process* group;
+    int threads;                // leader: live threads besides itself
+    spinlock_t mm_lock;         // leader: page table edits by any of its threads
+    uint64_t anon_next;         // leader: where SYS_MEM_MAP puts the next block
+    uint64_t anon_bytes;        // leader: bytes handed out so far
 } process_t;
+
+// The process that owns p's memory and files
+static inline process_t* proc_group(process_t* p) { return p && p->group ? p->group : p; }
 
 // Program running on this CPU (NULL when the CPU is idle)
 #define current_process (this_cpu()->current)
@@ -115,6 +132,12 @@ void sched_wake(process_t* p);
 void sched_fpu_trap(void);                          // #NM: load this program's SSE state
 void sched_yield(void);                             // sys_yield: let others run
 int sched_kill(int pid);
+void sched_kill_group(process_t* p);               // p and every thread of its process
+// Kill the other threads of cur's process and wait until none of them is on a core
+void sched_quiesce_group(process_t* cur);
+// Start a thread of the running process at entry with rsp = stack, rdi = arg.
+// Returns its id, or a negative PX_E* code.
+long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg);
 int sched_owner(int pid, uint32_t* uid);          // 0 if there is no such program
 uint64_t sched_now_ms(void);
 int sched_snapshot(sched_info_t* out, int max);

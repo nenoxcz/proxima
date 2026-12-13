@@ -13,6 +13,7 @@
 #include "smp.h"
 #include "fcache.h"
 #include "net.h"
+#include "futex.h"
 
 
 // --- Rabbit Gate --------------------------------------------------------
@@ -199,8 +200,64 @@ static void sys_write(struct regs* r) {
 
 static void sys_exit(struct regs* r) {
     (void)r;
-    syscall_close_all(current_process);   // files being written are saved
+    process_t* g = proc_group(current_process);
+    sched_quiesce_group(current_process);  // its other threads stop first
+    spin_lock(&g->mm_lock);
+    syscall_close_all(g);                  // files being written are saved
+    spin_unlock(&g->mm_lock);
     sched_exit();
+}
+
+// --- Threads, memory, futex ---
+
+// A thread ends; the first thread ending ends the whole process
+static void sys_thread_exit(struct regs* r) {
+    if (!current_process->group) { sys_exit(r); return; }
+    sched_exit();
+}
+
+static void sys_thread_create(struct regs* r) {
+    uint64_t entry = r->rdi, stack = r->rsi;
+    if (entry >= USER_TOP || stack < 16 || !user_range_ok(stack - 16, 16, 1)) {
+        r->rax = (uint64_t)-PX_EINVAL;
+        return;
+    }
+    r->rax = (uint64_t)sched_thread_create(entry, stack, r->rdx);
+}
+
+// Zeroed memory for the program (heap, thread stacks). Blocks are never
+// given back before the program ends; a page between blocks stays unmapped
+// so running off the end of one faults instead of landing in the next.
+#define ANON_BASE  0x100000000ULL
+#define ANON_LIMIT (1ULL << 30)           // bytes one process may ask for
+static void sys_mem_map(struct regs* r) {
+    process_t* g = proc_group(current_process);   // mm_lock held (dispatch)
+    uint64_t len = (r->rdi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    if (!len || r->rdi > ANON_LIMIT || g->anon_bytes + len > ANON_LIMIT) {
+        r->rax = (uint64_t)-PX_ENOMEM;
+        return;
+    }
+    if (!g->anon_next) g->anon_next = ANON_BASE;
+    uint64_t at = g->anon_next;
+    g->anon_next = at + len + PAGE_SIZE;
+    uint64_t* pml4 = (uint64_t*)(g->cr3 + HHDM_OFFSET);
+    for (uint64_t off = 0; off < len; off += PAGE_SIZE) {
+        void* pg = pmm_alloc_zeroed();
+        if (!pg) { r->rax = (uint64_t)-PX_ENOMEM; return; }   // freed at exit
+        vmm_map_page(pml4, at + off, (uint64_t)pg, PTE_PRESENT | PTE_WRITE | PTE_USER);
+        g->anon_bytes += PAGE_SIZE;
+    }
+    r->rax = at;
+}
+
+static void sys_futex_wait(struct regs* r) {
+    r->rax = (uint64_t)futex_wait(r->rdi, (uint32_t)r->rsi, (uint32_t)r->rdx);
+}
+static void sys_futex_wake(struct regs* r) {
+    r->rax = (uint64_t)futex_wake(r->rdi, (uint32_t)r->rsi);
+}
+static void sys_ncpu(struct regs* r) {
+    r->rax = (uint64_t)__atomic_load_n(&cpus_online, __ATOMIC_ACQUIRE);
 }
 
 static uint64_t ring_drain(struct regs* r);
@@ -267,7 +324,7 @@ static void sys_open(struct regs* r) {
 
     int fd = -1;
     for (int i = 0; i < MAX_FD; i++) {
-        if (!current_process->fds[i].is_open) {
+        if (!proc_group(current_process)->fds[i].is_open) {
             fd = i;
             break;
         }
@@ -277,13 +334,13 @@ static void sys_open(struct regs* r) {
         return;
     }
 
-    current_process->fds[fd].start_cluster = cluster;
-    current_process->fds[fd].size = size;
-    current_process->fds[fd].offset = 0;
-    current_process->fds[fd].is_open = 1;
-    current_process->fds[fd].data = NULL;
-    current_process->fds[fd].fc = NULL;
-    current_process->fds[fd].writing = 0;
+    proc_group(current_process)->fds[fd].start_cluster = cluster;
+    proc_group(current_process)->fds[fd].size = size;
+    proc_group(current_process)->fds[fd].offset = 0;
+    proc_group(current_process)->fds[fd].is_open = 1;
+    proc_group(current_process)->fds[fd].data = NULL;
+    proc_group(current_process)->fds[fd].fc = NULL;
+    proc_group(current_process)->fds[fd].writing = 0;
     r->rax = (uint64_t)fd;
 }
 
@@ -292,12 +349,12 @@ static void sys_read(struct regs* r) {
     uint64_t buf = r->rsi;
     uint64_t count = r->rdx;
 
-    if (!current_process || fd < 0 || fd >= MAX_FD || !current_process->fds[fd].is_open) {
+    if (!current_process || fd < 0 || fd >= MAX_FD || !proc_group(current_process)->fds[fd].is_open) {
         r->rax = (uint64_t)-1;
         return;
     }
 
-    file_t* f = &current_process->fds[fd];
+    file_t* f = &proc_group(current_process)->fds[fd];
     if (f->offset >= f->size) {
         r->rax = 0;
         return;
@@ -372,17 +429,17 @@ void syscall_close_all(process_t* p) {
 
 static void sys_close(struct regs* r) {
     int fd = (int)r->rdi;
-    if (!current_process || fd < 0 || fd >= MAX_FD || !current_process->fds[fd].is_open) {
+    if (!current_process || fd < 0 || fd >= MAX_FD || !proc_group(current_process)->fds[fd].is_open) {
         r->rax = (uint64_t)-1;
         return;
     }
-    r->rax = (uint64_t)close_fd(current_process, fd);
+    r->rax = (uint64_t)close_fd(proc_group(current_process), fd);
 }
 
 // Open a file for writing. Nothing reaches the disk until close: then the
 // whole file is written to new clusters and swapped in (fat32.c)
 static void sys_create(struct regs* r) {
-    process_t* p = current_process;
+    process_t* p = proc_group(current_process);
     char buf[64], name[9], ext[4];
     if (copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0 ||
         !fat32_split_name(buf, name, ext)) {
@@ -413,7 +470,7 @@ static void sys_create(struct regs* r) {
 }
 
 static void sys_fwrite(struct regs* r) {
-    process_t* p = current_process;
+    process_t* p = proc_group(current_process);
     int fd = (int)r->rdi;
     uint64_t buf = r->rsi, len = r->rdx;
     if (fd < 0 || fd >= MAX_FD || !p->fds[fd].is_open || !p->fds[fd].writing ||
@@ -439,7 +496,7 @@ static void sys_fwrite(struct regs* r) {
 }
 
 static void sys_unlink(struct regs* r) {
-    process_t* p = current_process;
+    process_t* p = proc_group(current_process);
     char buf[64], name[9], ext[4];
     if (copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0 ||
         !fat32_split_name(buf, name, ext)) {
@@ -452,14 +509,14 @@ static void sys_unlink(struct regs* r) {
 }
 
 static void sys_whoami(struct regs* r) {
-    process_t* p = current_process;
+    process_t* p = proc_group(current_process);
     r->rax = (uint64_t)p->uid | ((uint64_t)p->caps << 32);
 }
 
 // Give abilities up for good (like OpenBSD's pledge): a program that only
 // needs to compute can drop everything before it reads its input
 static void sys_dropcap(struct regs* r) {
-    process_t* p = current_process;
+    process_t* p = proc_group(current_process);
     p->caps &= ~(uint32_t)r->rdi;
     r->rax = p->caps;
 }
@@ -471,7 +528,7 @@ static void sys_dropcap(struct regs* r) {
 #define MAP_TOP  0x40000000ULL
 static void sys_map_file(struct regs* r) {
     int fd = (int)r->rdi;
-    process_t* p = current_process;
+    process_t* p = proc_group(current_process);
     if (!p || fd < 0 || fd >= MAX_FD || !p->fds[fd].is_open) {
         r->rax = 0;
         return;
@@ -619,13 +676,28 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_TCP_SEND]  = sys_tcp_send,
     [SYS_TCP_RECV]  = sys_tcp_recv,
     [SYS_TCP_CLOSE] = sys_tcp_close,
+    [SYS_MEM_MAP]   = sys_mem_map,
+    [SYS_THREAD_CREATE] = sys_thread_create,
+    [SYS_THREAD_EXIT] = sys_thread_exit,
+    [SYS_FUTEX_WAIT] = sys_futex_wait,
+    [SYS_FUTEX_WAKE] = sys_futex_wake,
+    [SYS_NCPU]      = sys_ncpu,
 };
 
-// Rabbit Gate: the ability each call needs. One AND decides, before the
-// handler runs; calls not listed need nothing.
-static const uint8_t syscall_need[SYS_COUNT] = {
-    [SYS_OPEN]     = CAP_FS_READ,
-    [SYS_CREATE]   = CAP_FS_WRITE,
+// One byte per call: the abilities it needs (Rabbit Gate, the low bits)
+// and SC_LOCK for calls that touch the process's file table or page
+// tables. Those run under the process's mm_lock, so two threads of one
+// process never edit them at once; none of them sleeps. A call with a zero
+// byte (most of them) goes straight to its handler after one test.
+#define SC_LOCK 0x80
+static const uint8_t syscall_flags[SYS_COUNT] = {
+    [SYS_OPEN]     = CAP_FS_READ | SC_LOCK,
+    [SYS_READ]     = SC_LOCK,
+    [SYS_CLOSE]    = SC_LOCK,
+    [SYS_MAP_FILE] = SC_LOCK,
+    [SYS_CREATE]   = CAP_FS_WRITE | SC_LOCK,
+    [SYS_FWRITE]   = SC_LOCK,
+    [SYS_MEM_MAP]  = SC_LOCK,
     [SYS_UNLINK]   = CAP_FS_WRITE,
     [SYS_UDP_SEND] = CAP_NET,
     [SYS_UDP_RECV] = CAP_NET,
@@ -639,18 +711,34 @@ static const uint8_t syscall_need[SYS_COUNT] = {
 };
 uint64_t syscall_denied;   // refusals, all programs, for `locks`
 
-static inline int gate_ok(uint64_t n) {
-    uint32_t need = syscall_need[n];
-    if (!need || !(need & ~current_process->caps)) return 1;
-    current_process->denied++;
-    __atomic_add_fetch(&syscall_denied, 1, __ATOMIC_RELAXED);
-    return 0;
+// Gate, then run (under the process lock for file and memory calls)
+static inline void run_call(uint64_t nr, struct regs* t) {
+    uint32_t f = syscall_flags[nr];
+    if (__builtin_expect(f == 0, 1)) { syscall_table[nr](t); return; }
+    process_t* g = proc_group(current_process);
+    uint32_t need = f & CAP_ALL;
+    if (need & ~g->caps) {
+        g->denied++;
+        __atomic_add_fetch(&syscall_denied, 1, __ATOMIC_RELAXED);
+        t->rax = (uint64_t)-PX_EPERM;
+        return;
+    }
+    if (f & SC_LOCK) {
+        spin_lock(&g->mm_lock);
+        syscall_table[nr](t);
+        spin_unlock(&g->mm_lock);
+    } else {
+        syscall_table[nr](t);
+    }
 }
 
 // Batch Hop: run up to BATCH_MAX system calls for one trip into the kernel.
 // Each entry goes through the same table and the same pointer checks as a
 // call on its own; a batch inside a batch is refused. Returns how many
-// entries ran.
+// entries ran. Aligned, like ring_drain, so its loop never straddles a 4 KB
+// page: QEMU can't chain translated jumps across pages, which cost about
+// 40 cycles a call. On real hardware it changes nothing.
+__attribute__((aligned(512)))
 static void sys_batch(struct regs* r) {
     uint64_t arr = r->rdi;
     uint64_t n = r->rsi;
@@ -668,8 +756,7 @@ static void sys_batch(struct regs* r) {
         t.rsi = e[i].b;
         t.rdx = e[i].c;
         if (nr < SYS_COUNT && nr != SYS_BATCH && syscall_table[nr]) {
-            if (gate_ok(nr)) syscall_table[nr](&t);
-            else t.rax = (uint64_t)-PX_EPERM;
+            run_call(nr, &t);
         } else {
             t.rax = (uint64_t)-1;
         }
@@ -698,6 +785,7 @@ static void sys_ring_setup(struct regs* r) {
     r->rax = 0;
 }
 
+__attribute__((aligned(512)))
 static uint64_t ring_drain(struct regs* r) {
     sys_ring_t* ring = (sys_ring_t*)current_process->ring;
     uint32_t tail = ring->tail;
@@ -717,8 +805,7 @@ static uint64_t ring_drain(struct regs* r) {
         t.rdx = e->c;
         if (nr < SYS_COUNT && nr != SYS_BATCH && nr != SYS_RING_SETUP &&
             nr != SYS_RING_ENTER && syscall_table[nr]) {
-            if (gate_ok(nr)) syscall_table[nr](&t);
-            else t.rax = (uint64_t)-PX_EPERM;
+            run_call(nr, &t);
         } else {
             t.rax = (uint64_t)-1;
         }
@@ -737,8 +824,7 @@ static void sys_ring_enter(struct regs* r) {
 void syscall_handler(struct regs* r) {
     uint64_t n = r->rax;
     if (n < SYS_COUNT && syscall_table[n]) {
-        if (gate_ok(n)) syscall_table[n](r);
-        else r->rax = (uint64_t)-PX_EPERM;
+        run_call(n, r);
     } else {
         r->rax = (uint64_t)-1;
     }

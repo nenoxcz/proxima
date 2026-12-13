@@ -57,9 +57,9 @@ $(BUILD)/%.o: %.c
 kernel.elf: $(KERNEL_OBJS) linker.ld
 	$(LD) $(KERNEL_LDFLAGS) -T linker.ld -o $@ $(KERNEL_OBJS)
 
-USER_PROGS := hello.elf spin.elf nap.elf bench.elf storm.elf perm.elf udp.elf netwait.elf tcp.elf httpd.elf
+USER_PROGS := hello.elf spin.elf nap.elf bench.elf storm.elf perm.elf udp.elf netwait.elf tcp.elf httpd.elf matmul.elf
 
-$(BUILD)/user/%.o: user/%.c user/proxima.h
+$(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 

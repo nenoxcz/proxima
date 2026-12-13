@@ -10,9 +10,9 @@
 #include "idt.h"
 #include "mm.h"
 #include "serial.h"
+#include "cpu.h"
 #include "kstring.h"
 #include "limine.h"
-#include "cpu.h"
 #include "syscall.h"
 #include "sched.h"
 
@@ -259,6 +259,7 @@ static void ap_main(uint64_t index) {
     __asm__ volatile("mov %0, %%cr0" : : "r"(bsp_cr0) : "memory");
     __asm__ volatile("mov %0, %%cr4" : : "r"(bsp_cr4) : "memory");
     wrmsr(MSR_EFER, bsp_efer);
+    fpu_cpu_init(0);   // XCR0 is per core
     gdt_init_cpu((int)index, ((uint64_t)me->stack + AP_STACK_SIZE) & ~0xFULL);
     cpu_set_gs(me);
     idt_load();

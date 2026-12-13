@@ -131,4 +131,42 @@ static inline void px_putstr(char* buf, int* pos, const char* s) {
     while (*s) buf[(*pos)++] = *s++;
 }
 
+
+// Memory: a block of zeroed bytes (whole pages), never given back before exit.
+// Returns 0 when there is not enough.
+static inline void* px_mem_map(unsigned long bytes) {
+    long a = px_syscall1(29, (long)bytes);
+    return a < 0 ? (void*)0 : (void*)a;
+}
+static inline long px_ncpu(void) { return px_syscall1(34, 0); }
+
+// Futex: sleep while *addr == expected (timeout_ms 0: no limit); wake up to n
+static inline long px_futex_wait(volatile int* addr, int expected, long timeout_ms) {
+    return px_syscall3(32, (long)addr, (long)(unsigned)expected, timeout_ms);
+}
+static inline long px_futex_wake(volatile int* addr, long n) { return px_syscall3(33, (long)addr, n, 0); }
+
+// Threads. A thread shares this program's memory and files; when the first
+// thread exits, the whole program ends. px_thread_t must stay alive until
+// px_thread_join returns.
+typedef struct px_thread { volatile int done; void (*fn)(void*); void* arg; } px_thread_t;
+__attribute__((noreturn)) static void px__thread_entry(px_thread_t* t) {
+    t->fn(t->arg);
+    __atomic_store_n(&t->done, 1, __ATOMIC_RELEASE);
+    px_futex_wake(&t->done, 1);
+    px_syscall1(31, 0);
+    for (;;) {}
+}
+// 0 on success, negative on error
+static inline long px_thread_start(px_thread_t* t, void (*fn)(void*), void* arg, unsigned long stack_bytes) {
+    t->done = 0; t->fn = fn; t->arg = arg;
+    unsigned char* st = (unsigned char*)px_mem_map(stack_bytes);
+    if (!st) return -12;
+    long id = px_syscall3(30, (long)px__thread_entry, (long)(st + stack_bytes), (long)t);
+    return id < 0 ? id : 0;
+}
+static inline void px_thread_join(px_thread_t* t) {
+    while (!__atomic_load_n(&t->done, __ATOMIC_ACQUIRE)) px_futex_wait(&t->done, 0, 0);
+}
+
 #endif
