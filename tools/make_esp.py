@@ -191,6 +191,8 @@ def main():
         perm_data = f.read()
     with open("udp.elf", "rb") as f:
         udp_data = f.read()
+    with open("netwait.elf", "rb") as f:
+        netwait_data = f.read()
         
     def allocate_file(data):
         nonlocal next_cluster
@@ -232,6 +234,7 @@ def main():
     storm_cluster, storm_size = allocate_file(storm_data)
     perm_cluster, perm_size = allocate_file(perm_data)
     udp_cluster, udp_size = allocate_file(udp_data)
+    netwait_cluster, netwait_size = allocate_file(netwait_data)
     
     # Create BOOT directory data (Cluster next_cluster)
     boot_dir_cluster = next_cluster
@@ -268,6 +271,7 @@ def main():
     root_dir_data[256:288] = make_dir_entry("STORM", "ELF", 0x00, storm_cluster, storm_size)
     root_dir_data[288:320] = make_dir_entry("PERM", "ELF", 0x00, perm_cluster, perm_size)
     root_dir_data[320:352] = make_dir_entry("UDP", "ELF", 0x00, udp_cluster, udp_size)
+    root_dir_data[352:384] = make_dir_entry("NETWAIT", "ELF", 0x00, netwait_cluster, netwait_size)
     
     root_dir_offset = (start_lba + 2032) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data

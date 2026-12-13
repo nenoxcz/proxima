@@ -209,10 +209,13 @@ void ahci_init() {
 spinlock_t ahci_lock = SPINLOCK_INIT;
 static spinlock_t slot_lock[32];
 
-// One command on this core's slot: READ DMA EXT or WRITE DMA EXT. buf
-// must be one physically contiguous HHDM buffer of count sectors.
-static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
-    if (hba == NULL || count == 0 || count > 8192) return 0;
+// One command on this core's slot: READ DMA EXT or WRITE DMA EXT of count
+// sectors, gathered from (or scattered to) nprd physical pieces, each an
+// even number of bytes. Every slot's command table has room for
+// AHCI_MAX_PRD pieces (256 bytes: 128 of header, 16 per piece).
+static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
+                    const uint32_t* prd_bytes, int nprd, int write) {
+    if (hba == NULL || count == 0 || count > 8192 || nprd < 1 || nprd > AHCI_MAX_PRD) return 0;
     int slot = smp_percpu_ready ? this_cpu()->index % ahci_slots : 0;
     uint64_t fl = spin_lock_irqsave(&slot_lock[slot]);
     __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
@@ -222,16 +225,18 @@ static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
     HBA_cmd_header_t* cmd_hdr = &((HBA_cmd_header_t*)(cl_phys + HHDM_OFFSET))[slot];
     cmd_hdr->cfl = sizeof(FIS_REG_H2D_t) / sizeof(uint32_t);
     cmd_hdr->w = write ? 1 : 0;
-    cmd_hdr->prdtl = 1;
+    cmd_hdr->prdtl = (uint16_t)nprd;
     cmd_hdr->prdbc = 0;
 
     uint64_t ctba = ((uint64_t)cmd_hdr->ctbau << 32) | cmd_hdr->ctba;
     HBA_cmd_table_t* cmd_tbl = (HBA_cmd_table_t*)(ctba + HHDM_OFFSET);
-    uint64_t buf_phys = (uint64_t)buf - HHDM_OFFSET;
-    cmd_tbl->prdt_entry[0].dba = (uint32_t)buf_phys;
-    cmd_tbl->prdt_entry[0].dbau = (uint32_t)(buf_phys >> 32);
-    cmd_tbl->prdt_entry[0].dbc = (count * 512) - 1;
-    cmd_tbl->prdt_entry[0].i = 0;
+    for (int k = 0; k < nprd; k++) {
+        cmd_tbl->prdt_entry[k].dba = (uint32_t)prd_phys[k];
+        cmd_tbl->prdt_entry[k].dbau = (uint32_t)(prd_phys[k] >> 32);
+        cmd_tbl->prdt_entry[k].rsv0 = 0;
+        cmd_tbl->prdt_entry[k].dbc = prd_bytes[k] - 1;
+        cmd_tbl->prdt_entry[k].i = 0;
+    }
 
     FIS_REG_H2D_t* fis = (FIS_REG_H2D_t*)(cmd_tbl->cfis);
     uint8_t* fis_bytes = (uint8_t*)fis;
@@ -266,15 +271,31 @@ static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
     return ok;
 }
 
+uint64_t ahci_writes;   // sectors written, for `locks`
+uint64_t ahci_cmds;     // commands sent, reads and writes
+
+static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
+    uint64_t phys = (uint64_t)buf - HHDM_OFFSET;
+    uint32_t bytes = count * 512;
+    int ok = ahci_cmd(lba, count, &phys, &bytes, 1, write);
+    __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
+    if (ok && write) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
+    return ok;
+}
+
 int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
     return ahci_rw(lba, count, buf, 0);
 }
 
-uint64_t ahci_writes;   // sectors written, for `locks`
-
 int ahci_write(uint64_t lba, uint32_t count, const uint16_t* buf) {
-    int ok = ahci_rw(lba, count, (uint16_t*)buf, 1);
-    if (ok) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
+    return ahci_rw(lba, count, (uint16_t*)buf, 1);
+}
+
+int ahci_rw_pieces(uint64_t lba, uint32_t count, const uint64_t* phys,
+                   const uint32_t* bytes, int n, int write) {
+    int ok = ahci_cmd(lba, count, phys, bytes, n, write);
+    __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
+    if (ok && write) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
     return ok;
 }
 

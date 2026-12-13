@@ -40,6 +40,27 @@ static inline const unsigned char* px_map_file(long fd) { return (const unsigned
 typedef struct { unsigned long nr, a, b, c, ret; } px_batch_t;
 static inline long px_batch(px_batch_t* e, long n) { return px_syscall3(12, (long)e, n, 0); }
 
+// Call ring: post calls into a page of your own; they run on px_ring_enter,
+// px_yield or px_sleep, and each result appears in its slot's ret once
+// tail has passed it. Declare it 4096-aligned.
+#define PX_RING_SLOTS 64
+typedef struct {
+    volatile unsigned int head, tail;
+    unsigned long pad;
+    px_batch_t slot[PX_RING_SLOTS];
+} px_ring_t;
+static inline long px_ring_setup(px_ring_t* r) { return px_syscall1(21, (long)r); }
+static inline long px_ring_enter(void) { return px_syscall1(22, 0); }
+// Post one call; its slot number, or -1 when the ring is full
+static inline long px_ring_post(px_ring_t* r, long nr, long a, long b, long c) {
+    unsigned int h = r->head;
+    if (h - r->tail >= PX_RING_SLOTS) return -1;
+    px_batch_t* e = &r->slot[h & (PX_RING_SLOTS - 1)];
+    e->nr = nr; e->a = a; e->b = b; e->c = c;
+    __atomic_store_n(&r->head, h + 1, __ATOMIC_RELEASE);
+    return h & (PX_RING_SLOTS - 1);
+}
+
 // Files for writing: nothing reaches the disk until px_close (or exit)
 static inline long px_create(const char* path, long append) { return px_syscall3(13, (long)path, append, 0); }
 static inline long px_fwrite(long fd, const void* buf, long n) { return px_syscall3(14, fd, (long)buf, n); }

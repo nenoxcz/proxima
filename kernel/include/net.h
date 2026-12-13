@@ -16,6 +16,9 @@ void net_init(void);                    // after e1000_init
 void net_tick(void);                    // core 0's timer: take packets, retries
 int net_poll(void);                     // take packets now
 void net_get_info(net_info_t* out);
+struct process;
+void net_forget(struct process* p);     // the reaper: p is gone, stop waking it
+extern uint64_t net_wakeups, net_sleeps;
 
 // One echo request; the round trip in microseconds, or -1 after timeout_ms.
 // Waits by taking packets itself (yielding the core in between when

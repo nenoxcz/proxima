@@ -61,6 +61,8 @@ typedef struct process {
     volatile uint32_t on_cpu;   // 1 while some CPU is still on its kernel stack
     int cpu;                    // core it last ran on
     volatile int killed;
+    volatile uint8_t wake_flag;  // sched_wake: end its sched_wait early
+    uint64_t ring;               // Ring Hop: its call ring (user address) or 0
 
     // Which core owns it. Only the home core moves it between its run queue
     // and sleep list. The planner writes want_home; the home core then hands
@@ -105,6 +107,11 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms);  // timer interrupt
 uint64_t sched_exit_current(uint64_t current_rsp);  // a user fault: drop this program
 void sched_exit(void) __attribute__((noreturn));    // sys_exit
 void sched_sleep(uint32_t ms);                      // sys_sleep
+// Event Hop: sleep up to ms, or until sched_wake(p) from any core or an
+// interrupt. Clear p->wake_flag, look at the condition, then wait: a wake
+// that lands in between makes the wait return at once. Returns 1 if woken.
+int sched_wait(uint32_t ms);
+void sched_wake(process_t* p);
 void sched_fpu_trap(void);                          // #NM: load this program's SSE state
 void sched_yield(void);                             // sys_yield: let others run
 int sched_kill(int pid);

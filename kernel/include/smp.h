@@ -38,6 +38,7 @@ struct cpu {
     uint8_t timer_mode;            // SMP_TIMER_FAST / SLOW / OFF, for display (APs only)
     volatile uint8_t kicked;       // a wake-up IPI is on its way
     volatile uint8_t scan;         // someone asked this core to look over its programs
+    volatile uint8_t wake_scan;    // a sleeper here was woken early (sched_wake)
     uint64_t timer_deadline;       // TSC when the armed one-shot timer fires, 0 = none
     uint8_t lvt_deadline;          // the LAPIC timer is in TSC-deadline mode
 

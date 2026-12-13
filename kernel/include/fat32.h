@@ -60,5 +60,6 @@ int fat32_cluster_stale(uint32_t cluster);
 void fat32_space(uint64_t* free_bytes, uint64_t* total_bytes);
 int fat32_split_name(const char* path, char name[9], char ext[4]);
 extern uint64_t fat32_files_written, fat32_bytes_written, fat32_clusters_freed;
+extern uint64_t fat32_fat_marks, fat32_fat_sectors_out;   // FAT entries changed, FAT sectors written
 
 #endif

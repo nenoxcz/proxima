@@ -17,6 +17,7 @@
 #include "sched.h"
 #include "serial.h"
 #include "terminal.h"
+#include "idt.h"
 
 static inline uint16_t be16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static inline uint32_t be32(const uint8_t* p) {
@@ -483,8 +484,18 @@ void net_tick(void) {
 
 // --- Calls ----------------------------------------------------------------
 
+static int net_irq(void);
+
 void net_init(void) {
     if (!e1000_ready) return;
+    // The card's interrupt line, if the firmware gave it one. Waiters only
+    // start sleeping once an interrupt has actually delivered frames.
+    if (e1000_irq_line && idt_route_pic(e1000_irq_line, net_irq)) {
+        e1000_irq_enable();
+        write_serial("[NET] e1000 interrupt on PIC line ");
+        write_serial_hex((uint64_t)e1000_irq_line);
+        write_serial("\n");
+    }
     // QEMU's user network: what DHCP will hand out anyway
     my_ip = IP4(10, 0, 2, 15);
     my_mask = IP4(255, 255, 255, 0);
@@ -523,6 +534,65 @@ static void wait_a_bit(int may_yield) {
     else __asm__ volatile("pause");
 }
 
+// --- Event Hop: sleeping until a frame comes --------------------------------
+// Once the card's interrupt has been seen working, a program that waits for
+// a reply sleeps (sched_wait) instead of yielding in a loop, and the
+// interrupt handler wakes every waiter after it has taken the frames. Each
+// sleep is capped at WAIT_CAP_MS, so a lost interrupt costs a short delay,
+// never a hang.
+#define NET_WAITERS 16
+#define WAIT_CAP_MS 50
+static process_t* net_waiters[NET_WAITERS];
+static volatile int net_irq_ok;          // an interrupt came with frames
+uint64_t net_wakeups, net_sleeps;        // for `net`
+
+static int waiter_add(process_t* p) {
+#ifdef NET_NO_SLEEP
+    (void)p; return 0;
+#endif
+    if (!net_irq_ok || !p) return 0;
+    uint64_t fl = spin_lock_irqsave(&net_lock);
+    int ok = 0;
+    for (int i = 0; i < NET_WAITERS && !ok; i++)
+        if (!net_waiters[i]) { net_waiters[i] = p; ok = 1; }
+    spin_unlock_irqrestore(&net_lock, fl);
+    return ok;
+}
+
+void net_forget(process_t* p) {
+    uint64_t fl = spin_lock_irqsave(&net_lock);
+    for (int i = 0; i < NET_WAITERS; i++) if (net_waiters[i] == p) net_waiters[i] = NULL;
+    spin_unlock_irqrestore(&net_lock, fl);
+}
+
+// One wait step: sleep until woken or the deadline (registered waiters),
+// otherwise the old look-again
+static void wait_step(int sleeper, uint64_t deadline_ms, int may_yield) {
+    if (!sleeper) { wait_a_bit(may_yield); return; }
+    uint64_t now = sched_now_ms();
+    uint32_t ms = deadline_ms > now ? (uint32_t)(deadline_ms - now) : 1;
+    if (ms > WAIT_CAP_MS) ms = WAIT_CAP_MS;
+    __atomic_add_fetch(&net_sleeps, 1, __ATOMIC_RELAXED);
+    sched_wait(ms);
+}
+
+// The card's interrupt (core 0): take the frames, wake whoever waits
+static int net_irq(void) {
+    uint32_t cause = e1000_irq_ack();
+    if (!(cause & ((1u << 7) | (1u << 6) | (1u << 4)))) return 0;
+    if (net_poll() > 0) net_irq_ok = 1;
+    int woke = 0;
+    spin_lock(&net_lock);
+    for (int i = 0; i < NET_WAITERS; i++) {
+        if (!net_waiters[i]) continue;
+        sched_wake(net_waiters[i]);
+        woke = 1;
+        net_wakeups++;
+    }
+    spin_unlock(&net_lock);
+    return woke;
+}
+
 long net_ping(uint32_t ip, uint32_t timeout_ms, int may_yield) {
     if (!e1000_ready) return -1;
     uint64_t fl = spin_lock_irqsave(&net_lock);
@@ -530,12 +600,16 @@ long net_ping(uint32_t ip, uint32_t timeout_ms, int may_yield) {
     spin_unlock_irqrestore(&net_lock, fl);
     if (i < 0) return -1;
     long ret = -1;
+    process_t* me = may_yield ? current_process : NULL;
+    int sleeper = waiter_add(me);
     for (;;) {
+        if (sleeper) __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
         net_poll();
         if (__atomic_load_n(&pings[i].done, __ATOMIC_ACQUIRE)) { ret = (long)pings[i].rtt_us; break; }
         if (sched_now_ms() > pings[i].deadline_ms) break;
-        wait_a_bit(may_yield);
+        wait_step(sleeper, pings[i].deadline_ms + 1, may_yield);
     }
+    if (sleeper) net_forget(me);
     pings[i].active = 0;
     return ret;
 }
@@ -565,11 +639,15 @@ long net_udp_recv(uint16_t port, void* buf, uint32_t max, uint32_t timeout_ms,
                   uint32_t* from_ip, uint16_t* from_port, int may_yield) {
     if (!e1000_ready || !port || port == 68) return -1;
     uint64_t deadline = sched_now_ms() + timeout_ms;
+    process_t* me = may_yield ? current_process : NULL;
+    int sleeper = waiter_add(me);
+    long got = -1;
     for (;;) {
+        if (sleeper) __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
         net_poll();
         uint64_t fl = spin_lock_irqsave(&net_lock);
         int s = sock_find_locked(port, 1);
-        if (s < 0) { spin_unlock_irqrestore(&net_lock, fl); return -1; }
+        if (s < 0) { spin_unlock_irqrestore(&net_lock, fl); break; }
         if (socks[s].head != socks[s].tail) {
             uint8_t h = socks[s].head;
             uint32_t n = socks[s].q[h].len < max ? socks[s].q[h].len : max;
@@ -579,12 +657,15 @@ long net_udp_recv(uint16_t port, void* buf, uint32_t max, uint32_t timeout_ms,
             kfree(socks[s].q[h].data);
             socks[s].head = (uint8_t)((h + 1) % SOCK_Q);
             spin_unlock_irqrestore(&net_lock, fl);
-            return (long)n;
+            got = (long)n;
+            break;
         }
         spin_unlock_irqrestore(&net_lock, fl);
-        if (sched_now_ms() > deadline) return -1;
-        wait_a_bit(may_yield);
+        if (sched_now_ms() > deadline) break;
+        wait_step(sleeper, deadline + 1, may_yield);
     }
+    if (sleeper) net_forget(me);
+    return got;
 }
 
 int net_parse_ip(const char* s, uint32_t* ip) {

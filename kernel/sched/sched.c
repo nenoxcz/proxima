@@ -37,6 +37,7 @@
 #include "sched_plan.h"
 #include "sched.h"
 #include "lapic.h"
+#include "net.h"
 
 spinlock_t proc_lock = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
@@ -133,7 +134,8 @@ static void settle(struct cpu* c, process_t* p) {
     int want = __atomic_load_n(&p->want_home, __ATOMIC_ACQUIRE);
     if (want != c->index) { send_home(p, want); return; }
     p->home = c->index;
-    if (p->state == TASK_SLEEPING) sleep_insert(c, p);
+    if (p->state == TASK_SLEEPING && !__atomic_load_n(&p->wake_flag, __ATOMIC_ACQUIRE))
+        sleep_insert(c, p);
     else { p->state = TASK_READY; rq_push(c, p); }
 }
 
@@ -151,6 +153,19 @@ static void wake_due(struct cpu* c, uint64_t now) {
     while (c->sleepers && c->sleepers->wake_tsc <= now) {
         process_t* p = c->sleepers;
         c->sleepers = p->next;
+        p->sleep_tsc += now - p->sleep_start_tsc;
+        p->state = TASK_READY;
+        rq_push(c, p);
+    }
+}
+
+// Event Hop: pull the sleepers someone woke early off the sleep list
+static void wake_flagged(struct cpu* c, uint64_t now) {
+    process_t** link = &c->sleepers;
+    while (*link) {
+        process_t* p = *link;
+        if (!__atomic_load_n(&p->wake_flag, __ATOMIC_ACQUIRE)) { link = &p->next; continue; }
+        *link = p->next;
         p->sleep_tsc += now - p->sleep_start_tsc;
         p->state = TASK_READY;
         rq_push(c, p);
@@ -318,6 +333,11 @@ static void reap_dead(void) {
                 dead_pending = 1;   // try again next tick
             } else {
                 *link = p->all_next;
+                net_forget(p);          // killed while it waited for a frame
+                write_serial("[EXIT] "); write_serial(p->name);
+                write_serial(" run "); write_serial_hex(p->run_tsc);
+                write_serial(" sleep "); write_serial_hex(p->sleep_tsc);
+                write_serial("\n");
                 for (int i = 0; i < MAX_FD; i++) {
                     if (p->fds[i].is_open) {
                         kfree(p->fds[i].data);
@@ -537,10 +557,17 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
             if (cur->state == TASK_RUNNING) cur->state = TASK_READY;
             int want = __atomic_load_n(&cur->want_home, __ATOMIC_ACQUIRE);
             if (want != c->index) send_home(cur, want);  // the plan moved it
-            else if (cur->state == TASK_SLEEPING) sleep_insert(c, cur);
-            else rq_push(c, cur);
+            else if (cur->state == TASK_SLEEPING &&
+                     !__atomic_load_n(&cur->wake_flag, __ATOMIC_ACQUIRE)) sleep_insert(c, cur);
+            else { cur->state = TASK_READY; rq_push(c, cur); }
         }
         // TASK_DEAD: stays off every list until the reaper frees it
+    }
+    // Read after `kicked` was cleared above, so a wake that found the core
+    // already kicked is still seen here
+    if (__atomic_load_n(&c->wake_scan, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&c->wake_scan, 0, __ATOMIC_RELAXED);
+        wake_flagged(c, now);
     }
     wake_due(c, now);
 
@@ -621,6 +648,7 @@ void sched_sleep(uint32_t ms) {
     if (!p) return;
     uint64_t fl = irq_off();
     uint64_t now = rdtsc();
+    __atomic_store_n(&p->wake_flag, 0, __ATOMIC_RELAXED);   // a plain sleep is never cut short
     p->wake_tsc = now + (uint64_t)ms * tsc_ms();
     p->sleep_start_tsc = now;
     p->state = TASK_SLEEPING;
@@ -628,6 +656,36 @@ void sched_sleep(uint32_t ms) {
     // meanwhile) resumes us here once we are woken.
     __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
     irq_restore(fl);
+}
+
+int sched_wait(uint32_t ms) {
+    process_t* p = this_cpu()->current;
+    if (!p) return 0;
+    uint64_t fl = irq_off();
+    if (__atomic_load_n(&p->wake_flag, __ATOMIC_ACQUIRE)) { irq_restore(fl); return 1; }
+    uint64_t now = rdtsc();
+    p->wake_tsc = now + (uint64_t)ms * tsc_ms();
+    p->sleep_start_tsc = now;
+    p->state = TASK_SLEEPING;
+    __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
+    irq_restore(fl);
+    return __atomic_load_n(&p->wake_flag, __ATOMIC_ACQUIRE);
+}
+
+// Mark p woken and get its home core to look: an IPI to another core, or
+// nothing when the caller is that core (an interrupt handler there runs the
+// scheduler on its way out). Safe from any core and from interrupts.
+void sched_wake(process_t* p) {
+    __atomic_store_n(&p->wake_flag, 1, __ATOMIC_RELEASE);
+    int home = __atomic_load_n(&p->home, __ATOMIC_ACQUIRE);
+    struct cpu* c = &cpus[home];
+    __atomic_store_n(&c->wake_scan, 1, __ATOMIC_RELEASE);
+    if (c == this_cpu() || !c->online) return;
+    if (home != 0) { smp_kick(home); return; }
+    // Core 0 is never kicked for planning, but a wake should not wait for
+    // its next 55 ms PIT tick
+    if (!__atomic_exchange_n(&c->kicked, 1, __ATOMIC_ACQ_REL))
+        lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
 }
 
 // Direct Hop for yield: when nothing else could run here and nothing is
@@ -640,7 +698,7 @@ void sched_yield(void) {
     if (!cur) { irq_restore(fl); return; }
     uint64_t now = rdtsc();
     int nothing = !c->rq_head && !__atomic_load_n(&c->inbox, __ATOMIC_ACQUIRE) &&
-                  !c->scan && !cur->killed &&
+                  !c->scan && !c->wake_scan && !cur->killed &&
                   __atomic_load_n(&cur->want_home, __ATOMIC_ACQUIRE) == c->index &&
                   (!c->sleepers || c->sleepers->wake_tsc > now) &&
                   (c->index != 0 || (!plan_dirty && !dead_pending &&

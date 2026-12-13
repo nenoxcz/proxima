@@ -88,7 +88,46 @@ void _start(void) {
                                     : "BENCH shared clock agrees with kernel: FAILED\n");
     }
     report("bad syscall number", best_of(99, 0, 20000));
+
     report("write empty string", best_of(1, (long)"", 200));
+    // 64 getpid calls: one trip each, one SYS_BATCH, one ring enter
+    {
+        static px_batch_t b[64];
+        static px_ring_t ring __attribute__((aligned(4096)));
+        unsigned long one = ~0UL, bat = ~0UL, rng = ~0UL;
+        int ring_ok = px_ring_setup(&ring) == 0, all_ok = 1;
+        for (int k = 0; k < 200; k++) {
+            unsigned long t0 = rdtsc();
+            for (int i = 0; i < 64; i++) px_getpid();
+            unsigned long t1 = rdtsc();
+            for (int i = 0; i < 64; i++) b[i].nr = 9;
+            px_batch(b, 64);
+            unsigned long t2 = rdtsc();
+            if (t1 - t0 < one) one = t1 - t0;
+            if (t2 - t1 < bat) bat = t2 - t1;
+            if (ring_ok) {
+                unsigned long t3 = rdtsc();
+                for (int i = 0; i < 64; i++) px_ring_post(&ring, 9, 0, 0, 0);
+                px_ring_enter();
+                unsigned long t4 = rdtsc();
+                if (t4 - t3 < rng) rng = t4 - t3;
+                if (ring.tail != ring.head || (long)ring.slot[(ring.tail - 1) & (PX_RING_SLOTS - 1)].ret != px_getpid())
+                    all_ok = 0;
+            }
+        }
+        report("64 getpid, one trip each (per call)", one / 64);
+        report("64 getpid in one batch (per call)", bat / 64);
+        if (ring_ok) {
+            report("64 getpid through the ring (per call)", rng / 64);
+            // posted now, run for free when the program yields
+            for (int i = 0; i < 8; i++) px_ring_post(&ring, 9, 0, 0, 0);
+            px_yield();
+            px_write(ring.tail == ring.head && all_ok ? "BENCH ring results ok\n"
+                                                      : "BENCH ring results FAILED\n");
+        } else {
+            px_write("BENCH ring setup FAILED\n");
+        }
+    }
 
     // Reading a file in 512-byte pieces
     unsigned long rbest = ~0UL;

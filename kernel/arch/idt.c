@@ -42,6 +42,7 @@ void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
 
 
 uint64_t timer_ticks = 0;
+static int (*pic_handler[16])(void);   // device lines, see idt_route_pic
 
 uint64_t interrupt_handler(struct regs* r) {
     if (r->int_no == 44) {
@@ -98,6 +99,13 @@ uint64_t interrupt_handler(struct regs* r) {
         return schedule((uint64_t)r, PIT_TICK_MS);
     }
     
+    if (r->int_no > 32 && r->int_no < 48 && pic_handler[r->int_no - 32]) {
+        int woke = pic_handler[r->int_no - 32]();
+        if (r->int_no >= 40) outb(0xA0, 0x20);   // slave PIC EOI
+        outb(0x20, 0x20);                          // master PIC EOI
+        return woke ? schedule((uint64_t)r, 0) : (uint64_t)r;
+    }
+
     if (r->int_no == 7) {          // #NM: lazy FPU, load this program's state
         sched_fpu_trap();
         return (uint64_t)r;
@@ -180,6 +188,72 @@ __asm__(
     "pushq $44\n\t"
     "jmp isr_common_stub\n\t"
     
+    ".global isr_pic3\n\t"
+    "isr_pic3:\n\t"
+    "pushq $0\n\t"
+    "pushq $35\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic4\n\t"
+    "isr_pic4:\n\t"
+    "pushq $0\n\t"
+    "pushq $36\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic5\n\t"
+    "isr_pic5:\n\t"
+    "pushq $0\n\t"
+    "pushq $37\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic6\n\t"
+    "isr_pic6:\n\t"
+    "pushq $0\n\t"
+    "pushq $38\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic7\n\t"
+    "isr_pic7:\n\t"
+    "pushq $0\n\t"
+    "pushq $39\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic9\n\t"
+    "isr_pic9:\n\t"
+    "pushq $0\n\t"
+    "pushq $41\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic10\n\t"
+    "isr_pic10:\n\t"
+    "pushq $0\n\t"
+    "pushq $42\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic11\n\t"
+    "isr_pic11:\n\t"
+    "pushq $0\n\t"
+    "pushq $43\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic13\n\t"
+    "isr_pic13:\n\t"
+    "pushq $0\n\t"
+    "pushq $45\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic14\n\t"
+    "isr_pic14:\n\t"
+    "pushq $0\n\t"
+    "pushq $46\n\t"
+    "jmp isr_common_stub\n\t"
+
+    ".global isr_pic15\n\t"
+    "isr_pic15:\n\t"
+    "pushq $0\n\t"
+    "pushq $47\n\t"
+    "jmp isr_common_stub\n\t"
+
     ".global isr240\n\t"
     "isr240:\n\t"
     "pushq $0\n\t"
@@ -249,6 +323,43 @@ extern void isr241();
 extern void isr242();
 extern void isr255();
 extern void isr44();
+extern void isr_pic3();
+extern void isr_pic4();
+extern void isr_pic5();
+extern void isr_pic6();
+extern void isr_pic7();
+extern void isr_pic9();
+extern void isr_pic10();
+extern void isr_pic11();
+extern void isr_pic13();
+extern void isr_pic14();
+extern void isr_pic15();
+
+// Device lines on the PIC (3-15 but 8 and 12): a handler per line
+// (pic_handler, above). It returns 1 when it woke a program, so the
+// scheduler should look.
+static void (*const pic_stub[16])(void) = {
+    [3] = isr_pic3,
+    [4] = isr_pic4,
+    [5] = isr_pic5,
+    [6] = isr_pic6,
+    [7] = isr_pic7,
+    [9] = isr_pic9,
+    [10] = isr_pic10,
+    [11] = isr_pic11,
+    [13] = isr_pic13,
+    [14] = isr_pic14,
+    [15] = isr_pic15,
+};
+
+int idt_route_pic(int line, int (*handler)(void)) {
+    if (line < 0 || line > 15 || !pic_stub[line]) return 0;
+    pic_handler[line] = handler;
+    idt_set_gate((uint8_t)(32 + line), (uint64_t)pic_stub[line], 0x08, 0x8E);
+    if (line < 8) outb(0x21, inb(0x21) & (uint8_t)~(1u << line));
+    else outb(0xA1, inb(0xA1) & (uint8_t)~(1u << (line - 8)));
+    return 1;
+}
 
 // Load the IDT on this CPU (APs share the BSP's table)
 void idt_load(void) {

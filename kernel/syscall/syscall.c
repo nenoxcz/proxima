@@ -203,7 +203,10 @@ static void sys_exit(struct regs* r) {
     sched_exit();
 }
 
+static uint64_t ring_drain(struct regs* r);
+
 static void sys_sleep(struct regs* r) {
+    if (current_process->ring) ring_drain(r);   // it gives up the core anyway
     uint64_t ms = r->rdi;
     if (ms > 600000) ms = 600000;
     sched_sleep((uint32_t)ms);
@@ -211,6 +214,7 @@ static void sys_sleep(struct regs* r) {
 }
 
 static void sys_yield(struct regs* r) {
+    if (current_process->ring) ring_drain(r);
     sched_yield();
     r->rax = 0;
 }
@@ -546,6 +550,8 @@ static void sys_ping(struct regs* r) {
 }
 
 static void sys_batch(struct regs* r);
+static void sys_ring_setup(struct regs* r);
+static void sys_ring_enter(struct regs* r);
 
 typedef void (*syscall_fn)(struct regs*);
 
@@ -570,6 +576,8 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_UDP_SEND]  = sys_udp_send,
     [SYS_UDP_RECV]  = sys_udp_recv,
     [SYS_PING]      = sys_ping,
+    [SYS_RING_SETUP] = sys_ring_setup,
+    [SYS_RING_ENTER] = sys_ring_enter,
 };
 
 // Rabbit Gate: the ability each call needs. One AND decides, before the
@@ -621,6 +629,62 @@ static void sys_batch(struct regs* r) {
         e[i].ret = t.rax;
     }
     r->rax = i;
+}
+
+// Ring Hop: the program posts calls into a page of its own and the kernel
+// runs them the next time it is in the kernel for that program anyway
+// (yield, sleep) or on SYS_RING_ENTER. The page is checked once, at setup,
+// and stays mapped for the life of the program (nothing unmaps user
+// memory), so a drain needs no pointer check of its own. Entries go
+// through the same table and gate as SYS_BATCH; batch and ring calls
+// inside the ring are refused.
+static void sys_ring_setup(struct regs* r) {
+    uint64_t a = r->rdi;
+    if (a == 0) { current_process->ring = 0; r->rax = 0; return; }
+    if ((a & 0xFFF) || !user_range_ok(a, sizeof(sys_ring_t), 1)) {
+        r->rax = (uint64_t)-PX_EINVAL;
+        return;
+    }
+    sys_ring_t* ring = (sys_ring_t*)a;
+    ring->tail = ring->head;      // start empty
+    current_process->ring = a;
+    r->rax = 0;
+}
+
+static uint64_t ring_drain(struct regs* r) {
+    sys_ring_t* ring = (sys_ring_t*)current_process->ring;
+    uint32_t tail = ring->tail;
+    uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+    uint32_t todo = head - tail;
+    if (todo > RING_SLOTS) {      // the program broke the ring: drop it all
+        ring->tail = head;
+        return 0;
+    }
+    struct regs t = *r;
+    for (uint32_t i = 0; i < todo; i++, tail++) {
+        sys_batch_t* e = &ring->slot[tail & (RING_SLOTS - 1)];
+        uint64_t nr = e->nr;
+        t.rax = nr;
+        t.rdi = e->a;
+        t.rsi = e->b;
+        t.rdx = e->c;
+        if (nr < SYS_COUNT && nr != SYS_BATCH && nr != SYS_RING_SETUP &&
+            nr != SYS_RING_ENTER && syscall_table[nr]) {
+            if (gate_ok(nr)) syscall_table[nr](&t);
+            else t.rax = (uint64_t)-PX_EPERM;
+        } else {
+            t.rax = (uint64_t)-1;
+        }
+        e->ret = t.rax;
+    }
+    // The program is not running while its ring drains (it is in this
+    // system call), so one store at the end is enough
+    __atomic_store_n(&ring->tail, tail, __ATOMIC_RELEASE);
+    return todo;
+}
+
+static void sys_ring_enter(struct regs* r) {
+    r->rax = current_process->ring ? ring_drain(r) : (uint64_t)-PX_EINVAL;
 }
 
 void syscall_handler(struct regs* r) {

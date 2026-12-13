@@ -1,7 +1,9 @@
 // Intel 8254x (e1000) network card, the one QEMU gives with -device e1000.
-// Polled, no interrupts: whoever wants packets (the network stack's tick
-// on core 0, or a program waiting in a system call) looks at the receive
-// ring, which is a memory read, not a device register read.
+// Frames are taken from the receive ring by whoever looks (the network
+// stack's tick on core 0, a program in a system call), which is a memory
+// read, not a device register read. The card also raises its PCI interrupt
+// line when a frame lands, so a program waiting for one can sleep instead
+// of looking over and over (net.c wakes it from the interrupt).
 #include <stdint.h>
 #include <stddef.h>
 #include "e1000.h"
@@ -15,7 +17,9 @@
 #define REG_STATUS 0x0008
 #define REG_EERD   0x0014
 #define REG_ICR    0x00C0
+#define REG_IMS    0x00D0
 #define REG_IMC    0x00D8
+#define REG_RDTR   0x2820
 #define REG_RCTL   0x0100
 #define REG_TCTL   0x0400
 #define REG_TIPG   0x0410
@@ -68,6 +72,8 @@ static struct pci_device nic;
 uint8_t e1000_mac[6];
 int e1000_ready;
 uint64_t e1000_rx_count, e1000_tx_count, e1000_rx_drop;
+int e1000_irq_line;          // PIC line, 0: none (stay polled)
+uint64_t e1000_irqs;         // interrupts taken
 
 static inline uint32_t rd(uint32_t reg) { return *(volatile uint32_t*)(mmio + reg); }
 static inline void wr(uint32_t reg, uint32_t v) { *(volatile uint32_t*)(mmio + reg) = v; }
@@ -171,6 +177,10 @@ int e1000_init(void) {
     // On, pad short packets, collision settings for full duplex
     wr(REG_TCTL, (1u << 1) | (1u << 3) | (0x0Fu << 4) | (0x40u << 12));
 
+    // The interrupt line the firmware routed the card to (0x3C), 0 if none
+    uint32_t line = pci_read_config(nic.bus, nic.slot, nic.func, 0x3C) & 0xFF;
+    if (line >= 3 && line <= 15 && line != 8 && line != 12) e1000_irq_line = (int)line;
+
     e1000_ready = 1;
     write_serial("[NET] e1000 ready, MAC ");
     for (int i = 0; i < 6; i++) {
@@ -231,4 +241,21 @@ int e1000_poll(void (*deliver)(const uint8_t* frame, uint32_t len)) {
     __atomic_store_n(&rx_busy, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&e1000_rx_count, (uint64_t)n, __ATOMIC_RELAXED);
     return n;
+}
+
+// Interrupts on: a frame received (RXT0), the ring running low or over
+// (RXDMT0, RXO) and link changes. No receive delay, so the interrupt comes
+// with the frame.
+void e1000_irq_enable(void) {
+    if (!e1000_ready || !e1000_irq_line) return;
+    wr(REG_RDTR, 0);
+    (void)rd(REG_ICR);
+    wr(REG_IMS, (1u << 7) | (1u << 6) | (1u << 4) | (1u << 2));
+}
+
+// Read and clear the cause (this also lowers the line). Returns the causes.
+uint32_t e1000_irq_ack(void) {
+    if (!e1000_ready) return 0;
+    __atomic_add_fetch(&e1000_irqs, 1, __ATOMIC_RELAXED);
+    return rd(REG_ICR);
 }

@@ -24,7 +24,9 @@
 #define SYS_UDP_SEND  18   // ip, port << 16 | from port, buf (len in r10... see net)
 #define SYS_UDP_RECV  19
 #define SYS_PING      20   // ip, timeout ms: round trip in microseconds
-#define SYS_COUNT     21
+#define SYS_RING_SETUP 21  // ring address (4 KB aligned, in the program's memory), 0 to drop it
+#define SYS_RING_ENTER 22  // run what is waiting in the ring: how many ran
+#define SYS_COUNT     23
 
 // Errors (negative results)
 #define PX_EPERM   13      // the gate refused: an ability is missing
@@ -34,12 +36,25 @@
 #define PX_EINVAL  22
 
 #define BATCH_MAX     64
+#define RING_SLOTS    64       // a power of two: slot = index & (RING_SLOTS-1)
 
 #ifndef __ASSEMBLER__
 // One entry of SYS_BATCH: nr and up to three arguments in, the result out
 typedef struct {
     uint64_t nr, a, b, c, ret;
 } sys_batch_t;
+
+// Ring Hop: a page in the program's own memory. The program fills
+// slot[head % RING_SLOTS] and then moves head on; the kernel runs slots
+// from tail to head, writes each ret and moves tail on. The program reads
+// a result once tail has passed its slot.
+typedef struct {
+    volatile uint32_t head;     // written by the program
+    volatile uint32_t tail;     // written by the kernel
+    uint64_t pad;
+    sys_batch_t slot[RING_SLOTS];
+} sys_ring_t;
+_Static_assert(sizeof(sys_ring_t) <= 4096, "ring must fit one page");
 #endif
 
 #ifndef __ASSEMBLER__

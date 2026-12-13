@@ -310,6 +310,8 @@ static int c_df(const char* a) {
     terminal_puts("Written: "); terminal_putnum(fat32_files_written); terminal_puts(" files, ");
     terminal_putnum(fat32_bytes_written); terminal_puts(" B, ");
     terminal_putnum(ahci_writes); terminal_puts(" sectors\n");
+    terminal_puts("FAT: "); terminal_putnum(fat32_fat_marks); terminal_puts(" entries changed, ");
+    terminal_putnum(fat32_fat_sectors_out); terminal_puts(" sectors written\n");
     return 1;
 }
 
@@ -346,6 +348,57 @@ static int c_kb(const char* a) {
     if (other > 0) {
         t = kb_tsc(); for (int i = 0; i < 200; i++) lapic_send_ipi(cpus[other].lapic_id, LAPIC_RESCHED_VECTOR);
         kb_line("IPI send", kb_tsc() - t, 200);
+    }
+    // Disk: a command straight to the drive (no cache), 1 and 8 sectors
+    void* pg = pmm_alloc_page();
+    if (pg) {
+        uint16_t* buf = (uint16_t*)((uint64_t)pg + HHDM_OFFSET);
+        t = kb_tsc(); for (int i = 0; i < 50; i++) ahci_read(2048 + (uint64_t)i, 1, buf);
+        kb_line("disk read 1 sector", kb_tsc() - t, 50);
+        t = kb_tsc(); for (int i = 0; i < 50; i++) ahci_read(4096 + (uint64_t)i * 8, 8, buf);
+        kb_line("disk read 8 sectors", kb_tsc() - t, 50);
+        pmm_free_page(pg);
+    }
+    // File write: a 64 KB file through FAT32, then delete it again
+    uint8_t* body = (uint8_t*)kmalloc(65536);
+    if (body) {
+        for (int i = 0; i < 65536; i++) body[i] = (uint8_t)i;
+        uint64_t w0 = ahci_writes, c0 = ahci_cmds;
+        t = kb_tsc();
+        int rc = fat32_write_file("KBTEST", "BIN", body, 65536, FSW_ROOT);
+        uint64_t took = kb_tsc() - t;
+        uint64_t w1 = ahci_writes, c1 = ahci_cmds;
+        // Read it back the way the file cache does: into 16 pages
+        uint64_t ph[16];
+        int got = 0;
+        for (; got < 16; got++) { void* p = pmm_alloc_page(); if (!p) break; ph[got] = (uint64_t)p; }
+        uint32_t cl = 0, sz = 0;
+        uint64_t rtook = 0, c2 = c1, c3 = c1;
+        int same = 0;
+        if (got == 16 && fat32_find_file("KBTEST", "BIN", &cl, &sz)) {
+            c2 = ahci_cmds;
+            t = kb_tsc();
+            if (fat32_read_pages(cl, sz, ph)) rtook = kb_tsc() - t;
+            c3 = ahci_cmds;
+            same = 1;
+            for (int i = 0; i < 65536 && same; i++)
+                if (((uint8_t*)(ph[i / 4096] + HHDM_OFFSET))[i % 4096] != (uint8_t)i) same = 0;
+        }
+        for (int i = 0; i < got; i++) pmm_free_page((void*)ph[i]);
+        uint64_t w2 = ahci_writes;
+        fat32_delete("KBTEST", "BIN", FSW_ROOT);
+        uint64_t w3 = ahci_writes;
+        kfree(body);
+        if (rc == FSE_OK) {
+            kb_line("write 64 KB file", took, 1);
+            kb_line("  sectors written", w1 - w0, 1);
+            kb_line("  disk commands", c1 - c0, 1);
+            kb_line("read it back (64 KB)", rtook, 1);
+            kb_line("  disk commands", c3 - c2, 1);
+            terminal_puts(same ? "  bytes match: yes\n" : "  bytes match: NO\n");
+            write_serial(same ? "[KB] read back matches\n" : "[KB] read back DIFFERS\n");
+            kb_line("  sectors to delete it", w3 - w2, 1);
+        }
     }
     return 1;
 }
@@ -398,6 +451,12 @@ static int c_net(const char* a) {
     terminal_puts("Frames in "); terminal_putnum(e1000_rx_count);
     terminal_puts(", out "); terminal_putnum(e1000_tx_count);
     terminal_puts(", dropped "); terminal_putnum(e1000_rx_drop); terminal_putc('\n');
+    terminal_puts("Interrupts "); terminal_putnum(e1000_irqs);
+    terminal_puts(", sleeps "); terminal_putnum(net_sleeps);
+    terminal_puts(", wakeups "); terminal_putnum(net_wakeups); terminal_putc('\n');
+    write_serial("[NETIRQ] irqs "); write_serial_hex(e1000_irqs);
+    write_serial(" sleeps "); write_serial_hex(net_sleeps);
+    write_serial(" wakeups "); write_serial_hex(net_wakeups); write_serial("\n");
     return 1;
 }
 
