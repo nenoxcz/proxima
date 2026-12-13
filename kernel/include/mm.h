@@ -21,7 +21,9 @@ void pmm_init(struct limine_memmap_response* response);
 void* pmm_alloc_page(void);
 void pmm_free_page(void* addr);
 void* pmm_alloc_zeroed(void);   // a page that is already all zeros
-int pmm_prezero_one(void);      // idle loop: zero one spare page; 0 when full
+int pmm_prezero_one(void);
+void* pmm_alloc_2m_zeroed(void); // 2 MB aligned, contiguous, zeroed; NULL if none
+void pmm_free_2m(void* addr);      // idle loop: zero one spare page; 0 when full
 void pmm_rebase_bitmap(uint64_t old_offset, uint64_t new_offset);
 size_t pmm_total_page_count(void);
 size_t pmm_free_page_count(void);

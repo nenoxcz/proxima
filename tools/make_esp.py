@@ -199,6 +199,8 @@ def main():
         httpd_data = f.read()
     with open("matmul.elf", "rb") as f:
         matmul_data = f.read()
+    with open("pages.elf", "rb") as f:
+        pages_data = f.read()
         
     def allocate_file(data):
         nonlocal next_cluster
@@ -244,6 +246,7 @@ def main():
     tcp_cluster, tcp_size = allocate_file(tcp_data)
     httpd_cluster, httpd_size = allocate_file(httpd_data)
     matmul_cluster, matmul_size = allocate_file(matmul_data)
+    pages_cluster, pages_size = allocate_file(pages_data)
     
     # Create BOOT directory data (Cluster next_cluster)
     boot_dir_cluster = next_cluster
@@ -284,6 +287,7 @@ def main():
     root_dir_data[384:416] = make_dir_entry("TCP", "ELF", 0x00, tcp_cluster, tcp_size)
     root_dir_data[416:448] = make_dir_entry("HTTPD", "ELF", 0x00, httpd_cluster, httpd_size)
     root_dir_data[448:480] = make_dir_entry("MATMUL", "ELF", 0x00, matmul_cluster, matmul_size)
+    root_dir_data[480:512] = make_dir_entry("PAGES", "ELF", 0x00, pages_cluster, pages_size)
     
     root_dir_offset = (start_lba + 2032) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data

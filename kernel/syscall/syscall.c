@@ -228,8 +228,14 @@ static void sys_thread_create(struct regs* r) {
 // Zeroed memory for the program (heap, thread stacks). Blocks are never
 // given back before the program ends; a page between blocks stays unmapped
 // so running off the end of one faults instead of landing in the next.
+// Huge Hop: a block of 2 MB or more starts on a 2 MB boundary and its whole
+// 2 MB pieces are large pages (one TLB entry instead of 512, no page
+// tables); the tail, or any piece when no 2 MB of free memory is left in
+// one run, uses 4 KB pages.
 #define ANON_BASE  0x100000000ULL
 #define ANON_LIMIT (1ULL << 30)           // bytes one process may ask for
+#define HUGE_SIZE  (512 * PAGE_SIZE)
+uint64_t anon_huge_pages, anon_small_pages;   // for `locks`
 static void sys_mem_map(struct regs* r) {
     process_t* g = proc_group(current_process);   // mm_lock held (dispatch)
     uint64_t len = (r->rdi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
@@ -239,13 +245,30 @@ static void sys_mem_map(struct regs* r) {
     }
     if (!g->anon_next) g->anon_next = ANON_BASE;
     uint64_t at = g->anon_next;
+    if (len >= HUGE_SIZE) at = (at + HUGE_SIZE - 1) & ~(HUGE_SIZE - 1);
     g->anon_next = at + len + PAGE_SIZE;
     uint64_t* pml4 = (uint64_t*)(g->cr3 + HHDM_OFFSET);
-    for (uint64_t off = 0; off < len; off += PAGE_SIZE) {
-        void* pg = pmm_alloc_zeroed();
-        if (!pg) { r->rax = (uint64_t)-PX_ENOMEM; return; }   // freed at exit
-        vmm_map_page(pml4, at + off, (uint64_t)pg, PTE_PRESENT | PTE_WRITE | PTE_USER);
-        g->anon_bytes += PAGE_SIZE;
+    uint64_t off = 0;
+    while (off < len) {
+        if (len - off >= HUGE_SIZE) {
+            void* big = pmm_alloc_2m_zeroed();
+            if (big) {
+                vmm_map_page(pml4, at + off, (uint64_t)big,
+                             PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_HUGE);
+                g->anon_bytes += HUGE_SIZE;
+                anon_huge_pages++;
+                off += HUGE_SIZE;
+                continue;
+            }
+        }
+        uint64_t end = len - off >= HUGE_SIZE ? off + HUGE_SIZE : len;
+        for (; off < end; off += PAGE_SIZE) {
+            void* pg = pmm_alloc_zeroed();
+            if (!pg) { r->rax = (uint64_t)-PX_ENOMEM; return; }   // freed at exit
+            vmm_map_page(pml4, at + off, (uint64_t)pg, PTE_PRESENT | PTE_WRITE | PTE_USER);
+            g->anon_bytes += PAGE_SIZE;
+            anon_small_pages++;
+        }
     }
     r->rax = at;
 }

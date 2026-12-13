@@ -289,7 +289,12 @@ static void free_user_space(uint64_t pml4_phys) {
             if (!(pdpt[j] & PTE_PRESENT) || (pdpt[j] & PTE_HUGE)) continue;
             uint64_t* pd = (uint64_t*)((pdpt[j] & ~0xFFFULL) + HHDM_OFFSET);
             for (int k = 0; k < 512; k++) {
-                if (!(pd[k] & PTE_PRESENT) || (pd[k] & PTE_HUGE)) continue;
+                if (!(pd[k] & PTE_PRESENT)) continue;
+                if (pd[k] & PTE_HUGE) {       // a program's 2 MB page
+                    if ((pd[k] & PTE_USER) && !(pd[k] & PTE_SHARED))
+                        pmm_free_2m((void*)(pd[k] & 0x000FFFFFFFE00000ULL));
+                    continue;
+                }
                 uint64_t* pt = (uint64_t*)((pd[k] & ~0xFFFULL) + HHDM_OFFSET);
                 for (int l = 0; l < 512; l++) {
                     if ((pt[l] & PTE_PRESENT) && !(pt[l] & PTE_SHARED)) pmm_free_page((void*)(pt[l] & 0x000FFFFFFFFFF000ULL));

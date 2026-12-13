@@ -23,7 +23,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 네트워크 | 이더넷, ARP, IPv4, ICMP (ping), UDP, DHCP, TCP (연결, 듣기, 재전송, 혼잡 창, 순서 바뀐 조각 보관) |
 | 화면 | GOP 프레임버퍼, 창 관리자, 터미널 |
 | FPU·벡터 | XSAVE로 AVX/AVX2 상태까지 저장 (CPU가 되면 AVX-512도), 프로그램이 벡터 레지스터를 처음 쓸 때만 상태를 불러옴 |
-| 스레드 | 한 프로세스 안에 스레드 64개까지 (주소 공간, 파일, 권한 공유), futex로 기다리기·깨우기, 0으로 채운 메모리 받기 (프로세스당 1GB) |
+| 스레드 | 한 프로세스 안에 스레드 64개까지 (주소 공간, 파일, 권한 공유), futex로 기다리기·깨우기, 0으로 채운 메모리 받기 (프로세스당 1GB, 2MB 넘는 블록은 2MB 페이지로) |
 
 모두 직접 쓴 코드다. 바깥 코드는 출처만 밝히면 되는 라이선스 (MIT, BSD, Apache, zlib)만 쓰기로 했다.
 GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다. 지금은 바깥 코드가 하나도 들어 있지 않다
@@ -92,6 +92,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `netwait` | 오지 않는 UDP를 3초 기다림 (기다리는 동안 CPU를 쓰지 않는지 확인) |
 | `tcp` | 호스트 10.0.2.2:7778에 TCP로 256KB 보내고 되돌아온 바이트 비교 |
 | `matmul` | 256×256 행렬 곱셈을 스칼라·SSE2·AVX2+FMA로, 스레드 1·2·4개로 재고 답을 서로 맞춰 봄 (리눅스판은 `tools/linux-compare/lmatmul.c`, 같은 `matmul_core.h` 사용) |
+| `pages` | 같은 64MB를 4KB 페이지와 2MB 페이지로 받아 받는 시간, 첫 쓰기, 무작위 읽기를 비교 |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
 
 `user/proxima.h`가 시스템 콜 래퍼다. 스레드는 `px_thread_start` / `px_thread_join`, 메모리는 `px_mem_map`.
@@ -106,6 +107,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | 커널 부팅 | 약 0.1~0.2초 | 약 2.6~2.9초 |
 | 켠 직후 RAM | 12MB | 38~44MB |
 | 커널 파일 | 약 180KB | 15MB |
+| 64MB 무작위 읽기, 2MB 페이지 (Proxima 4KB 페이지는 약 380ns) | 약 240ns | |
 | 행렬 곱셈 SSE2, 스레드 1개 | 약 230~290 MFLOPS | 약 130 MFLOPS |
 | 행렬 곱셈 SSE2, 스레드 4개 | 약 690~770 MFLOPS | 약 400~440 MFLOPS |
 

@@ -810,6 +810,10 @@ static void cmd_locks(const char* arg) {
     locks_num(ft, 1); locks_out("\n");
     locks_out("address space kept on wake: ");
     locks_num(ck, 1); locks_out("\n");
+    extern uint64_t anon_huge_pages, anon_small_pages;
+    locks_out("program memory: ");
+    locks_num(anon_huge_pages, 1); locks_out(" 2MB pages, ");
+    locks_num(anon_small_pages, 1); locks_out(" 4KB pages\n");
 }
 
 // --- Shell: short commands that chain like a line of thought ---------------

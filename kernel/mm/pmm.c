@@ -211,6 +211,48 @@ void* pmm_alloc_zeroed(void) {
     return p;
 }
 
+// 2 MB of contiguous, 2 MB-aligned, zeroed memory for a large page, or NULL.
+// A 2 MB block is 512 bits = eight 64-bit words of the bitmap that must all
+// be zero. Scanned from the top of memory down, so large blocks come from
+// the end that single pages reach last. Pages sitting in core magazines are
+// already marked taken, so they are never handed out twice.
+static size_t pmm_2m_hint = (size_t)-1;   // chunk to start the next search at
+void* pmm_alloc_2m_zeroed(void) {
+    size_t chunks = pmm_total_pages / 512;
+    if (!chunks) return NULL;
+    uint64_t* w = (uint64_t*)pmm_bitmap;
+    size_t found = (size_t)-1;
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    size_t start = pmm_2m_hint < chunks ? pmm_2m_hint : chunks - 1;
+    for (size_t n = 0; n < chunks; n++) {
+        size_t c = (start + chunks - n) % chunks;
+        if (c == 0) continue;             // never the low 2 MB
+        uint64_t* q = &w[c * 8];
+        if (q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7]) continue;
+        for (int i = 0; i < 8; i++) q[i] = ~0ULL;
+        pmm_free_pages -= 512;
+        pmm_2m_hint = c;
+        found = c;
+        break;
+    }
+    spin_unlock_irqrestore(&pmm_lock, fl);
+    if (found == (size_t)-1) return NULL;
+    uint64_t phys = (uint64_t)found * 512 * PAGE_SIZE;
+    memset((void*)(phys + phys_mem_offset), 0, 512 * PAGE_SIZE);
+    return (void*)phys;
+}
+
+void pmm_free_2m(void* addr) {
+    size_t c = (size_t)addr / (512 * PAGE_SIZE);
+    if (c == 0 || c >= pmm_total_pages / 512) return;
+    uint64_t* q = &((uint64_t*)pmm_bitmap)[c * 8];
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    for (int i = 0; i < 8; i++) q[i] = 0;
+    pmm_free_pages += 512;
+    if (pmm_2m_hint == (size_t)-1 || c > pmm_2m_hint) pmm_2m_hint = c;
+    spin_unlock_irqrestore(&pmm_lock, fl);
+}
+
 // Move the bitmap pointer when the kernel switches its physical-memory window
 void pmm_rebase_bitmap(uint64_t old_offset, uint64_t new_offset) {
     pmm_bitmap = (uint8_t*)((uint64_t)pmm_bitmap - old_offset + new_offset);
