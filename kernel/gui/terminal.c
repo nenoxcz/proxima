@@ -19,7 +19,7 @@
 // --- GUI Terminal with a small built-in shell ---
 #define TERM_COLS 52
 #define TERM_ROWS 21
-#define TERM_INPUT_MAX 64
+#define TERM_INPUT_MAX 120
 #define TERM_LINE_HEIGHT 12
 
 static char term_buf[TERM_ROWS][TERM_COLS + 1];
@@ -150,31 +150,33 @@ static void cmd_ls(void) {
     if (!fat32_for_each_root_entry(ls_entry, NULL)) terminal_puts("Disk not ready.\n");
 }
 
-static void cmd_cat(const char* arg) {
+static int cmd_cat(const char* arg) {
     char name[9], ext[4];
-    if (!parse_83(arg, name, ext)) { terminal_puts("Usage: cat FILE\n"); return; }
+    if (!parse_83(arg, name, ext)) { terminal_puts("Usage: cat FILE\n"); return 0; }
     uint32_t cluster = 0, size = 0;
-    if (!fat32_find_file(name, ext, &cluster, &size)) { terminal_puts("File not found.\n"); return; }
+    if (!fat32_find_file(name, ext, &cluster, &size)) { terminal_puts("File not found.\n"); return 0; }
     uint8_t* buf = (uint8_t*)kmalloc(size + 1);
-    if (!buf) { terminal_puts("Out of memory.\n"); return; }
+    if (!buf) { terminal_puts("Out of memory.\n"); return 0; }
     uint32_t got = fat32_read_file(cluster, size, buf);
     uint32_t show = got > 2048 ? 2048 : got;
     for (uint32_t i = 0; i < show; i++) terminal_putc((char)buf[i]);
     if (show < size) terminal_puts("\n... (truncated)");
     terminal_putc('\n');
     kfree(buf);
+    return 1;
 }
 
-static void cmd_run(const char* arg) {
+static int cmd_run(const char* arg) {
     char name[9], ext[4];
-    if (!parse_83(arg, name, ext)) { terminal_puts("Usage: run FILE.ELF\n"); return; }
+    if (!parse_83(arg, name, ext)) { terminal_puts("Usage: run FILE.ELF\n"); return 0; }
     if (ext[0] == 0) { ext[0] = 'E'; ext[1] = 'L'; ext[2] = 'F'; }
     process_t* proc = spawn_elf_process(name, ext);
-    if (!proc) { terminal_puts("Failed to load program.\n"); return; }
+    if (!proc) { terminal_puts("Failed to load program.\n"); return 0; }
     sched_add(proc);
     terminal_puts("Started PID ");
     terminal_putnum((uint64_t)proc->id);
     terminal_putc('\n');
+    return 1;
 }
 
 static void terminal_putpad(uint64_t v, int width) {
@@ -213,15 +215,29 @@ static void cmd_ps(void) {
     }
 }
 
-static void cmd_kill(const char* arg) {
-    uint64_t pid = 0;
-    if (!arg || !*arg) { terminal_puts("Usage: kill PID\n"); return; }
-    while (*arg >= '0' && *arg <= '9') pid = pid * 10 + (uint64_t)(*arg++ - '0');
+static int kill_one(uint64_t pid) {
     if (sched_kill((int)pid)) {
         terminal_puts("Stopped PID "); terminal_putnum(pid); terminal_putc('\n');
-    } else {
-        terminal_puts("No such PID.\n");
+        return 1;
     }
+    terminal_puts("No such PID "); terminal_putnum(pid); terminal_putc('\n');
+    return 0;
+}
+
+// kill PID, or kill * for every program
+static int cmd_kill(const char* arg) {
+    if (!arg || !*arg) { terminal_puts("Usage: kill PID\n"); return 0; }
+    if (arg[0] == '*') {
+        static sched_info_t info[16];
+        int n = sched_snapshot(info, 16);
+        for (int i = 0; i < n; i++) kill_one((uint64_t)info[i].id);
+        if (n == 0) terminal_puts("Nothing to stop.\n");
+        return 1;
+    }
+    if (*arg < '0' || *arg > '9') { terminal_puts("Usage: kill PID\n"); return 0; }
+    uint64_t pid = 0;
+    while (*arg >= '0' && *arg <= '9') pid = pid * 10 + (uint64_t)(*arg++ - '0');
+    return kill_one(pid);
 }
 
 static void cmd_mem(void) {
@@ -336,75 +352,374 @@ static void cmd_locks(const char* arg) {
     locks_num(ck, 1); locks_out("\n");
 }
 
-static void cmd_help(void) {
-    terminal_puts("Commands:\n");
-    terminal_puts("  help        show this list\n");
-    terminal_puts("  ls          list files on disk\n");
-    terminal_puts("  cat FILE    print a text file\n");
-    terminal_puts("  run FILE    start an ELF program\n");
-    terminal_puts("  ps          list programs and their cores\n");
-    terminal_puts("  kill PID    stop a program\n");
-    terminal_puts("  mem         memory usage\n");
-    terminal_puts("  cpus        CPU cores and the Hail Mary plan\n");
-    terminal_puts("  locks       how often cores waited on each lock\n");
-    terminal_puts("  uptime      time since boot\n");
-    terminal_puts("  echo TEXT   print text\n");
-    terminal_puts("  serial on   copy program output to the serial port\n");
-    terminal_puts("  ver         system version\n");
-    terminal_puts("  clear       clear the screen\n");
+// --- Shell: short commands that chain like a line of thought ---------------
+//
+//   r storm*3; p; k 4-6; m      run storm three times, list, stop 4..6, memory
+//   r hello,storm && lk         run both; show the counters only if both started
+//   !!   !r                     repeat the last line, or the last one starting "r"
+//   al t=r storm*2;p            define t; then just type t
+//
+// A command is its full name, its short name, or any unique start of its name.
+
+static int cmd_help(const char* arg);
+static int cmd_alias(const char* arg);
+static int cmd_history(const char* arg);
+
+static int c_ls(const char* a) { (void)a; cmd_ls(); return 1; }
+static int c_ps(const char* a) { (void)a; cmd_ps(); return 1; }
+static int c_mem(const char* a) { (void)a; cmd_mem(); return 1; }
+static int c_cpus(const char* a) { (void)a; cmd_cpus(); return 1; }
+static int c_locks(const char* a) { cmd_locks(a); return 1; }
+static int c_clear(const char* a) {
+    (void)a;
+    memset(term_buf, 0, sizeof(term_buf));
+    term_row = 0;
+    term_col = 0;
+    return 1;
+}
+static int c_uptime(const char* a) {
+    (void)a;
+    uint64_t ms = sched_now_ms();
+    terminal_puts("Uptime: "); terminal_putnum(ms / 1000); terminal_putc('.');
+    terminal_putc((char)('0' + ms / 100 % 10)); terminal_putc((char)('0' + ms / 10 % 10));
+    terminal_putc((char)('0' + ms % 10));
+    terminal_puts(" s ("); terminal_putnum(timer_ticks); terminal_puts(" PIT ticks)\n");
+    write_serial("[Term] uptime ms "); write_serial_hex(ms);
+    write_serial(" ticks "); write_serial_hex(timer_ticks); write_serial("\n");
+    return 1;
+}
+static int c_echo(const char* a) { terminal_puts(a); terminal_putc('\n'); return 1; }
+static int c_serial(const char* a) {
+    if (str_eq(a, "on")) syscall_serial_echo = 1;
+    else if (str_eq(a, "off")) syscall_serial_echo = 0;
+    terminal_puts("Program output to serial: ");
+    terminal_puts(syscall_serial_echo ? "on\n" : "off\n");
+    return 1;
+}
+static int c_ver(const char* a) { (void)a; terminal_puts("Proxima OS V2 (x86-64, UEFI)\n"); return 1; }
+
+#define SH_EACH 1   // the argument is a list: a,b  3-5  3..5  each gets one call
+
+typedef struct {
+    const char* name;
+    const char* abbr;
+    const char* help;
+    int (*fn)(const char* arg);
+    int flags;
+} sh_cmd_t;
+
+static const sh_cmd_t sh_cmds[] = {
+    { "help",    "?",  "this list",               cmd_help,    0 },
+    { "ls",      "l",  "files on disk",           c_ls,        0 },
+    { "cat",     "c",  "FILE  print a file",      cmd_cat,     SH_EACH },
+    { "run",     "r",  "FILE  start a program",   cmd_run,     SH_EACH },
+    { "ps",      "p",  "programs and cores",      c_ps,        0 },
+    { "kill",    "k",  "PID,*  stop programs",    cmd_kill,    SH_EACH },
+    { "mem",     "m",  "memory use",              c_mem,       0 },
+    { "cpus",    "cp", "cores, Hail Mary plan",   c_cpus,      0 },
+    { "locks",   "lk", "lock and cache counters", c_locks,     0 },
+    { "uptime",  "u",  "time since boot",         c_uptime,    0 },
+    { "echo",    "e",  "TEXT  print text",        c_echo,      0 },
+    { "serial",  "se", "on/off  copy to serial", c_serial,   0 },
+    { "ver",     "v",  "version",                 c_ver,       0 },
+    { "clear",   "cl", "clear the screen",        c_clear,     0 },
+    { "alias",   "al", "N=LINE  name a line",     cmd_alias,   0 },
+    { "history", "h",  "recent lines",            cmd_history, 0 },
+};
+#define SH_NCMDS ((int)(sizeof(sh_cmds) / sizeof(sh_cmds[0])))
+
+static int cmd_help(const char* arg) {
+    (void)arg;
+    terminal_puts("Short name, full name or any unique start.\n");
+    terminal_puts("Chain: a;b  a&&b   repeat: cmd*3   list: k 3-5,7\n");
+    terminal_puts("Last line: !!  last 'r..' line: !r\n");
+    for (int i = 0; i < SH_NCMDS; i++) {
+        int n = 0;
+        terminal_puts(" "); terminal_puts(sh_cmds[i].abbr);
+        for (const char* p = sh_cmds[i].abbr; *p; p++) n++;
+        while (n++ < 3) terminal_putc(' ');
+        terminal_puts(sh_cmds[i].name);
+        n = 0;
+        for (const char* p = sh_cmds[i].name; *p; p++) n++;
+        while (n++ < 8) terminal_putc(' ');
+        terminal_puts(sh_cmds[i].help);
+        terminal_putc('\n');
+    }
+    return 1;
+}
+
+static int starts_with(const char* s, const char* pre) {
+    while (*pre) if (*s++ != *pre++) return 0;
+    return 1;
+}
+
+static int str_len(const char* s) { int n = 0; while (s[n]) n++; return n; }
+
+static void str_copy(char* dst, const char* src, int max) {
+    int i = 0;
+    while (src[i] && i < max - 1) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+// Full name or short name first, then the one command whose name starts so
+static const sh_cmd_t* sh_find(const char* word, int quiet) {
+    for (int i = 0; i < SH_NCMDS; i++)
+        if (str_eq(word, sh_cmds[i].name) || str_eq(word, sh_cmds[i].abbr)) return &sh_cmds[i];
+    const sh_cmd_t* hit = NULL;
+    int hits = 0;
+    for (int i = 0; i < SH_NCMDS; i++)
+        if (starts_with(sh_cmds[i].name, word)) { hit = &sh_cmds[i]; hits++; }
+    if (hits == 1) return hit;
+    if (hits > 1 && !quiet) {
+        terminal_puts("Which one? ");
+        for (int i = 0; i < SH_NCMDS; i++)
+            if (starts_with(sh_cmds[i].name, word)) { terminal_puts(sh_cmds[i].name); terminal_putc(' '); }
+        terminal_putc('\n');
+    }
+    return NULL;
+}
+
+// --- Aliases and history ---
+#define SH_ALIASES 16
+#define SH_ALIAS_NAME 8
+#define SH_HISTORY 16
+
+static char sh_alias_name[SH_ALIASES][SH_ALIAS_NAME];
+static char sh_alias_body[SH_ALIASES][TERM_INPUT_MAX + 1];
+static char sh_hist[SH_HISTORY][TERM_INPUT_MAX + 1];
+static int sh_hist_n = 0;   // lines ever kept; the newest is (n - 1) % SH_HISTORY
+
+static int cmd_alias(const char* arg) {
+    if (!arg || !*arg) {
+        int any = 0;
+        for (int i = 0; i < SH_ALIASES; i++) {
+            if (!sh_alias_name[i][0]) continue;
+            terminal_puts(" "); terminal_puts(sh_alias_name[i]); terminal_puts(" = ");
+            terminal_puts(sh_alias_body[i]); terminal_putc('\n');
+            any = 1;
+        }
+        if (!any) terminal_puts("No aliases. Example: al t=r storm*2;p\n");
+        return 1;
+    }
+    if (arg[0] == '-') {
+        for (int i = 0; i < SH_ALIASES; i++)
+            if (sh_alias_name[i][0] && str_eq(sh_alias_name[i], arg + 1)) { sh_alias_name[i][0] = 0; return 1; }
+        terminal_puts("No such alias.\n");
+        return 0;
+    }
+    char name[SH_ALIAS_NAME];
+    int n = 0;
+    while (arg[n] && arg[n] != '=' && arg[n] != ' ' && n < SH_ALIAS_NAME - 1) { name[n] = arg[n]; n++; }
+    name[n] = 0;
+    const char* body = arg + n;
+    while (*body == ' ') body++;
+    if (*body != '=' || n == 0) { terminal_puts("Usage: al NAME=LINE\n"); return 0; }
+    body++;
+    while (*body == ' ') body++;
+    int slot = -1;
+    for (int i = 0; i < SH_ALIASES; i++) if (sh_alias_name[i][0] && str_eq(sh_alias_name[i], name)) slot = i;
+    for (int i = 0; i < SH_ALIASES && slot < 0; i++) if (!sh_alias_name[i][0]) slot = i;
+    if (slot < 0) { terminal_puts("Alias table full.\n"); return 0; }
+    str_copy(sh_alias_name[slot], name, SH_ALIAS_NAME);
+    str_copy(sh_alias_body[slot], body, TERM_INPUT_MAX + 1);
+    return 1;
+}
+
+static const char* sh_alias_find(const char* word) {
+    for (int i = 0; i < SH_ALIASES; i++)
+        if (sh_alias_name[i][0] && str_eq(sh_alias_name[i], word)) return sh_alias_body[i];
+    return NULL;
+}
+
+static int cmd_history(const char* arg) {
+    (void)arg;
+    int first = sh_hist_n > SH_HISTORY ? sh_hist_n - SH_HISTORY : 0;
+    for (int i = first; i < sh_hist_n; i++) {
+        terminal_putpad((uint64_t)(i + 1), 3); terminal_puts("  ");
+        terminal_puts(sh_hist[i % SH_HISTORY]); terminal_putc('\n');
+    }
+    return 1;
+}
+
+static void sh_remember(const char* line) {
+    if (!line[0]) return;
+    if (sh_hist_n && str_eq(sh_hist[(sh_hist_n - 1) % SH_HISTORY], line)) return;
+    str_copy(sh_hist[sh_hist_n % SH_HISTORY], line, TERM_INPUT_MAX + 1);
+    sh_hist_n++;
+}
+
+// "!!" -> last line, "!r" -> last line starting with "r". NULL if none.
+static const char* sh_recall(const char* bang) {
+    int first = sh_hist_n > SH_HISTORY ? sh_hist_n - SH_HISTORY : 0;
+    for (int i = sh_hist_n - 1; i >= first; i--) {
+        const char* h = sh_hist[i % SH_HISTORY];
+        if (bang[1] == '!' || starts_with(h, bang + 1)) return h;
+    }
+    return NULL;
+}
+
+// --- Running one line ---
+static int sh_line(char* line, int depth);
+
+// One item of a list argument: "7", or a range "3-5" / "3..5" run item by item
+static int sh_each_item(const sh_cmd_t* c, char* item) {
+    char* dash = item;
+    while (*dash && *dash != '-' && *dash != '.') dash++;
+    if (*dash && dash != item && item[0] >= '0' && item[0] <= '9') {
+        char* hi = dash + 1;
+        if (*dash == '.' && *hi == '.') hi++;
+        if (*hi >= '0' && *hi <= '9') {
+            uint64_t a = 0, b = 0;
+            for (char* p = item; p < dash; p++) a = a * 10 + (uint64_t)(*p - '0');
+            for (char* p = hi; *p >= '0' && *p <= '9'; p++) b = b * 10 + (uint64_t)(*p - '0');
+            if (b < a || b - a > 64) { terminal_puts("Range too big.\n"); return 0; }
+            int ok = 1;
+            for (uint64_t v = a; v <= b; v++) {
+                char num[24];
+                int n = 0, k = 0;
+                char tmp[24];
+                uint64_t x = v;
+                if (x == 0) tmp[k++] = '0';
+                while (x) { tmp[k++] = (char)('0' + x % 10); x /= 10; }
+                while (k) num[n++] = tmp[--k];
+                num[n] = 0;
+                ok &= c->fn(num);
+            }
+            return ok;
+        }
+    }
+    return c->fn(item);
+}
+
+// One command, with its argument and an optional *N repeat at the end
+static int sh_simple(char* cmd, int depth) {
+    while (*cmd == ' ') cmd++;
+    int len = str_len(cmd);
+    while (len > 0 && cmd[len - 1] == ' ') cmd[--len] = 0;
+    if (!len) return 1;
+
+    // trailing *N: repeat the whole command N times
+    int repeat = 1;
+    {
+        int i = len - 1;
+        while (i > 0 && cmd[i] >= '0' && cmd[i] <= '9') i--;
+        if (i > 0 && i < len - 1 && cmd[i] == '*') {
+            repeat = 0;
+            for (int k = i + 1; k < len; k++) repeat = repeat * 10 + (cmd[k] - '0');
+            cmd[i] = 0;
+            if (repeat < 1) repeat = 1;
+            if (repeat > 64) { terminal_puts("At most *64.\n"); return 0; }
+        }
+    }
+
+    char* arg = cmd;
+    while (*arg && *arg != ' ') arg++;
+    if (*arg) { *arg++ = 0; while (*arg == ' ') arg++; }
+
+    const char* body = sh_alias_find(cmd);
+    if (body) {
+        if (depth >= 4) { terminal_puts("Aliases nest too deep.\n"); return 0; }
+        int ok = 1;
+        for (int r = 0; r < repeat; r++) {
+            char buf[TERM_INPUT_MAX * 2 + 2];
+            str_copy(buf, body, sizeof buf);
+            if (*arg) {
+                int n = str_len(buf);
+                if (n < (int)sizeof buf - 2) { buf[n++] = ' '; buf[n] = 0; }
+                str_copy(buf + n, arg, (int)sizeof buf - n);
+            }
+            ok &= sh_line(buf, depth + 1);
+        }
+        return ok;
+    }
+
+    const sh_cmd_t* c = sh_find(cmd, 0);
+    if (!c) {
+        if (!sh_find(cmd, 1)) {
+            // sh_find printed choices for an ambiguous start; otherwise say so
+            int ambiguous = 0;
+            for (int i = 0; i < SH_NCMDS; i++) if (starts_with(sh_cmds[i].name, cmd)) ambiguous = 1;
+            if (!ambiguous) { terminal_puts("Unknown command: "); terminal_puts(cmd); terminal_puts("  (? for help)\n"); }
+        }
+        return 0;
+    }
+
+    int ok = 1;
+    for (int r = 0; r < repeat; r++) {
+        if (!(c->flags & SH_EACH) || !*arg) { ok &= c->fn(arg); continue; }
+        // a,b,c  or  a b c
+        char items[TERM_INPUT_MAX + 1];
+        str_copy(items, arg, sizeof items);
+        char* p = items;
+        while (*p) {
+            while (*p == ',' || *p == ' ') p++;
+            if (!*p) break;
+            char* item = p;
+            while (*p && *p != ',' && *p != ' ') p++;
+            if (*p) *p++ = 0;
+            ok &= sh_each_item(c, item);
+        }
+    }
+    return ok;
+}
+
+// A whole line: commands joined by ; (always go on) or && (go on if it worked)
+static int sh_line(char* line, int depth) {
+    int ok = 1, skip = 0;
+    char* p = line;
+    while (*p) {
+        char* start = p;
+        int join = 0;   // 1 = ';'  2 = '&&'
+        while (*p) {
+            if (*p == ';') { join = 1; break; }
+            if (*p == '&' && p[1] == '&') { join = 2; break; }
+            p++;
+        }
+        char saved = *p;
+        *p = 0;
+        if (!skip) ok = sh_simple(start, depth);
+        else skip = 0;
+        if (!saved) break;
+        p += (join == 2) ? 2 : 1;
+        if (join == 2 && !ok) skip = 1;
+    }
+    return ok;
 }
 
 static void terminal_execute(char* line) {
     while (*line == ' ') line++;
-    char* arg = line;
-    while (*arg && *arg != ' ') arg++;
-    if (*arg) { *arg++ = 0; while (*arg == ' ') arg++; }
-
-    if (line[0] == 0) {
-        return;
-    } else if (str_eq(line, "help")) {
-        cmd_help();
-    } else if (str_eq(line, "clear")) {
-        memset(term_buf, 0, sizeof(term_buf));
-        term_row = 0;
-        term_col = 0;
-    } else if (str_eq(line, "ls") || str_eq(line, "dir")) {
-        cmd_ls();
-    } else if (str_eq(line, "cat")) {
-        cmd_cat(arg);
-    } else if (str_eq(line, "run")) {
-        cmd_run(arg);
-    } else if (str_eq(line, "ps")) {
-        cmd_ps();
-    } else if (str_eq(line, "kill")) {
-        cmd_kill(arg);
-    } else if (str_eq(line, "mem")) {
-        cmd_mem();
-    } else if (str_eq(line, "cpus")) {
-        cmd_cpus();
-    } else if (str_eq(line, "locks")) {
-        cmd_locks(arg);
-    } else if (str_eq(line, "uptime")) {
-        uint64_t ms = sched_now_ms();
-        terminal_puts("Uptime: "); terminal_putnum(ms / 1000); terminal_putc('.');
-        terminal_putc((char)('0' + ms / 100 % 10)); terminal_putc((char)('0' + ms / 10 % 10));
-        terminal_putc((char)('0' + ms % 10));
-        terminal_puts(" s ("); terminal_putnum(timer_ticks); terminal_puts(" PIT ticks)\n");
-        write_serial("[Term] uptime ms "); write_serial_hex(ms);
-        write_serial(" ticks "); write_serial_hex(timer_ticks); write_serial("\n");
-    } else if (str_eq(line, "echo")) {
-        terminal_puts(arg); terminal_putc('\n');
-    } else if (str_eq(line, "serial")) {
-        if (str_eq(arg, "on")) syscall_serial_echo = 1;
-        else if (str_eq(arg, "off")) syscall_serial_echo = 0;
-        terminal_puts("Program output to serial: ");
-        terminal_puts(syscall_serial_echo ? "on\n" : "off\n");
-    } else if (str_eq(line, "ver")) {
-        terminal_puts("Proxima OS V2 (x86-64, UEFI)\n");
+    if (!line[0]) return;
+    char buf[TERM_INPUT_MAX + 1];
+    if (line[0] == '!' && line[1]) {
+        const char* h = sh_recall(line);
+        if (!h) { terminal_puts("Nothing to repeat.\n"); return; }
+        str_copy(buf, h, sizeof buf);
+        terminal_puts("> "); terminal_puts(buf); terminal_putc('\n');
     } else {
-        terminal_puts("Unknown command: "); terminal_puts(line);
-        terminal_puts("\nType 'help' for a list.\n");
+        str_copy(buf, line, sizeof buf);
     }
+    sh_remember(buf);
+    char work[TERM_INPUT_MAX + 1];
+    str_copy(work, buf, sizeof work);
+    sh_line(work, 0);
+}
+
+// Tab: finish the command word when only one command starts that way
+static void terminal_complete(void) {
+    int i = 0;
+    while (i < term_input_len && term_input[i] != ' ' && term_input[i] != ';') i++;
+    if (i != term_input_len || i == 0) return;   // only the first word, at the end
+    term_input[term_input_len] = 0;
+    const sh_cmd_t* hit = NULL;
+    int hits = 0;
+    for (int k = 0; k < SH_NCMDS; k++)
+        if (starts_with(sh_cmds[k].name, term_input)) { hit = &sh_cmds[k]; hits++; }
+    if (hits != 1) return;
+    for (const char* p = hit->name + term_input_len; *p && term_input_len < TERM_INPUT_MAX; p++) {
+        term_input[term_input_len++] = *p;
+        terminal_putc(*p);
+    }
+    if (term_input_len < TERM_INPUT_MAX) { term_input[term_input_len++] = ' '; terminal_putc(' '); }
 }
 
 // Called by the keyboard driver for every typed character
@@ -416,6 +731,8 @@ void terminal_on_char(char c) {
         terminal_execute(term_input);
         term_input_len = 0;
         terminal_prompt();
+    } else if (c == '\t') {
+        terminal_complete();
     } else if (c == '\b') {
         if (term_input_len > 0) {
             term_input_len--;
@@ -433,7 +750,7 @@ void terminal_init(void) {
     term_row = 0;
     term_col = 0;
     term_input_len = 0;
-    terminal_puts("Proxima OS V2 terminal. Type 'help'.\n");
+    terminal_puts("Proxima OS V2 terminal. Type ? for commands.\n");
     terminal_prompt();
 }
 
