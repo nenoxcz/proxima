@@ -187,6 +187,10 @@ def main():
         bench_data = f.read()
     with open("storm.elf", "rb") as f:
         storm_data = f.read()
+    with open("perm.elf", "rb") as f:
+        perm_data = f.read()
+    with open("udp.elf", "rb") as f:
+        udp_data = f.read()
         
     def allocate_file(data):
         nonlocal next_cluster
@@ -226,6 +230,8 @@ def main():
     nap_cluster, nap_size = allocate_file(nap_data)
     bench_cluster, bench_size = allocate_file(bench_data)
     storm_cluster, storm_size = allocate_file(storm_data)
+    perm_cluster, perm_size = allocate_file(perm_data)
+    udp_cluster, udp_size = allocate_file(udp_data)
     
     # Create BOOT directory data (Cluster next_cluster)
     boot_dir_cluster = next_cluster
@@ -251,14 +257,17 @@ def main():
     # Create Root Directory data (Cluster 2)
     root_dir_data = bytearray(512)
     root_dir_data[0:32] = make_dir_entry("EFI", "", 0x10, efi_dir_cluster, 0)
-    root_dir_data[32:64] = make_dir_entry("KERNEL", "ELF", 0x00, kernel_cluster, kernel_size)
-    root_dir_data[64:96] = make_dir_entry("LIMINE", "CON", 0x00, conf_cluster, conf_size)
+    # The kernel is read-only and a system file: only admin may read or change it
+    root_dir_data[32:64] = make_dir_entry("KERNEL", "ELF", 0x05, kernel_cluster, kernel_size)
+    root_dir_data[64:96] = make_dir_entry("LIMINE", "CON", 0x01, conf_cluster, conf_size)
     root_dir_data[96:128] = make_dir_entry("LIMINE", "CFG", 0x00, cfg_cluster, cfg_size)
     root_dir_data[128:160] = make_dir_entry("HELLO", "ELF", 0x00, hello_cluster, hello_size)
     root_dir_data[160:192] = make_dir_entry("SPIN", "ELF", 0x00, spin_cluster, spin_size)
     root_dir_data[192:224] = make_dir_entry("NAP", "ELF", 0x00, nap_cluster, nap_size)
     root_dir_data[224:256] = make_dir_entry("BENCH", "ELF", 0x00, bench_cluster, bench_size)
     root_dir_data[256:288] = make_dir_entry("STORM", "ELF", 0x00, storm_cluster, storm_size)
+    root_dir_data[288:320] = make_dir_entry("PERM", "ELF", 0x00, perm_cluster, perm_size)
+    root_dir_data[320:352] = make_dir_entry("UDP", "ELF", 0x00, udp_cluster, udp_size)
     
     root_dir_offset = (start_lba + 2032) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data

@@ -14,6 +14,56 @@ uint32_t pci_read_config(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset
     return inl(0xCFC);
 }
 
+void pci_write_config(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t v) {
+    uint32_t address = ((uint32_t)bus << 16) | ((uint32_t)slot << 11) |
+                       ((uint32_t)func << 8) | (offset & 0xFC) | 0x80000000;
+    outl(0xCF8, address);
+    outl(0xCFC, v);
+}
+
+// Call cb for every function on every bus. cb returns 1 to stop.
+int pci_for_each(int (*cb)(const struct pci_device* d, void* ctx), void* ctx) {
+    int n = 0;
+    for (int bus = 0; bus < 256; bus++) {
+        for (int slot = 0; slot < 32; slot++) {
+            for (int func = 0; func < 8; func++) {
+                uint32_t reg0 = pci_read_config(bus, slot, func, 0x00);
+                if ((reg0 & 0xFFFF) == 0xFFFF) {
+                    if (func == 0) break;
+                    continue;
+                }
+                uint32_t reg8 = pci_read_config(bus, slot, func, 0x08);
+                struct pci_device d = {
+                    .bus = (uint8_t)bus, .slot = (uint8_t)slot, .func = (uint8_t)func,
+                    .vendor = (uint16_t)reg0, .device = (uint16_t)(reg0 >> 16),
+                    .class_code = (uint8_t)(reg8 >> 24), .subclass = (uint8_t)(reg8 >> 16),
+                    .prog_if = (uint8_t)(reg8 >> 8),
+                    .bar5 = pci_read_config(bus, slot, func, 0x24),
+                };
+                n++;
+                if (cb(&d, ctx)) return n;
+                // A single-function device answers on func 0 only
+                if (func == 0 && !(pci_read_config(bus, slot, 0, 0x0C) & 0x00800000)) break;
+            }
+        }
+    }
+    return n;
+}
+
+// A short name for the common device classes, for `lspci`
+const char* pci_class_name(uint8_t cls, uint8_t sub) {
+    switch (cls) {
+    case 0x01: return sub == 0x06 ? "SATA (AHCI)" : sub == 0x01 ? "IDE" : "Storage";
+    case 0x02: return sub == 0x00 ? "Ethernet" : "Network";
+    case 0x03: return "Display";
+    case 0x04: return "Multimedia";
+    case 0x06: return sub == 0x00 ? "Host bridge" : sub == 0x01 ? "ISA bridge" :
+                      sub == 0x04 ? "PCI bridge" : "Bridge";
+    case 0x0C: return sub == 0x03 ? "USB" : sub == 0x05 ? "SMBus" : "Serial bus";
+    default: return "Other";
+    }
+}
+
 struct pci_device ahci_dev;
 int ahci_found = 0;
 

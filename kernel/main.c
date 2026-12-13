@@ -9,6 +9,8 @@
 #include "gdt.h"
 #include "idt.h"
 #include "pci.h"
+#include "e1000.h"
+#include "net.h"
 #include "ahci.h"
 #include "fat32.h"
 #include "mouse.h"
@@ -209,6 +211,10 @@ void kmain(void) {
             printk("[Kernel] FAT32 init failed!\n");
         }
     }
+
+    // Network card and the network stack (DHCP starts here, answers come
+    // in on core 0's timer)
+    if (e1000_init()) net_init();
 
     // Initialize PS/2 Mouse auxiliary device
     mouse_init();

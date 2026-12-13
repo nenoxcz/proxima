@@ -2,8 +2,9 @@
 //
 // Insert-only, like the sector cache: the first core to want a file claims
 // a slot with a compare-and-swap, reads the file into whole pages and
-// publishes it. Readers take no lock. Pages are never freed, because files
-// never change; the cache stops taking files at FC_MAX_PAGES.
+// publishes it. Readers take no lock. A write never changes a file's
+// clusters (it writes new ones, see fat32.c), so a cached file never goes
+// out of date; the cache stops taking files at FC_MAX_PAGES.
 #include <stdint.h>
 #include <stddef.h>
 #include "fcache.h"
@@ -49,6 +50,9 @@ static fcache_file_t* build(uint32_t cluster, uint32_t size) {
 
 const fcache_file_t* fcache_get(uint32_t cluster, uint32_t size) {
     if (size == 0) return &fc_empty;
+    // A cluster that was freed and may hold another file now: never trust
+    // a cached copy under its number (the caller reads the disk itself)
+    if (fat32_cluster_stale(cluster)) return NULL;
     uint64_t key = ((uint64_t)size << 32) | cluster;
     uint32_t i = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 58) & (FC_SLOTS - 1);
     for (int probe = 0; probe < FC_SLOTS; probe++, i = (i + 1) & (FC_SLOTS - 1)) {

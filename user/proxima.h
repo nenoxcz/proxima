@@ -40,6 +40,39 @@ static inline const unsigned char* px_map_file(long fd) { return (const unsigned
 typedef struct { unsigned long nr, a, b, c, ret; } px_batch_t;
 static inline long px_batch(px_batch_t* e, long n) { return px_syscall3(12, (long)e, n, 0); }
 
+// Files for writing: nothing reaches the disk until px_close (or exit)
+static inline long px_create(const char* path, long append) { return px_syscall3(13, (long)path, append, 0); }
+static inline long px_fwrite(long fd, const void* buf, long n) { return px_syscall3(14, fd, (long)buf, n); }
+static inline long px_unlink(const char* path) { return px_syscall1(15, (long)path); }
+
+// Permissions: who am I, and give abilities up for good
+#define PX_CAP_READ  0x01
+#define PX_CAP_WRITE 0x02
+#define PX_CAP_SPAWN 0x04
+#define PX_CAP_NET   0x08
+#define PX_CAP_KILL  0x10
+#define PX_CAP_ADMIN 0x20
+#define PX_EPERM     (-13)
+static inline long px_whoami(void) { return px_syscall1(16, 0); }   // uid | caps << 32
+static inline long px_dropcap(long caps) { return px_syscall1(17, caps); }
+
+// Network (addresses in host order: 10.0.2.2 is 0x0A000202)
+static inline long px_ping(unsigned long ip, long timeout_ms) { return px_syscall3(20, (long)ip, timeout_ms, 0); }
+static inline long px_udp_send(unsigned long ip, unsigned dport, unsigned sport, const void* buf, long n) {
+    return px_syscall3(18, (long)(ip | ((unsigned long)dport << 32) | ((unsigned long)sport << 48)), (long)buf, n);
+}
+// One datagram for port, or a negative number after timeout_ms; *from gets
+// the sender (ip | port << 32)
+static inline long px_udp_recv(unsigned port, void* buf, long max, long timeout_ms, unsigned long* from) {
+    long ret;
+    register long r8 __asm__("r8");
+    __asm__ volatile("syscall" : "=a"(ret), "=r"(r8)
+                     : "a"(19L), "D"((long)port), "S"((long)buf), "d"(max | (timeout_ms << 32))
+                     : "rcx", "r11", "memory");
+    if (from) *from = (unsigned long)r8;
+    return ret;
+}
+
 // Append a number to buf at *pos
 static inline void px_putnum(char* buf, int* pos, unsigned long v) {
     char tmp[24];

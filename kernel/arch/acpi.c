@@ -84,6 +84,64 @@ static struct sdt_header* find_table(const struct rsdp* rsdp, const char* sig) {
     return NULL;
 }
 
+// --- Power off (ACPI S5) ---
+// The FADT says where the PM1a control port is; the DSDT's \_S5 package
+// says what to write there. Found once at boot, used by `off`.
+static uint16_t pm1a_cnt, pm1b_cnt;
+static uint16_t slp_typa, slp_typb;
+static int s5_ok;
+
+static void find_s5(const struct rsdp* rsdp) {
+    uint8_t* fadt = (uint8_t*)find_table(rsdp, "FACP");
+    if (!fadt) return;
+    uint32_t flen = ((struct sdt_header*)fadt)->length;
+    pm1a_cnt = (uint16_t)*(uint32_t*)(fadt + 64);
+    pm1b_cnt = (uint16_t)*(uint32_t*)(fadt + 68);
+    uint64_t dsdt_phys = *(uint32_t*)(fadt + 40);
+    if (flen >= 148 && *(uint64_t*)(fadt + 140)) dsdt_phys = *(uint64_t*)(fadt + 140);
+    if (!dsdt_phys) return;
+    uint8_t* d = (uint8_t*)phys_to_virt(dsdt_phys);
+    uint32_t len = ((struct sdt_header*)d)->length;
+    for (uint32_t i = sizeof(struct sdt_header); i + 12 < len; i++) {
+        if (d[i] != '_' || d[i + 1] != 'S' || d[i + 2] != '5' || d[i + 3] != '_') continue;
+        // NameOp "_S5_" PackageOp PkgLength NumElements value value ...
+        uint32_t k = i + 4;
+        if (d[k] != 0x12) continue;
+        k++;
+        k += (uint32_t)((d[k] >> 6) & 3) + 1;     // skip the package length
+        k++;                                      // element count
+        uint16_t v[2];
+        for (int e = 0; e < 2; e++) {
+            if (d[k] == 0x0A) { v[e] = d[k + 1]; k += 2; }   // BytePrefix
+            else if (d[k] == 0x00 || d[k] == 0x01) { v[e] = d[k]; k++; }  // Zero / One
+            else { v[e] = d[k]; k++; }
+        }
+        slp_typa = (uint16_t)(v[0] << 10);
+        slp_typb = (uint16_t)(v[1] << 10);
+        s5_ok = pm1a_cnt != 0;
+        return;
+    }
+}
+
+void acpi_poweroff(void) {
+    __asm__ volatile("cli");
+    if (s5_ok) {
+        __asm__ volatile("outw %0, %1" : : "a"((uint16_t)(slp_typa | 0x2000)), "Nd"(pm1a_cnt));
+        if (pm1b_cnt)
+            __asm__ volatile("outw %0, %1" : : "a"((uint16_t)(slp_typb | 0x2000)), "Nd"(pm1b_cnt));
+    }
+    // QEMU's fixed ports, in case the tables said nothing useful
+    __asm__ volatile("outw %0, %1" : : "a"((uint16_t)0x2000), "Nd"((uint16_t)0x604));
+    __asm__ volatile("outw %0, %1" : : "a"((uint16_t)0x2000), "Nd"((uint16_t)0xB004));
+}
+
+void acpi_reboot(void) {
+    __asm__ volatile("cli");
+    __asm__ volatile("outb %0, %1" : : "a"((uint8_t)0x06), "Nd"((uint16_t)0xCF9));   // reset control
+    for (int i = 0; i < 100000; i++) __asm__ volatile("pause");
+    __asm__ volatile("outb %0, %1" : : "a"((uint8_t)0xFE), "Nd"((uint16_t)0x64));    // keyboard controller
+}
+
 int acpi_init(uint64_t rsdp_phys) {
     memset(&acpi_madt, 0, sizeof(acpi_madt));
     if (rsdp_phys == 0 || rsdp_phys >= 0x100000000ULL) {
@@ -95,6 +153,9 @@ int acpi_init(uint64_t rsdp_phys) {
         write_serial("[ACPI] RSDP signature or checksum bad\n");
         return 0;
     }
+
+    find_s5(rsdp);
+    write_serial(s5_ok ? "[ACPI] Power off: S5 found\n" : "[ACPI] Power off: no S5\n");
 
     struct madt* madt = (struct madt*)find_table(rsdp, "APIC");
     if (!madt) {

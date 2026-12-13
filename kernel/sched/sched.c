@@ -226,6 +226,8 @@ void sched_init_process(process_t* p, const char* name) {
     p->cpu = -1;
     int i = 0;
     while (name && name[i] && i < 12) { p->name[i] = name[i]; i++; }
+    p->uid = 0;
+    p->caps = CAP_ALL;
     // Default x87/SSE state: x87 control word 0x37F, MXCSR 0x1F80
     *(uint16_t*)&p->fpu[0] = 0x037F;
     *(uint32_t*)&p->fpu[24] = 0x1F80;
@@ -317,7 +319,10 @@ static void reap_dead(void) {
             } else {
                 *link = p->all_next;
                 for (int i = 0; i < MAX_FD; i++) {
-                    if (p->fds[i].is_open) kfree(p->fds[i].data);
+                    if (p->fds[i].is_open) {
+                        kfree(p->fds[i].data);
+                        kfree(p->fds[i].wbuf);   // killed before it closed: dropped
+                    }
                 }
                 if (p->cr3) free_user_space(p->cr3);
                 if (p->kernel_stack) kfree(p->kernel_stack);
@@ -661,6 +666,19 @@ int sched_kill(int pid) {
     return found;
 }
 
+int sched_owner(int pid, uint32_t* uid) {
+    int found = 0;
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    for (process_t* p = all_procs; p; p = p->all_next) {
+        if (p->id != pid || p->state == TASK_DEAD) continue;
+        *uid = p->uid;
+        found = 1;
+        break;
+    }
+    spin_unlock_irqrestore(&proc_lock, fl);
+    return found;
+}
+
 int sched_snapshot(sched_info_t* out, int max) {
     int n = 0;
     uint64_t fl = spin_lock_irqsave(&proc_lock);
@@ -675,6 +693,8 @@ int sched_snapshot(sched_info_t* out, int max) {
         out[n].mask = p->mask;
         out[n].dedicated = p->dedicated;
         out[n].run_ms = run_estimate(p, now) / tsc_ms();
+        out[n].uid = p->uid;
+        out[n].caps = p->caps;
         memcpy(out[n].name, p->name, sizeof(p->name));
         n++;
     }

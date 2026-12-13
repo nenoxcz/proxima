@@ -12,6 +12,7 @@
 #include "terminal.h"
 #include "smp.h"
 #include "fcache.h"
+#include "net.h"
 
 
 // --- Rabbit Gate --------------------------------------------------------
@@ -198,6 +199,7 @@ static void sys_write(struct regs* r) {
 
 static void sys_exit(struct regs* r) {
     (void)r;
+    syscall_close_all(current_process);   // files being written are saved
     sched_exit();
 }
 
@@ -247,8 +249,15 @@ static void sys_open(struct regs* r) {
 
     uint32_t cluster = 0;
     uint32_t size = 0;
-    if (!fat32_find_file(name, ext, &cluster, &size)) {
-        r->rax = (uint64_t)-1;
+    uint8_t attr = 0;
+    if (!fat32_stat(name, ext, &cluster, &size, &attr)) {
+        r->rax = (uint64_t)-PX_ENOENT;
+        return;
+    }
+    // System files are for programs that can administer the machine
+    if ((attr & FAT_ATTR_SYS) && !(current_process->caps & CAP_ADMIN)) {
+        current_process->denied++;
+        r->rax = (uint64_t)-PX_EPERM;
         return;
     }
 
@@ -270,6 +279,7 @@ static void sys_open(struct regs* r) {
     current_process->fds[fd].is_open = 1;
     current_process->fds[fd].data = NULL;
     current_process->fds[fd].fc = NULL;
+    current_process->fds[fd].writing = 0;
     r->rax = (uint64_t)fd;
 }
 
@@ -321,17 +331,133 @@ static void sys_read(struct regs* r) {
     r->rax = to_read;
 }
 
+static long fs_error(int rc) {
+    switch (rc) {
+    case FSE_OK: return 0;
+    case FSE_PERM: return -PX_EPERM;
+    case FSE_NOENT: return -PX_ENOENT;
+    case FSE_SPACE: return -PX_ENOSPC;
+    case FSE_NAME: return -PX_EINVAL;
+    default: return -PX_EIO;
+    }
+}
+
+// Close one descriptor; a file opened for writing goes to the disk now
+static long close_fd(process_t* p, int fd) {
+    file_t* f = &p->fds[fd];
+    long ret = 0;
+    if (f->writing) {
+        uint32_t fl = (f->append ? FSW_APPEND : 0) | ((p->caps & CAP_ADMIN) ? FSW_ROOT : 0);
+        ret = fs_error(fat32_write_file(f->wname, f->wext, f->wbuf, f->wlen, fl));
+        if (ret == -PX_EPERM) p->denied++;
+        kfree(f->wbuf);
+        f->wbuf = NULL;
+        f->writing = 0;
+    }
+    f->is_open = 0;
+    kfree(f->data);
+    f->data = NULL;
+    f->fc = NULL;
+    return ret;
+}
+
+void syscall_close_all(process_t* p) {
+    for (int i = 0; i < MAX_FD; i++)
+        if (p->fds[i].is_open) close_fd(p, i);
+}
+
 static void sys_close(struct regs* r) {
     int fd = (int)r->rdi;
     if (!current_process || fd < 0 || fd >= MAX_FD || !current_process->fds[fd].is_open) {
         r->rax = (uint64_t)-1;
         return;
     }
-    current_process->fds[fd].is_open = 0;
-    kfree(current_process->fds[fd].data);
-    current_process->fds[fd].data = NULL;
-    current_process->fds[fd].fc = NULL;
-    r->rax = 0;
+    r->rax = (uint64_t)close_fd(current_process, fd);
+}
+
+// Open a file for writing. Nothing reaches the disk until close: then the
+// whole file is written to new clusters and swapped in (fat32.c)
+static void sys_create(struct regs* r) {
+    process_t* p = current_process;
+    char buf[64], name[9], ext[4];
+    if (copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0 ||
+        !fat32_split_name(buf, name, ext)) {
+        r->rax = (uint64_t)-PX_EINVAL;
+        return;
+    }
+    // Refuse early when the file is protected, so the program learns at
+    // open and not at close
+    uint32_t c, sz;
+    uint8_t attr;
+    if (fat32_stat(name, ext, &c, &sz, &attr) && (attr & (FAT_ATTR_RO | FAT_ATTR_SYS)) &&
+        !(p->caps & CAP_ADMIN)) {
+        p->denied++;
+        r->rax = (uint64_t)-PX_EPERM;
+        return;
+    }
+    int fd = -1;
+    for (int i = 0; i < MAX_FD; i++) if (!p->fds[i].is_open) { fd = i; break; }
+    if (fd < 0) { r->rax = (uint64_t)-1; return; }
+    file_t* f = &p->fds[fd];
+    memset(f, 0, sizeof *f);
+    f->is_open = 1;
+    f->writing = 1;
+    f->append = r->rsi == 1;
+    memcpy(f->wname, name, sizeof name);
+    memcpy(f->wext, ext, sizeof ext);
+    r->rax = (uint64_t)fd;
+}
+
+static void sys_fwrite(struct regs* r) {
+    process_t* p = current_process;
+    int fd = (int)r->rdi;
+    uint64_t buf = r->rsi, len = r->rdx;
+    if (fd < 0 || fd >= MAX_FD || !p->fds[fd].is_open || !p->fds[fd].writing ||
+        !user_range_ok(buf, len, 0)) {
+        r->rax = (uint64_t)-1;
+        return;
+    }
+    file_t* f = &p->fds[fd];
+    if ((uint64_t)f->wlen + len > FAT32_WRITE_MAX) { r->rax = (uint64_t)-PX_ENOSPC; return; }
+    if (f->wlen + len > f->wcap) {
+        uint32_t cap = f->wcap ? f->wcap : 512;
+        while (cap < f->wlen + len) cap *= 2;
+        uint8_t* nb = (uint8_t*)kmalloc(cap);
+        if (!nb) { r->rax = (uint64_t)-PX_ENOSPC; return; }
+        if (f->wlen) memcpy(nb, f->wbuf, f->wlen);
+        kfree(f->wbuf);
+        f->wbuf = nb;
+        f->wcap = cap;
+    }
+    memcpy(f->wbuf + f->wlen, (const void*)buf, len);
+    f->wlen += (uint32_t)len;
+    r->rax = len;
+}
+
+static void sys_unlink(struct regs* r) {
+    process_t* p = current_process;
+    char buf[64], name[9], ext[4];
+    if (copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0 ||
+        !fat32_split_name(buf, name, ext)) {
+        r->rax = (uint64_t)-PX_EINVAL;
+        return;
+    }
+    long ret = fs_error(fat32_delete(name, ext, (p->caps & CAP_ADMIN) ? FSW_ROOT : 0));
+    if (ret == -PX_EPERM) p->denied++;
+    r->rax = (uint64_t)ret;
+}
+
+static void sys_whoami(struct regs* r) {
+    process_t* p = current_process;
+    r->rax = (uint64_t)p->uid | ((uint64_t)p->caps << 32);
+}
+
+// Give abilities up for good (like OpenBSD's pledge): a program that only
+// needs to compute can drop everything before it reads its input
+static void sys_dropcap(struct regs* r) {
+    process_t* p = current_process;
+    p->caps &= ~(uint32_t)r->rdi;
+    r->rax = p->caps;
 }
 
 // Map an open file into the program, read-only, and return its address.
@@ -383,6 +509,42 @@ static void sys_map_file(struct regs* r) {
     r->rax = at;
 }
 
+// --- Network ---
+// udp_send: rdi = ip | dport << 32 | sport << 48, rsi = buf, rdx = len
+static void sys_udp_send(struct regs* r) {
+    uint64_t a = r->rdi, len = r->rdx;
+    if (len > 1472 || !user_range_ok(r->rsi, len, 0)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    int ok = net_udp_send((uint32_t)a, (uint16_t)(a >> 32), (uint16_t)(a >> 48),
+                          (const void*)r->rsi, (uint32_t)len);
+    r->rax = ok ? len : (uint64_t)-PX_EIO;
+}
+
+// udp_recv: rdi = port, rsi = buf, rdx = max | timeout ms << 32;
+// the length, with the sender's address in r8 (ip | port << 32)
+static void sys_udp_recv(struct regs* r) {
+    uint32_t max = (uint32_t)r->rdx, timeout = (uint32_t)(r->rdx >> 32);
+    if (max > 1472) max = 1472;
+    if (timeout > 60000) timeout = 60000;
+    if (!user_range_ok(r->rsi, max, 1)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    // Received into the kernel first: the program's page is only touched
+    // once the data is there
+    uint8_t tmp[1472];
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    long n = net_udp_recv((uint16_t)r->rdi, tmp, max, timeout, &ip, &port, 1);
+    if (n < 0) { r->rax = (uint64_t)-PX_EIO; return; }
+    memcpy((void*)r->rsi, tmp, (uint64_t)n);
+    r->r8 = (uint64_t)ip | ((uint64_t)port << 32);
+    r->rax = (uint64_t)n;
+}
+
+static void sys_ping(struct regs* r) {
+    uint32_t timeout = (uint32_t)r->rsi;
+    if (timeout == 0 || timeout > 10000) timeout = 1000;
+    long us = net_ping((uint32_t)r->rdi, timeout, 1);
+    r->rax = us < 0 ? (uint64_t)-PX_EIO : (uint64_t)us;
+}
+
 static void sys_batch(struct regs* r);
 
 typedef void (*syscall_fn)(struct regs*);
@@ -400,7 +562,35 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_YIELD]     = sys_yield,
     [SYS_MAP_FILE]  = sys_map_file,
     [SYS_BATCH]     = sys_batch,
+    [SYS_CREATE]    = sys_create,
+    [SYS_FWRITE]    = sys_fwrite,
+    [SYS_UNLINK]    = sys_unlink,
+    [SYS_WHOAMI]    = sys_whoami,
+    [SYS_DROPCAP]   = sys_dropcap,
+    [SYS_UDP_SEND]  = sys_udp_send,
+    [SYS_UDP_RECV]  = sys_udp_recv,
+    [SYS_PING]      = sys_ping,
 };
+
+// Rabbit Gate: the ability each call needs. One AND decides, before the
+// handler runs; calls not listed need nothing.
+static const uint8_t syscall_need[SYS_COUNT] = {
+    [SYS_OPEN]     = CAP_FS_READ,
+    [SYS_CREATE]   = CAP_FS_WRITE,
+    [SYS_UNLINK]   = CAP_FS_WRITE,
+    [SYS_UDP_SEND] = CAP_NET,
+    [SYS_UDP_RECV] = CAP_NET,
+    [SYS_PING]     = CAP_NET,
+};
+uint64_t syscall_denied;   // refusals, all programs, for `locks`
+
+static inline int gate_ok(uint64_t n) {
+    uint32_t need = syscall_need[n];
+    if (!need || !(need & ~current_process->caps)) return 1;
+    current_process->denied++;
+    __atomic_add_fetch(&syscall_denied, 1, __ATOMIC_RELAXED);
+    return 0;
+}
 
 // Batch Hop: run up to BATCH_MAX system calls for one trip into the kernel.
 // Each entry goes through the same table and the same pointer checks as a
@@ -423,7 +613,8 @@ static void sys_batch(struct regs* r) {
         t.rsi = e[i].b;
         t.rdx = e[i].c;
         if (nr < SYS_COUNT && nr != SYS_BATCH && syscall_table[nr]) {
-            syscall_table[nr](&t);
+            if (gate_ok(nr)) syscall_table[nr](&t);
+            else t.rax = (uint64_t)-PX_EPERM;
         } else {
             t.rax = (uint64_t)-1;
         }
@@ -435,7 +626,8 @@ static void sys_batch(struct regs* r) {
 void syscall_handler(struct regs* r) {
     uint64_t n = r->rax;
     if (n < SYS_COUNT && syscall_table[n]) {
-        syscall_table[n](r);
+        if (gate_ok(n)) syscall_table[n](r);
+        else r->rax = (uint64_t)-PX_EPERM;
     } else {
         r->rax = (uint64_t)-1;
     }

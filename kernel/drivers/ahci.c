@@ -209,7 +209,9 @@ void ahci_init() {
 spinlock_t ahci_lock = SPINLOCK_INIT;
 static spinlock_t slot_lock[32];
 
-int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
+// One command on this core's slot: READ DMA EXT or WRITE DMA EXT. buf
+// must be one physically contiguous HHDM buffer of count sectors.
+static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
     if (hba == NULL || count == 0 || count > 8192) return 0;
     int slot = smp_percpu_ready ? this_cpu()->index % ahci_slots : 0;
     uint64_t fl = spin_lock_irqsave(&slot_lock[slot]);
@@ -219,7 +221,7 @@ int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
     uint64_t cl_phys = ((uint64_t)port->clbu << 32) | port->clb;
     HBA_cmd_header_t* cmd_hdr = &((HBA_cmd_header_t*)(cl_phys + HHDM_OFFSET))[slot];
     cmd_hdr->cfl = sizeof(FIS_REG_H2D_t) / sizeof(uint32_t);
-    cmd_hdr->w = 0;
+    cmd_hdr->w = write ? 1 : 0;
     cmd_hdr->prdtl = 1;
     cmd_hdr->prdbc = 0;
 
@@ -236,7 +238,7 @@ int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
     for (size_t i = 0; i < sizeof(FIS_REG_H2D_t); i++) fis_bytes[i] = 0;
     fis->fis_type = 0x27;
     fis->c = 1;
-    fis->command = 0x25;          // READ DMA EXT
+    fis->command = write ? 0x35 : 0x25;   // WRITE / READ DMA EXT
     fis->lba0 = (uint8_t)lba;
     fis->lba1 = (uint8_t)(lba >> 8);
     fis->lba2 = (uint8_t)(lba >> 16);
@@ -253,7 +255,7 @@ int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
     int ok = 1;
     while (port->ci & (1U << slot)) {
         if (port->is & (1U << 30)) {   // task file error
-            write_serial("[AHCI] Disk read error!\n");
+            write_serial(write ? "[AHCI] Disk write error!\n" : "[AHCI] Disk read error!\n");
             port->is = 1U << 30;
             ok = 0;
             break;
@@ -263,5 +265,18 @@ int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
     spin_unlock_irqrestore(&slot_lock[slot], fl);
     return ok;
 }
+
+int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
+    return ahci_rw(lba, count, buf, 0);
+}
+
+uint64_t ahci_writes;   // sectors written, for `locks`
+
+int ahci_write(uint64_t lba, uint32_t count, const uint16_t* buf) {
+    int ok = ahci_rw(lba, count, (uint16_t*)buf, 1);
+    if (ok) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
+    return ok;
+}
+
 
 // --- GPT & FAT32 File System ---

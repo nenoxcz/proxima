@@ -15,6 +15,12 @@
 #include "spinlock.h"
 #include "bcache.h"
 #include "fcache.h"
+#include "rtc.h"
+#include "pci.h"
+#include "net.h"
+#include "e1000.h"
+#include "ahci.h"
+#include "acpi.h"
 
 // --- GUI Terminal with a small built-in shell ---
 #define TERM_COLS 52
@@ -125,6 +131,296 @@ static int parse_83(const char* path, char name[9], char ext[4]) {
     return name[0] != 0;
 }
 
+static int slen(const char* s) { int n = 0; while (s[n]) n++; return n; }
+
+// --- Who is at the terminal: user and abilities -------------------------
+// The terminal session starts as root (uid 0, every ability). `su N` acts
+// as another user, `cap -x` gives an ability up; programs started from the
+// terminal get the session's user and abilities. Only a session whose real
+// user is root can go back with `su 0`.
+static uint32_t sh_uid = 0, sh_caps = CAP_ALL;
+static const uint32_t sh_real_uid = 0;
+
+static const struct { char letter; const char* name; uint32_t cap; } cap_names[] = {
+    { 'r', "read",  CAP_FS_READ }, { 'w', "write", CAP_FS_WRITE },
+    { 's', "spawn", CAP_SPAWN },   { 'n', "net",   CAP_NET },
+    { 'k', "kill",  CAP_KILL },    { 'a', "admin", CAP_ADMIN },
+};
+#define NCAPS 6
+
+static void put_caps(uint32_t caps) {
+    int any = 0;
+    for (int i = 0; i < NCAPS; i++) {
+        if (!(caps & cap_names[i].cap)) continue;
+        if (any) terminal_putc(' ');
+        terminal_puts(cap_names[i].name);
+        any = 1;
+    }
+    if (!any) terminal_puts("none");
+}
+
+static int need(uint32_t cap) {
+    if (sh_caps & cap) return 1;
+    terminal_puts("Not allowed: needs ");
+    put_caps(cap);
+    terminal_puts(" (see id)\n");
+    return 0;
+}
+
+static void put_ip(uint32_t ip) {
+    char s[16];
+    net_format_ip(ip, s);
+    terminal_puts(s);
+}
+
+static void put2(uint32_t v) {
+    terminal_putc((char)('0' + v / 10 % 10));
+    terminal_putc((char)('0' + v % 10));
+}
+
+static int c_id(const char* a) {
+    (void)a;
+    terminal_puts("uid "); terminal_putnum(sh_uid);
+    terminal_puts(sh_uid == 0 ? " (root)" : " (user)");
+    terminal_puts("  can: "); put_caps(sh_caps); terminal_putc('\n');
+    write_serial("[Term] id uid "); write_serial_hex(sh_uid);
+    write_serial(" caps "); write_serial_hex(sh_caps); write_serial("\n");
+    return 1;
+}
+
+static int c_su(const char* a) {
+    if (*a < '0' || *a > '9') { terminal_puts("Usage: su UID\n"); return 0; }
+    uint32_t uid = 0;
+    while (*a >= '0' && *a <= '9') uid = uid * 10 + (uint32_t)(*a++ - '0');
+    if (uid == 0) {
+        if (sh_real_uid != 0) { terminal_puts("Not allowed.\n"); return 0; }
+        sh_uid = 0;
+        sh_caps = CAP_ALL;
+    } else {
+        sh_uid = uid;
+        sh_caps &= CAP_USER;          // a user never has kill or admin
+    }
+    return c_id("");
+}
+
+// cap -nw: give up net and write. cap: show.
+static int c_cap(const char* a) {
+    if (*a == '-') {
+        for (a++; *a && *a != ' '; a++) {
+            int found = 0;
+            for (int i = 0; i < NCAPS; i++)
+                if (cap_names[i].letter == *a) { sh_caps &= ~cap_names[i].cap; found = 1; }
+            if (!found) { terminal_puts("Letters: r w s n k a\n"); return 0; }
+        }
+    } else if (*a) {
+        terminal_puts("Usage: cap -LETTERS (r w s n k a)\n");
+        return 0;
+    }
+    return c_id("");
+}
+
+// "NAME rest of line" -> 8.3 name and the rest
+static const char* split_name_arg(const char* a, char name[9], char ext[4]) {
+    if (!parse_83(a, name, ext)) return NULL;
+    while (*a == ' ') a++;
+    while (*a && *a != ' ') a++;
+    while (*a == ' ') a++;
+    return a;
+}
+
+static int fs_report(int rc, const char* done) {
+    switch (rc) {
+    case FSE_OK: if (done) { terminal_puts(done); terminal_putc('\n'); } return 1;
+    case FSE_PERM: terminal_puts("Not allowed: file is read-only or system (needs admin)\n"); return 0;
+    case FSE_NOENT: terminal_puts("File not found.\n"); return 0;
+    case FSE_SPACE: terminal_puts("Disk full.\n"); return 0;
+    case FSE_NAME: terminal_puts("Names are 8.3: up to 8 letters, a dot, up to 3.\n"); return 0;
+    case FSE_EXISTS: return 1;
+    default: terminal_puts("Disk error.\n"); return 0;
+    }
+}
+
+// w NAME TEXT: replace the file with TEXT (\n is a new line)
+static int write_cmd(const char* a, uint32_t flags) {
+    if (!need(CAP_FS_WRITE)) return 0;
+    char name[9], ext[4];
+    const char* text = split_name_arg(a, name, ext);
+    if (!text) { terminal_puts("Usage: w FILE TEXT\n"); return 0; }
+    static char body[TERM_INPUT_MAX + 2];
+    int n = 0;
+    for (const char* p = text; *p && n < TERM_INPUT_MAX; p++) {
+        if (p[0] == '\\' && p[1] == 'n') { body[n++] = '\n'; p++; }
+        else body[n++] = *p;
+    }
+    if (!(flags & FSW_APPEND) || n) body[n++] = '\n';
+    if (sh_caps & CAP_ADMIN) flags |= FSW_ROOT;
+    uint32_t len = (uint32_t)n;
+    int rc = fat32_write_file(name, ext, (const uint8_t*)body, len, flags);
+    if (rc != FSE_OK) return fs_report(rc, NULL);
+    terminal_puts(flags & FSW_APPEND ? "Added " : "Wrote ");
+    terminal_putnum(len); terminal_puts(" B\n");
+    return 1;
+}
+static int c_write(const char* a) { return write_cmd(a, 0); }
+static int c_append(const char* a) { return write_cmd(a, FSW_APPEND); }
+
+static int c_touch(const char* a) {
+    if (!need(CAP_FS_WRITE)) return 0;
+    char name[9], ext[4];
+    if (!parse_83(a, name, ext)) { terminal_puts("Usage: touch FILE\n"); return 0; }
+    uint32_t fl = FSW_EXCL | ((sh_caps & CAP_ADMIN) ? FSW_ROOT : 0);
+    return fs_report(fat32_write_file(name, ext, NULL, 0, fl), NULL);
+}
+
+static int c_rm(const char* a) {
+    if (!need(CAP_FS_WRITE)) return 0;
+    char name[9], ext[4];
+    if (!parse_83(a, name, ext)) { terminal_puts("Usage: rm FILE\n"); return 0; }
+    return fs_report(fat32_delete(name, ext, (sh_caps & CAP_ADMIN) ? FSW_ROOT : 0), "Removed.");
+}
+
+// at FILE +r -s +h: read-only, system, hidden (admin only)
+static int c_attr(const char* a) {
+    if (!need(CAP_ADMIN)) return 0;
+    char name[9], ext[4];
+    const char* f = split_name_arg(a, name, ext);
+    if (!f || !*f) { terminal_puts("Usage: at FILE +r -r +s -s +h -h\n"); return 0; }
+    uint8_t set = 0, clear = 0;
+    while (*f) {
+        if ((f[0] == '+' || f[0] == '-') && f[1]) {
+            uint8_t bit = f[1] == 'r' ? FAT_ATTR_RO : f[1] == 's' ? FAT_ATTR_SYS :
+                          f[1] == 'h' ? FAT_ATTR_HIDDEN : 0;
+            if (!bit) { terminal_puts("Use r, s or h.\n"); return 0; }
+            if (f[0] == '+') set |= bit; else clear |= bit;
+            f += 2;
+        } else f++;
+    }
+    return fs_report(fat32_set_attr(name, ext, set, clear), "Done.");
+}
+
+static int c_df(const char* a) {
+    (void)a;
+    uint64_t fr, total;
+    fat32_space(&fr, &total);
+    terminal_puts("Disk: "); terminal_putnum((total - fr) / 1024); terminal_puts(" / ");
+    terminal_putnum(total / 1024); terminal_puts(" KB used, ");
+    terminal_putnum(fr / 1024); terminal_puts(" KB free\n");
+    terminal_puts("Written: "); terminal_putnum(fat32_files_written); terminal_puts(" files, ");
+    terminal_putnum(fat32_bytes_written); terminal_puts(" B, ");
+    terminal_putnum(ahci_writes); terminal_puts(" sectors\n");
+    return 1;
+}
+
+static int c_date(const char* a) {
+    (void)a;
+    rtc_time_t t;
+    rtc_read(&t);
+    terminal_putnum(t.year); terminal_putc('-'); put2(t.month); terminal_putc('-'); put2(t.day);
+    terminal_putc(' ');
+    put2(t.hour); terminal_putc(':'); put2(t.min); terminal_putc(':'); put2(t.sec);
+    terminal_puts(" UTC\n");
+    return 1;
+}
+
+static void put_hex(uint32_t v, int digits) {
+    for (int i = digits - 1; i >= 0; i--) terminal_putc("0123456789abcdef"[(v >> (4 * i)) & 0xF]);
+}
+
+static int lspci_cb(const struct pci_device* d, void* ctx) {
+    (void)ctx;
+    terminal_putc(' ');
+    put_hex(d->bus, 2); terminal_putc(':'); put_hex(d->slot, 2); terminal_putc('.');
+    put_hex(d->func, 1); terminal_putc(' ');
+    put_hex(d->vendor, 4); terminal_putc(':'); put_hex(d->device, 4); terminal_putc(' ');
+    terminal_puts(pci_class_name(d->class_code, d->subclass));
+    if (d->vendor == 0x8086 && d->device == 0x100E) terminal_puts(" (e1000, in use)");
+    if (d->class_code == 1 && d->subclass == 6) terminal_puts(" (in use)");
+    terminal_putc('\n');
+    return 0;
+}
+
+static int c_lspci(const char* a) { (void)a; pci_for_each(lspci_cb, NULL); return 1; }
+
+static int c_net(const char* a) {
+    (void)a;
+    if (!e1000_ready) { terminal_puts("No network card.\n"); return 0; }
+    net_info_t ni;
+    net_get_info(&ni);
+    terminal_puts("IP "); put_ip(ni.ip);
+    terminal_puts(ni.dhcp_done ? " (DHCP)" : " (fixed)");
+    terminal_puts("  gw "); put_ip(ni.gw);
+    terminal_puts("  dns "); put_ip(ni.dns); terminal_putc('\n');
+    terminal_puts("MAC ");
+    for (int i = 0; i < 6; i++) {
+        put_hex(e1000_mac[i], 2);
+        if (i < 5) terminal_putc(':');
+    }
+    terminal_puts(e1000_link_up() ? "  link up\n" : "  link down\n");
+    terminal_puts("Frames in "); terminal_putnum(e1000_rx_count);
+    terminal_puts(", out "); terminal_putnum(e1000_tx_count);
+    terminal_puts(", dropped "); terminal_putnum(e1000_rx_drop); terminal_putc('\n');
+    return 1;
+}
+
+// pi IP [N]: N echo requests (4 if not given), answered as they come back
+static int c_ping(const char* a) {
+    if (!need(CAP_NET)) return 0;
+    uint32_t ip;
+    if (!net_parse_ip(a, &ip)) { terminal_puts("Usage: ping IP [COUNT]\n"); return 0; }
+    while (*a && *a != ' ') a++;
+    while (*a == ' ') a++;
+    int n = 0;
+    while (*a >= '0' && *a <= '9') n = n * 10 + (*a++ - '0');
+    if (n <= 0) n = 4;
+    if (n > 100) n = 100;
+    if (!net_ping_async(ip, n)) { terminal_puts("A ping is already running.\n"); return 0; }
+    terminal_puts("Ping "); put_ip(ip); terminal_puts(" x"); terminal_putnum((uint64_t)n);
+    terminal_putc('\n');
+    return 1;
+}
+
+// ud IP PORT TEXT: send TEXT, show the answer if one comes within a second
+static int c_udp(const char* a) {
+    if (!need(CAP_NET)) return 0;
+    uint32_t ip;
+    if (!net_parse_ip(a, &ip)) { terminal_puts("Usage: udp IP PORT TEXT\n"); return 0; }
+    while (*a && *a != ' ') a++;
+    while (*a == ' ') a++;
+    uint32_t port = 0;
+    while (*a >= '0' && *a <= '9') port = port * 10 + (uint32_t)(*a++ - '0');
+    while (*a == ' ') a++;
+    if (!port || port > 65535) { terminal_puts("Usage: udp IP PORT TEXT\n"); return 0; }
+    uint16_t me = (uint16_t)(40000 + (sched_now_ms() & 0x3FF));
+    if (!net_udp_send(ip, (uint16_t)port, me, a, (uint32_t)slen(a))) {
+        terminal_puts("Send failed.\n");
+        return 0;
+    }
+    static char back[257];
+    long n = net_udp_recv(me, back, 256, 1000, NULL, NULL, 0);
+    if (n < 0) { terminal_puts("Sent, no answer within 1 s.\n"); return 1; }
+    back[n] = 0;
+    terminal_puts("Answer: "); terminal_puts(back);
+    if (n && back[n - 1] != '\n') terminal_putc('\n');
+    return 1;
+}
+
+static int c_off(const char* a) {
+    (void)a;
+    if (!need(CAP_ADMIN)) return 0;
+    write_serial("[Term] power off\n");
+    acpi_poweroff();
+    terminal_puts("Power off did not work.\n");
+    return 0;
+}
+
+static int c_reboot(const char* a) {
+    (void)a;
+    if (!need(CAP_ADMIN)) return 0;
+    write_serial("[Term] reboot\n");
+    acpi_reboot();
+    return 0;
+}
+
 // --- Commands ---
 
 static void ls_entry(const fat32_dirent_t* d, void* ctx) {
@@ -142,6 +438,12 @@ static void ls_entry(const fat32_dirent_t* d, void* ctx) {
     } else {
         terminal_putnum(d->file_size);
         terminal_puts(" B");
+        if (d->attr & (FAT_ATTR_RO | FAT_ATTR_SYS | FAT_ATTR_HIDDEN)) {
+            terminal_puts("  ");
+            if (d->attr & FAT_ATTR_RO) terminal_putc('r');
+            if (d->attr & FAT_ATTR_SYS) terminal_putc('s');
+            if (d->attr & FAT_ATTR_HIDDEN) terminal_putc('h');
+        }
     }
     terminal_putc('\n');
 }
@@ -153,15 +455,18 @@ static void cmd_ls(void) {
 static int cmd_cat(const char* arg) {
     char name[9], ext[4];
     if (!parse_83(arg, name, ext)) { terminal_puts("Usage: cat FILE\n"); return 0; }
+    if (!need(CAP_FS_READ)) return 0;
     uint32_t cluster = 0, size = 0;
-    if (!fat32_find_file(name, ext, &cluster, &size)) { terminal_puts("File not found.\n"); return 0; }
+    uint8_t attr = 0;
+    if (!fat32_stat(name, ext, &cluster, &size, &attr)) { terminal_puts("File not found.\n"); return 0; }
+    if ((attr & FAT_ATTR_SYS) && !need(CAP_ADMIN)) return 0;
     uint8_t* buf = (uint8_t*)kmalloc(size + 1);
     if (!buf) { terminal_puts("Out of memory.\n"); return 0; }
     uint32_t got = fat32_read_file(cluster, size, buf);
     uint32_t show = got > 2048 ? 2048 : got;
     for (uint32_t i = 0; i < show; i++) terminal_putc((char)buf[i]);
     if (show < size) terminal_puts("\n... (truncated)");
-    terminal_putc('\n');
+    if (show == 0 || buf[show - 1] != '\n' || show < size) terminal_putc('\n');
     kfree(buf);
     return 1;
 }
@@ -170,8 +475,11 @@ static int cmd_run(const char* arg) {
     char name[9], ext[4];
     if (!parse_83(arg, name, ext)) { terminal_puts("Usage: run FILE.ELF\n"); return 0; }
     if (ext[0] == 0) { ext[0] = 'E'; ext[1] = 'L'; ext[2] = 'F'; }
+    if (!need(CAP_SPAWN | CAP_FS_READ)) return 0;
     process_t* proc = spawn_elf_process(name, ext);
     if (!proc) { terminal_puts("Failed to load program.\n"); return 0; }
+    proc->uid = sh_uid;            // it runs as whoever started it
+    proc->caps = sh_caps;
     sched_add(proc);
     terminal_puts("Started PID ");
     terminal_putnum((uint64_t)proc->id);
@@ -194,13 +502,14 @@ static void cmd_ps(void) {
     static sched_info_t info[16];
     int n = sched_snapshot(info, 16);
     if (n == 0) { terminal_puts("  No user tasks. Kernel idle.\n"); return; }
-    terminal_puts(" PID NAME     STATE CPU NEED  USE CORES\n");
+    terminal_puts(" PID NAME     UID STATE CPU NEED  USE CORES\n");
     for (int i = 0; i < n; i++) {
         sched_info_t* t = &info[i];
         terminal_putpad((uint64_t)t->id, 4); terminal_putc(' ');
         int len = 0;
         while (t->name[len]) terminal_putc(t->name[len++]);
         while (len++ < 9) terminal_putc(' ');
+        terminal_putpad(t->uid, 3); terminal_putc(' ');
         const char* st = t->state == TASK_RUNNING ? "run  " :
                          t->state == TASK_SLEEPING ? "sleep" : "ready";
         terminal_puts(st);
@@ -216,6 +525,12 @@ static void cmd_ps(void) {
 }
 
 static int kill_one(uint64_t pid) {
+    uint32_t owner;
+    if (sched_owner((int)pid, &owner) && owner != sh_uid && !(sh_caps & CAP_KILL)) {
+        terminal_puts("Not allowed: PID "); terminal_putnum(pid);
+        terminal_puts(" belongs to uid "); terminal_putnum(owner); terminal_putc('\n');
+        return 0;
+    }
     if (sched_kill((int)pid)) {
         terminal_puts("Stopped PID "); terminal_putnum(pid); terminal_putc('\n');
         return 1;
@@ -230,8 +545,14 @@ static int cmd_kill(const char* arg) {
     if (arg[0] == '*') {
         static sched_info_t info[16];
         int n = sched_snapshot(info, 16);
-        for (int i = 0; i < n; i++) kill_one((uint64_t)info[i].id);
-        if (n == 0) terminal_puts("Nothing to stop.\n");
+        int mine = 0, others = 0;
+        for (int i = 0; i < n; i++) {
+            if (info[i].uid == sh_uid || (sh_caps & CAP_KILL)) { kill_one((uint64_t)info[i].id); mine++; }
+            else others++;
+        }
+        if (mine == 0) terminal_puts("Nothing of yours to stop.\n");
+        if (others) { terminal_puts("Left "); terminal_putnum((uint64_t)others);
+                      terminal_puts(" of other users running\n"); }
         return 1;
     }
     if (*arg < '0' || *arg > '9') { terminal_puts("Usage: kill PID\n"); return 0; }
@@ -425,25 +746,50 @@ static const sh_cmd_t sh_cmds[] = {
     { "clear",   "cl", "clear the screen",        c_clear,     0 },
     { "alias",   "al", "N=LINE  name a line",     cmd_alias,   0 },
     { "history", "h",  "recent lines",            cmd_history, 0 },
+    { "write",   "w",  "FILE TEXT  replace file", c_write,     0 },
+    { "append",  "a",  "FILE TEXT  add to file",  c_append,    0 },
+    { "touch",   "t",  "FILE  make empty file",   c_touch,     SH_EACH },
+    { "rm",      "x",  "FILE  delete files",      c_rm,        SH_EACH },
+    { "attr",    "at", "FILE +r-r+s-s+h-h",      c_attr,      0 },
+    { "df",      "df", "disk space",              c_df,        0 },
+    { "id",      "i",  "user and abilities",      c_id,        0 },
+    { "su",      "su", "UID  act as a user",      c_su,        0 },
+    { "cap",     "ca", "-rwsnka  give up",        c_cap,       0 },
+    { "date",    "d",  "clock (RTC)",             c_date,      0 },
+    { "lspci",   "pc", "PCI devices",             c_lspci,     0 },
+    { "net",     "n",  "network setup",           c_net,       0 },
+    { "ping",    "pi", "IP [N]  echo requests",   c_ping,      0 },
+    { "udp",     "ud", "IP PORT TEXT  send",      c_udp,       0 },
+    { "off",     "of", "power off",               c_off,       0 },
+    { "reboot",  "rb", "restart",                 c_reboot,    0 },
 };
 #define SH_NCMDS ((int)(sizeof(sh_cmds) / sizeof(sh_cmds[0])))
 
+// `?` lists every command three to a line; `? NAME` explains one
 static int cmd_help(const char* arg) {
-    (void)arg;
-    terminal_puts("Short name, full name or any unique start.\n");
-    terminal_puts("Chain: a;b  a&&b   repeat: cmd*3   list: k 3-5,7\n");
-    terminal_puts("Last line: !!  last 'r..' line: !r\n");
+    while (*arg == ' ') arg++;
+    if (*arg) {
+        for (int i = 0; i < SH_NCMDS; i++) {
+            if (!str_eq(arg, sh_cmds[i].name) && !str_eq(arg, sh_cmds[i].abbr)) continue;
+            terminal_puts(sh_cmds[i].abbr); terminal_putc(' ');
+            terminal_puts(sh_cmds[i].name); terminal_puts(": ");
+            terminal_puts(sh_cmds[i].help); terminal_putc('\n');
+            return 1;
+        }
+        terminal_puts("No such command.\n");
+        return 0;
+    }
+    terminal_puts("a;b  a&&b  cmd*3  k 3-5,7  !!  !r  ? NAME\n");
     for (int i = 0; i < SH_NCMDS; i++) {
         int n = 0;
-        terminal_puts(" "); terminal_puts(sh_cmds[i].abbr);
+        terminal_puts(sh_cmds[i].abbr);
         for (const char* p = sh_cmds[i].abbr; *p; p++) n++;
         while (n++ < 3) terminal_putc(' ');
         terminal_puts(sh_cmds[i].name);
         n = 0;
         for (const char* p = sh_cmds[i].name; *p; p++) n++;
-        while (n++ < 8) terminal_putc(' ');
-        terminal_puts(sh_cmds[i].help);
-        terminal_putc('\n');
+        if (i % 3 == 2 || i == SH_NCMDS - 1) terminal_putc('\n');
+        else while (n++ < 14) terminal_putc(' ');
     }
     return 1;
 }

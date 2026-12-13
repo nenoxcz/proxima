@@ -7,6 +7,7 @@
 #include "gui.h"
 #include "sched.h"
 #include "lapic.h"
+#include "net.h"
 #include "smp.h"
 #include "terminal.h"
 
@@ -89,6 +90,7 @@ uint64_t interrupt_handler(struct regs* r) {
         outb(0x20, 0x20); // Master PIC EOI
         
         terminal_drain();   // text programs wrote from any core
+        net_tick();         // frames that came in, retries, the shell's pings
         if (timer_ticks % 18 == 0) {
             graphics_compose();
         }

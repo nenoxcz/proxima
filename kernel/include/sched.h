@@ -14,7 +14,27 @@ typedef struct {
     uint8_t* data;      // whole file, read from disk on the first read,
                         // only when the file cache is full
     const struct fcache_file* fc;   // the cached file (shared, never freed)
+    // Opened for writing (SYS_CREATE): bytes gather here and go to the disk
+    // in one copy-on-write commit at close or exit
+    uint8_t writing, append;
+    uint8_t* wbuf;
+    uint32_t wlen, wcap;
+    char wname[9], wext[4];
 } file_t;
+
+// --- Permissions (Rabbit Gate) ---
+// Every program carries a user id and a set of abilities. The gate checks
+// the ability a system call needs with one AND before the handler runs.
+// uid 0 (root) starts with all of them; anyone can give abilities up
+// (SYS_DROPCAP), nobody can take one back.
+#define CAP_FS_READ   0x01   // open and read files
+#define CAP_FS_WRITE  0x02   // create, write and delete files
+#define CAP_SPAWN     0x04   // start programs
+#define CAP_NET       0x08   // send and receive on the network
+#define CAP_KILL      0x10   // stop programs of other users
+#define CAP_ADMIN     0x20   // read system files, change read-only and system files
+#define CAP_ALL       0x3F
+#define CAP_USER      (CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN | CAP_NET)
 
 // --- Process Control Block (PCB) & Scheduler ---
 #define KERNEL_STACK_SIZE 16384 // 16 KB
@@ -35,6 +55,9 @@ typedef struct process {
     struct process* next;       // link in its core's run queue, sleep list or inbox
     struct process* all_next;   // list of every program (proc_lock)
     char name[13];
+    uint32_t uid;
+    uint32_t caps;              // CAP_* this program still has
+    uint32_t denied;            // system calls the gate refused
     volatile uint32_t on_cpu;   // 1 while some CPU is still on its kernel stack
     int cpu;                    // core it last ran on
     volatile int killed;
@@ -71,6 +94,7 @@ typedef struct {
     uint64_t mask;
     uint8_t dedicated;
     uint64_t run_ms;
+    uint32_t uid, caps;
     char name[13];
 } sched_info_t;
 
@@ -84,6 +108,7 @@ void sched_sleep(uint32_t ms);                      // sys_sleep
 void sched_fpu_trap(void);                          // #NM: load this program's SSE state
 void sched_yield(void);                             // sys_yield: let others run
 int sched_kill(int pid);
+int sched_owner(int pid, uint32_t* uid);          // 0 if there is no such program
 uint64_t sched_now_ms(void);
 int sched_snapshot(sched_info_t* out, int max);
 int sched_task_count(void);

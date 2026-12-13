@@ -17,5 +17,7 @@ extern struct acpi_madt_info acpi_madt;
 
 // rsdp_phys: physical address of the RSDP. Returns 1 when the MADT was found.
 int acpi_init(uint64_t rsdp_phys);
+void acpi_poweroff(void);   // ACPI S5, then QEMU's fixed ports
+void acpi_reboot(void);
 
 #endif
