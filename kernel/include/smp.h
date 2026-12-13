@@ -39,6 +39,7 @@ struct cpu {
     volatile uint8_t kicked;       // a wake-up IPI is on its way
     volatile uint8_t scan;         // someone asked this core to look over its programs
     uint64_t timer_deadline;       // TSC when the armed one-shot timer fires, 0 = none
+    uint8_t lvt_deadline;          // the LAPIC timer is in TSC-deadline mode
 
     // Local Hop: this core's own programs. Only this core touches these,
     // with interrupts off, so they need no lock.

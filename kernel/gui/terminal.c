@@ -16,6 +16,8 @@
 #include "bcache.h"
 #include "fcache.h"
 #include "rtc.h"
+#include "cpu.h"
+#include "lapic.h"
 #include "pci.h"
 #include "net.h"
 #include "e1000.h"
@@ -308,6 +310,43 @@ static int c_df(const char* a) {
     terminal_puts("Written: "); terminal_putnum(fat32_files_written); terminal_puts(" files, ");
     terminal_putnum(fat32_bytes_written); terminal_puts(" B, ");
     terminal_putnum(ahci_writes); terminal_puts(" sectors\n");
+    return 1;
+}
+
+// kb: what the kernel's own building blocks cost, in TSC cycles each
+static inline uint64_t kb_tsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+static void kb_line(const char* what, uint64_t cycles, uint64_t n) {
+    uint64_t each = cycles / n;
+    terminal_puts(what); terminal_puts(": "); terminal_putnum(each); terminal_puts(" cycles\n");
+    write_serial("[KB] "); write_serial(what); write_serial(" "); write_serial_hex(each); write_serial("\n");
+}
+static int c_kb(const char* a) {
+    (void)a;
+    enum { N = 2000 };
+    uint64_t fl = irq_save(), t;
+    write_serial(lapic_x2 ? "[KB] mode x2apic\n" : "[KB] mode xapic\n");
+    t = kb_tsc(); for (int i = 0; i < N; i++) (void)lapic_id();
+    kb_line("APIC id read", kb_tsc() - t, N);
+    t = kb_tsc(); for (int i = 0; i < N; i++) lapic_eoi();
+    kb_line("APIC EOI", kb_tsc() - t, N);
+    t = kb_tsc(); for (int i = 0; i < N; i++) smp_timer_oneshot(1000000000ULL);
+    kb_line("timer arm", kb_tsc() - t, N);
+    smp_timer_oneshot(1000);   // fire soon so the scheduler arms its own time again
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    t = kb_tsc(); for (int i = 0; i < N; i++) __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+    kb_line("CR3 reload", kb_tsc() - t, N);
+    irq_restore(fl);
+    int other = -1;
+    for (int i = 1; i < cpu_count; i++) if (cpus[i].online) { other = i; break; }
+    if (other > 0) {
+        t = kb_tsc(); for (int i = 0; i < 200; i++) lapic_send_ipi(cpus[other].lapic_id, LAPIC_RESCHED_VECTOR);
+        kb_line("IPI send", kb_tsc() - t, 200);
+    }
     return 1;
 }
 
@@ -752,6 +791,7 @@ static const sh_cmd_t sh_cmds[] = {
     { "rm",      "x",  "FILE  delete files",      c_rm,        SH_EACH },
     { "attr",    "at", "FILE +r-r+s-s+h-h",      c_attr,      0 },
     { "df",      "df", "disk space",              c_df,        0 },
+    { "kbench",  "kb", "kernel step costs",       c_kb,        0 },
     { "id",      "i",  "user and abilities",      c_id,        0 },
     { "su",      "su", "UID  act as a user",      c_su,        0 },
     { "cap",     "ca", "-rwsnka  give up",        c_cap,       0 },

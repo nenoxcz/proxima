@@ -11,6 +11,7 @@
 #include "pci.h"
 #include "e1000.h"
 #include "net.h"
+#include "cpu.h"
 #include "ahci.h"
 #include "fat32.h"
 #include "mouse.h"
@@ -106,10 +107,12 @@ void kmain(void) {
     printk("--------------------------------------------------\n");
 
     // Initialize Memory Managers
+    cpu_detect();          // the memory setup below uses 1 GB pages when it can
+    cpu_print_features();
     printk("[Kernel] Initializing physical memory bitmap...\n");
     pmm_init(memmap_request.response);
     
-    printk("[Kernel] Mapping first 4GB to HHDM offset...\n");
+    printk("[Kernel] Mapping all physical memory to the HHDM offset...\n");
     vmm_init();
     
     printk("[Kernel] Initializing kernel heap allocator...\n");

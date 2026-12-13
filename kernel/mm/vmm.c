@@ -4,6 +4,7 @@
 #include "serial.h"
 #include "fb.h"
 #include "mm.h"
+#include "cpu.h"
 
 // --- Virtual Memory Manager (VMM) ---
 
@@ -49,9 +50,23 @@ void vmm_init() {
     kernel_pml4 = (uint64_t*)((uint64_t)pml4_page + phys_mem_offset);
     for (int i = 0; i < 512; i++) kernel_pml4[i] = 0;
     
-    // 2. Map Higher-Half Direct Map (HHDM)
-    for (uint64_t addr = 0; addr < 0x100000000ULL; addr += 0x200000) {
-        vmm_map_page(kernel_pml4, HHDM_OFFSET + addr, addr, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+    // 2. Map Higher-Half Direct Map (HHDM): all of physical memory, at least
+    // 4 GB (devices sit just under 4 GB). 1 GB pages when the CPU has them:
+    // 4 page table entries cover 4 GB, and a TLB miss walks one level less.
+    uint64_t top = (uint64_t)pmm_total_page_count() * 4096;
+    if (top < 0x100000000ULL) top = 0x100000000ULL;
+    if (cpu_has(CPUF_PAGE1G)) {
+        top = (top + 0x3FFFFFFFULL) & ~0x3FFFFFFFULL;
+        for (uint64_t addr = 0; addr < top; addr += 0x40000000ULL) {
+            uint64_t v = HHDM_OFFSET + addr;
+            uint64_t* pdpt = vmm_get_next_level(kernel_pml4, (v >> 39) & 0x1FF, 1);
+            pdpt[(v >> 30) & 0x1FF] = addr | PTE_PRESENT | PTE_WRITE | PTE_HUGE;
+        }
+    } else {
+        top = (top + 0x1FFFFFULL) & ~0x1FFFFFULL;
+        for (uint64_t addr = 0; addr < top; addr += 0x200000) {
+            vmm_map_page(kernel_pml4, HHDM_OFFSET + addr, addr, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+        }
     }
     
     // 3. Map kernel text & data (and bootloader-allocated stack)
@@ -78,9 +93,12 @@ void vmm_init() {
         // Also map it in the higher half. Process page tables only share the
         // kernel half (PML4 entries 256-511), so drawing from a timer or
         // keyboard interrupt while a user task's CR3 is loaded needs this.
-        for (uint64_t offset = 0; offset < fb_size; offset += 0x200000) {
-            vmm_map_page(kernel_pml4, HHDM_OFFSET + fb_phys + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
-        }
+        // (Only needed when it lies above the HHDM; mapping 2 MB pages
+        // inside a 1 GB page would treat that page as a table.)
+        if (fb_phys + fb_size > top)
+            for (uint64_t offset = 0; offset < fb_size; offset += 0x200000) {
+                vmm_map_page(kernel_pml4, HHDM_OFFSET + fb_phys + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+            }
         fb_hhdm = HHDM_OFFSET + fb_phys;
     }
     

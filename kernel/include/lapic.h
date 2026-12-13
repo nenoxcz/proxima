@@ -8,6 +8,7 @@
 #define LAPIC_SPURIOUS_VECTOR 0xFF
 
 // Local APIC (arch/lapic.c)
+extern int lapic_x2;            // x2APIC mode is on
 void lapic_map(uint64_t phys);        // map the MMIO page uncached; call once on the BSP
 void lapic_enable(void);              // software-enable this CPU's LAPIC
 uint32_t lapic_id(void);
@@ -18,6 +19,9 @@ uint32_t lapic_calibrate_timer(void); // LAPIC timer counts per 10 ms (divide 16
 void lapic_timer_start(uint32_t count_per_tick); // periodic, LAPIC_TIMER_VECTOR
 void lapic_timer_oneshot(uint32_t count);
 void lapic_timer_stop(void);
+int lapic_timer_selftest(int deadline, uint64_t tsc_per_ms); // 1 if its interrupt arrived
+void lapic_timer_deadline_mode(void);     // switch this core to TSC-deadline mode
+void lapic_timer_deadline(uint64_t tsc);  // fire at this TSC value, 0 = disarm
 void lapic_send_ipi(uint32_t apic_id, uint8_t vector);
 
 // Busy-wait using PIT channel 2. Does not need interrupts.

@@ -1,4 +1,6 @@
 // Local APIC driver: enable, EOI, IPIs for SMP start-up, and the timer.
+// Uses x2APIC (registers through MSRs, one write per IPI, no busy wait)
+// when the CPU has it, and the memory-mapped xAPIC page otherwise.
 #include <stdint.h>
 #include "lapic.h"
 #include "mm.h"
@@ -22,11 +24,30 @@
 #define PTE_PCD (1ULL << 4)
 
 static volatile uint32_t* lapic = 0;
+int lapic_x2;   // 1: x2APIC mode on every core
 
-static inline uint32_t rd(uint32_t reg) { return lapic[reg / 4]; }
-static inline void wr(uint32_t reg, uint32_t val) { lapic[reg / 4] = val; }
+static inline uint32_t rd(uint32_t reg) {
+    if (lapic_x2) return (uint32_t)rdmsr(0x800 + reg / 16);
+    return lapic[reg / 4];
+}
+static inline void wr(uint32_t reg, uint32_t val) {
+    if (lapic_x2) wrmsr(0x800 + reg / 16, val);
+    else lapic[reg / 4] = val;
+}
+
+// One 64-bit ICR write in x2APIC; two writes and a busy bit in xAPIC
+static void icr_wait(void);
+static void icr_send(uint32_t apic_id, uint32_t low) {
+    if (lapic_x2) {
+        wrmsr(0x830, ((uint64_t)apic_id << 32) | low);
+        return;
+    }
+    wr(LAPIC_ICR_HIGH, apic_id << 24);
+    wr(LAPIC_ICR_LOW, low);
+}
 
 void lapic_map(uint64_t phys) {
+    if (cpu_has(CPUF_X2APIC)) lapic_x2 = 1;   // QEMU: -cpu max,-x2apic to compare
     vmm_map_page(kernel_pml4, LAPIC_VIRT, phys & ~0xFFFULL, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_PWT);
     __asm__ volatile("invlpg (%0)" : : "r"(LAPIC_VIRT) : "memory");
     lapic = (volatile uint32_t*)LAPIC_VIRT;
@@ -34,12 +55,14 @@ void lapic_map(uint64_t phys) {
 
 void lapic_enable(void) {
     uint64_t base = rdmsr(0x1B);
-    if (!(base & (1ULL << 11))) wrmsr(0x1B, base | (1ULL << 11)); // APIC global enable
+    if (!(base & (1ULL << 11))) { base |= 1ULL << 11; wrmsr(0x1B, base); } // APIC global enable
+    if (lapic_x2 && !(base & (1ULL << 10))) wrmsr(0x1B, base | (1ULL << 10)); // then x2APIC
     wr(LAPIC_TPR, 0);
     wr(LAPIC_SVR, 0x100 | LAPIC_SPURIOUS_VECTOR);
 }
 
 uint32_t lapic_id(void) {
+    if (lapic_x2) return (uint32_t)rdmsr(0x802);
     return rd(LAPIC_ID) >> 24;
 }
 
@@ -48,18 +71,17 @@ void lapic_eoi(void) {
 }
 
 static void icr_wait(void) {
+    if (lapic_x2) return;   // x2APIC has no delivery-status bit to wait on
     while (rd(LAPIC_ICR_LOW) & (1 << 12)) __asm__ volatile("pause");
 }
 
 void lapic_send_init(uint32_t apic_id) {
-    wr(LAPIC_ICR_HIGH, apic_id << 24);
-    wr(LAPIC_ICR_LOW, 0x00004500); // INIT, level assert
+    icr_send(apic_id, 0x00004500); // INIT, level assert
     icr_wait();
 }
 
 void lapic_send_startup(uint32_t apic_id, uint8_t vector_page) {
-    wr(LAPIC_ICR_HIGH, apic_id << 24);
-    wr(LAPIC_ICR_LOW, 0x00004600 | vector_page); // STARTUP
+    icr_send(apic_id, 0x00004600 | vector_page); // STARTUP
     icr_wait();
 }
 
@@ -108,6 +130,43 @@ void lapic_timer_oneshot(uint32_t count) {
     wr(LAPIC_TIMER_INIT, count);
 }
 
+// TSC-deadline mode: the timer fires when the TSC reaches the value written
+// to IA32_TSC_DEADLINE (0x6E0). One MSR write per arm, no conversion.
+void lapic_timer_deadline_mode(void) {
+    wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | (2 << 17));
+    __asm__ volatile("mfence" ::: "memory");   // SDM: order the LVT write before 0x6E0
+}
+
+void lapic_timer_deadline(uint64_t tsc) { wrmsr(0x6E0, tsc); }   // 0 disarms
+
+// Arms the timer one way (TSC deadline or one-shot count) with interrupts
+// off and checks that its interrupt turns up as pending within about 1 ms.
+// Used once at boot so a timer mode that does not work is never used.
+// The interrupt stays pending and runs as one ordinary tick later.
+int lapic_timer_selftest(int deadline, uint64_t tsc_per_ms) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    uint64_t now = ((uint64_t)hi << 32) | lo;
+    if (deadline) {
+        lapic_timer_deadline_mode();
+        lapic_timer_deadline(now + tsc_per_ms / 20);   // 50 us
+    } else {
+        lapic_timer_oneshot(64);
+    }
+    uint32_t irr_reg = 0x200 + 0x10 * (LAPIC_TIMER_VECTOR / 32);
+    uint32_t bit = 1u << (LAPIC_TIMER_VECTOR % 32);
+    int ok = 0;
+    for (;;) {
+        if (rd(irr_reg) & bit) { ok = 1; break; }
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        if ((((uint64_t)hi << 32) | lo) - now > tsc_per_ms * 2) break;
+        __asm__ volatile("pause");
+    }
+    if (deadline) lapic_timer_deadline(0);
+    lapic_timer_stop();
+    return ok;
+}
+
 void lapic_timer_stop(void) {
     wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | (1 << 16)); // masked
     wr(LAPIC_TIMER_INIT, 0);
@@ -115,6 +174,5 @@ void lapic_timer_stop(void) {
 
 void lapic_send_ipi(uint32_t apic_id, uint8_t vector) {
     icr_wait();
-    wr(LAPIC_ICR_HIGH, apic_id << 24);
-    wr(LAPIC_ICR_LOW, vector);      // fixed delivery, physical destination
+    icr_send(apic_id, vector);      // fixed delivery, physical destination
 }

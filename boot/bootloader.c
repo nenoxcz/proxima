@@ -113,7 +113,10 @@ void enable_sse_avx() {
 #if ENABLE_AVX
     UINT32 eax = 0, ebx = 0, ecx = 0, edx = 0;
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    if (ecx & (1 << 27)) {
+    // CPUID.1:ECX bit 26 says the CPU has XSAVE; bit 27 (OSXSAVE) only says
+    // whether CR4.OSXSAVE is already on, which it is not yet. Checking 27 left
+    // OSXSAVE off on CPUs with AVX, and the xsetbv below then faulted (#UD).
+    if (ecx & (1 << 26)) {
         cr4 |= (1ULL << 18);
     }
 #endif
@@ -121,7 +124,7 @@ void enable_sse_avx() {
     __asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
 
 #if ENABLE_AVX
-    if (ecx & (1 << 28)) {
+    if ((ecx & (1 << 26)) && (ecx & (1 << 28))) {
         UINT64 xcr0 = 7;
         __asm__ volatile("xsetbv" : : "c"(0), "a"((UINT32)xcr0), "d"((UINT32)(xcr0 >> 32)));
     }
@@ -274,6 +277,24 @@ typedef struct {
     UINTN NumberOfTableEntries;
     void* ConfigurationTable;
 } EFI_SYSTEM_TABLE;
+
+// The kernel reads everything the loader hands it through the window at
+// 0xffffffff80000000, which covers the first 2 GB of physical memory. On a
+// machine with more RAM, UEFI may put pool memory above that, so these
+// allocations ask for pages below 2 GB.
+#define LOW_LIMIT 0x7FFFFFFFULL
+static EFI_STATUS alloc_low_pages(EFI_SYSTEM_TABLE* st, UINTN pages, UINT64* out) {
+    UINT64 addr = LOW_LIMIT;
+    EFI_STATUS s = st->BootServices->AllocatePages(1 /* AllocateMaxAddress */, 2, pages, &addr);
+    *out = s == 0 ? addr : 0;
+    return s;
+}
+static void alloc_low(EFI_SYSTEM_TABLE* st, UINTN size, void** out) {
+    UINT64 a = 0;
+    alloc_low_pages(st, (size + 4095) / 4096, &a);
+    *out = (void*)a;
+}
+
 
 typedef struct {
     EFI_GUID VendorGuid;
@@ -845,9 +866,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                     struct limine_framebuffer* fb_info = 0;
                                     struct limine_framebuffer** fb_list = 0;
                                     
-                                    SystemTable->BootServices->AllocatePool(2, sizeof(struct limine_framebuffer_response), (void**)&fb_resp);
-                                    SystemTable->BootServices->AllocatePool(2, sizeof(struct limine_framebuffer), (void**)&fb_info);
-                                    SystemTable->BootServices->AllocatePool(2, sizeof(struct limine_framebuffer*), (void**)&fb_list);
+                                    alloc_low(SystemTable, sizeof(struct limine_framebuffer_response), (void**)&fb_resp);
+                                    alloc_low(SystemTable, sizeof(struct limine_framebuffer), (void**)&fb_info);
+                                    alloc_low(SystemTable, sizeof(struct limine_framebuffer*), (void**)&fb_list);
                                     
                                     if (fb_resp && fb_info && fb_list) {
                                         SystemTable->BootServices->SetMem(fb_resp, sizeof(struct limine_framebuffer_response), 0);
@@ -909,9 +930,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                             struct limine_memmap_entry* mm_entries_pool = 0;
                                             struct limine_memmap_entry** mm_list = 0;
                                             
-                                            SystemTable->BootServices->AllocatePool(2, sizeof(struct limine_memmap_response), (void**)&mm_resp);
-                                            SystemTable->BootServices->AllocatePool(2, sizeof(struct limine_memmap_entry) * num_entries, (void**)&mm_entries_pool);
-                                            SystemTable->BootServices->AllocatePool(2, sizeof(struct limine_memmap_entry*) * num_entries, (void**)&mm_list);
+                                            alloc_low(SystemTable, sizeof(struct limine_memmap_response), (void**)&mm_resp);
+                                            alloc_low(SystemTable, sizeof(struct limine_memmap_entry) * num_entries, (void**)&mm_entries_pool);
+                                            alloc_low(SystemTable, sizeof(struct limine_memmap_entry*) * num_entries, (void**)&mm_list);
                                             
                                             if (mm_resp && mm_entries_pool && mm_list) {
                                                 SystemTable->BootServices->SetMem(mm_resp, sizeof(struct limine_memmap_response), 0);
@@ -969,7 +990,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                 if (rsdp_req_ptr != 0) {
                                     UINT64 rsdp_phys = find_acpi_rsdp(SystemTable);
                                     UINT64* rsdp_resp = 0;
-                                    SystemTable->BootServices->AllocatePool(2, 16, (void**)&rsdp_resp);
+                                    alloc_low(SystemTable, 16, (void**)&rsdp_resp);
                                     if (rsdp_phys != 0 && rsdp_resp != 0) {
                                         rsdp_resp[0] = 0;          // revision
                                         rsdp_resp[1] = rsdp_phys;  // physical address
@@ -987,10 +1008,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                 UINT64* pml4 = 0;
                                 UINT64* pdpt = 0;
                                 UINT64* pd = 0;
+                                UINT64* pd_hi = 0;
                                 
-                                status = SystemTable->BootServices->AllocatePages(0, 2, 1, (UINT64*)&pml4);
-                                status |= SystemTable->BootServices->AllocatePages(0, 2, 1, (UINT64*)&pdpt);
-                                status |= SystemTable->BootServices->AllocatePages(0, 2, 1, (UINT64*)&pd);
+                                status = alloc_low_pages(SystemTable, 1, (UINT64*)&pml4);
+                                status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pdpt);
+                                status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pd);
+                                status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pd_hi);
                                 
                                 if (status == 0) {
                                     SystemTable->BootServices->SetMem(pml4, 4096, 0);
@@ -1004,13 +1027,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                     
                                     pml4[511] = ((UINT64)pdpt) | 3;
                                     pdpt[510] = ((UINT64)pd) | 3;
+                                    pdpt[511] = ((UINT64)pd_hi) | 3;
                                     
+                                    // 0xffffffff80000000 + phys for the first 2 GB
                                     for (UINT64 i = 0; i < 512; i++) {
                                         pd[i] = (i * 2 * 1024 * 1024) | 0x83;
+                                        pd_hi[i] = ((512 + i) * 2 * 1024 * 1024) | 0x83;
                                     }
                                     
                                     UINT64 stack_phys = 0;
-                                    status = SystemTable->BootServices->AllocatePages(0, 2, 16, &stack_phys);
+                                    status = alloc_low_pages(SystemTable, 16, &stack_phys);
                                     if (status == 0) {
                                         UINT64 stack_top_phys = stack_phys + 16 * 4096;
                                         UINT64 stack_top_virt = 0xffffffff80000000 + stack_top_phys;

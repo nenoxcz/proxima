@@ -44,7 +44,10 @@ void pmm_init(struct limine_memmap_response* response) {
     uint64_t bitmap_phys = 0;
     for (uint64_t i = 0; i < response->entry_count; i++) {
         struct limine_memmap_entry* entry = response->entries[i];
-        if (entry->type == LIMINE_MEMMAP_USABLE && entry->length >= pmm_bitmap_size) {
+        // The bitmap is reached through the loader's window (first 2 GB) until
+        // the HHDM is up, so it has to sit below 2 GB
+        if (entry->type == LIMINE_MEMMAP_USABLE && entry->length >= pmm_bitmap_size &&
+            entry->base + pmm_bitmap_size <= 0x80000000ULL) {
             bitmap_phys = entry->base;
             entry->base += pmm_bitmap_size;
             entry->length -= pmm_bitmap_size;

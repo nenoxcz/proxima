@@ -183,6 +183,15 @@ static void tsc_calibrate(void) {
 
 // Fire this core's timer once, after the given number of TSC cycles
 void smp_timer_oneshot(uint64_t tsc_from_now) {
+    if (cpu_has(CPUF_TSC_DEADLINE)) {
+        struct cpu* c = this_cpu();
+        if (!tsc_from_now) { if (c->lvt_deadline) lapic_timer_deadline(0); else lapic_timer_stop(); return; }
+        if (!c->lvt_deadline) { lapic_timer_deadline_mode(); c->lvt_deadline = 1; }
+        uint32_t lo, hi;
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        lapic_timer_deadline((((uint64_t)hi << 32) | lo) + tsc_from_now);
+        return;
+    }
     if (!tsc_from_now || !tsc_per_ms || !lapic_timer_count) { lapic_timer_stop(); return; }
     // lapic_timer_count counts per (1000 / SMP_TIMER_HZ) ms
     uint64_t count = tsc_from_now * lapic_timer_count / (tsc_per_ms * (1000 / SMP_TIMER_HZ));
@@ -257,6 +266,7 @@ static void ap_main(uint64_t index) {
     ap_sync_tsc((int)index);
     lapic_enable();
     lapic_timer_start(lapic_timer_count);
+    me->lvt_deadline = 0;
     me->timer_deadline = ~0ULL;   // periodic until the scheduler arms it once
     __atomic_store_n(&me->online, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&cpus_online, 1, __ATOMIC_SEQ_CST);
@@ -304,6 +314,12 @@ void smp_init(uint64_t rsdp_phys) {
     uint32_t bsp_id = lapic_id();
     lapic_timer_count = lapic_calibrate_timer() * 100 / SMP_TIMER_HZ; // calibrated over 10 ms
     write_serial("[SMP] LAPIC timer counts per 10ms: "); write_serial_hex(lapic_timer_count); write_serial("\n");
+    write_serial(lapic_timer_selftest(0, tsc_per_ms) ? "[SMP] Timer one-shot: works\n" : "[SMP] Timer one-shot: NO interrupt\n");
+    if (cpu_has(CPUF_TSC_DEADLINE)) {
+        if (lapic_timer_selftest(1, tsc_per_ms)) write_serial("[SMP] Timer TSC deadline: works, using it\n");
+        else { cpu_features &= ~CPUF_TSC_DEADLINE; write_serial("[SMP] Timer TSC deadline: NO interrupt, using counts\n"); }
+    }
+    write_serial(lapic_x2 ? "[SMP] APIC mode: x2APIC (MSR)\n" : "[SMP] APIC mode: xAPIC (memory)\n");
 
     // CPU 0 is the boot CPU; the rest follow MADT order
     cpus[0].lapic_id = bsp_id;

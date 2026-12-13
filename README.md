@@ -1,0 +1,128 @@
+# Proxima OS V2
+
+연산 말고는 아무것도 하지 않는 x86-64 운영체제. 직접 만든 UEFI 부트로더와 C 커널로 돌고,
+코어 하나하나를 끝까지 쓰는 것을 목표로 한다. 설계는
+[Rabbit Hop Architecture (RHA)](docs/RABBIT_HOP.md)를 따른다.
+
+```
+Application → Rabbit Gate (권한 검증) → Target Module → Hardware
+```
+
+## 무엇이 들어 있나
+
+| 부분 | 내용 |
+|---|---|
+| 부팅 | 직접 만든 UEFI 부트로더 (Limine 프로토콜 일부), RAM 4GB 넘는 컴퓨터 지원 |
+| 메모리 | 비트맵 물리 메모리 + 코어별 페이지 매거진, 모든 물리 메모리를 1GB 페이지로 직접 매핑 (없으면 2MB), 노는 코어가 빈 페이지를 미리 0으로 채움 |
+| 멀티코어 | 코어마다 실행 큐·잠자기 목록·메일박스, 깨우기 IPI. 헤일메리 배분: 바쁜 프로그램은 전용 코어, 조는 프로그램은 공유 코어 |
+| 인터럽트·타이머 | x2APIC (없으면 xAPIC), TSC 마감 타이머 (부팅 때 스스로 시험해서 될 때만), 노는 코어는 타이머 꺼짐 |
+| 시스템 콜 | `syscall` 점프 테이블, 자주 쓰는 3개는 어셈블리 즉답, `SYS_BATCH`로 64개까지 한 번에, 시간은 공유 페이지에서 시스템 콜 없이 |
+| 권한 (Rabbit Gate) | 프로그램마다 uid와 능력 비트 (읽기, 쓰기, 실행, 네트워크, 종료, 관리), 시스템 콜마다 AND 한 번으로 확인 |
+| 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, 파일을 프로그램에 복사 없이 매핑 |
+| 드라이버 | AHCI SATA (읽기·쓰기), Intel e1000 랜카드, PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
+| 네트워크 | 이더넷, ARP, IPv4, ICMP (ping), UDP, DHCP |
+| 화면 | GOP 프레임버퍼, 창 관리자, 터미널 |
+| FPU | 프로그램이 SSE를 처음 쓸 때만 상태를 불러옴 |
+
+모두 직접 쓴 코드다. 바깥 코드는 MIT 라이선스만 쓰기로 했고, 지금은 하나도 들어 있지 않다
+(Limine 부트로더 바이너리는 서브모듈로 받아 디스크 이미지에만 넣는다).
+
+## 빌드
+
+필요한 것: `clang`, `ld.lld`, `python3`. 실행하려면 `qemu-system-x86_64`와 OVMF(`ovmf.fd`).
+
+```
+git clone --recursive https://github.com/nenoxcz/proxima
+cd proxima
+make            # bootloader.efi, kernel.elf, 사용자 프로그램, proxima.img
+make run        # QEMU로 실행 (코어 4개, 시리얼은 터미널로)
+make test       # 스케줄러 계획 코드 단위 시험 (호스트에서)
+```
+
+서브모듈 없이 받았다면 `git submodule update --init`. 코어 수는 `make run SMP=2`처럼 바꾼다.
+Windows에서는 `build.bat`.
+
+네트워크까지 쓰려면 QEMU에 랜카드를 붙인다:
+
+```
+qemu-system-x86_64 -M q35 -m 512M -smp 4 \
+  -drive if=pflash,format=raw,readonly=on,file=ovmf.fd \
+  -drive file=proxima.img,format=raw -serial stdio -vga std \
+  -netdev user,id=n0 -device e1000,netdev=n0
+```
+
+x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2APIC를 흉내 내지 못한다).
+
+## 터미널 명령
+
+앞글자만 쳐도 되고 한 글자 별칭이 있다. `a;b`로 잇고, `a&&b`는 앞이 성공할 때만,
+`cmd*3`은 세 번, `k 3-5,7`처럼 범위, `!!`는 직전 명령, `!r`은 r로 시작한 직전 명령, Tab은 완성,
+`? 이름`은 설명.
+
+| 명령 | 별칭 | 하는 일 |
+|---|---|---|
+| `run 이름` | `r` | 프로그램 실행 (`r spin`) |
+| `ps` / `kill PID` | `p` / `k` | 프로그램 목록 / 끝내기 (`k *`는 전부) |
+| `ls` / `cat 파일` | `l` / `c` | 파일 목록 / 내용 |
+| `write 파일 글` / `append` | `w` / `a` | 파일 쓰기 / 덧붙이기 (`\n`은 줄바꿈) |
+| `touch` / `rm` / `attr` | `t` / `x` / `at` | 빈 파일 만들기 / 지우기 / 속성 (`+r -r +s +h`) |
+| `df` | `df` | 디스크 공간 |
+| `mem` / `cpus` / `locks` | `m` / `cp` / `lk` | 메모리 / 코어별 사용률 / 락과 캐시 통계 |
+| `uptime` / `echo` / `clear` | `u` / `e` / `cl` | 켜진 시간 / 글 출력 / 화면 지우기 |
+| `serial on` / `alias` / `history` | `se` / `al` / `h` | 시리얼 출력 / 별칭 / 명령 기록 |
+| `kbench` | `kb` | 커널 기본 동작 비용 (APIC, 타이머, CR3, IPI) |
+| `id` / `su uid` / `cap -글자` | `i` / `su` / `ca` | 내 권한 / 사용자 바꾸기 / 능력 버리기 |
+| `date` / `lspci` | `d` / `pc` | 시계 (UTC) / PCI 장치 |
+| `net` / `ping IP [횟수]` / `udp IP 포트 글` | `n` / `pi` / `ud` | 네트워크 상태 / ping / UDP 보내기 |
+| `off` / `reboot` | `of` / `rb` | 전원 끄기 / 재시작 (관리자만) |
+
+## 사용자 프로그램 (`user/`)
+
+| 프로그램 | 하는 일 |
+|---|---|
+| `hello` | 화면 출력과 파일 읽기 |
+| `spin` / `nap` | 계속 바쁜 프로그램 / 자주 자는 프로그램 |
+| `storm` | yield, 파일 읽기, 묶음 호출, 매핑, 1ms 잠자기를 초당 몇 번 하는지 잼 |
+| `bench` | 시스템 콜 왕복, 시간 읽기, 파일 읽기 비용 |
+| `perm` | 권한 검사 시험 (관리자 13개, 일반 사용자 15개) |
+| `udp` | 호스트와 UDP 주고받기, ping 10번 |
+
+`user/proxima.h`가 시스템 콜 래퍼다.
+
+## 숫자 (QEMU TCG, 하드웨어 가속 없음)
+
+| 항목 | Proxima | Linux 6.8 (같은 조건) |
+|---|---|---|
+| getpid 왕복 | 35 ns | 450~523 ns |
+| yield, 코어 4개·프로그램 3개 | 약 100만~130만회/초 | 31만~49만회/초 |
+| 512B 읽기 (열기·닫기 포함) | 약 230만회/초 | 약 21만회/초 |
+| 커널 부팅 | 약 0.1~0.2초 | 약 2.6~2.9초 |
+| 켠 직후 RAM | 12MB | 38~44MB |
+| 커널 파일 | 약 150KB | 15MB |
+
+TCG 숫자는 실제 CPU와 다르고 호스트 사정에 따라 10~40% 흔들린다. 재는 법과 단계별 전후 비교,
+리눅스 비교의 공정하지 않은 점은 [docs/RABBIT_HOP.md](docs/RABBIT_HOP.md)에 있다.
+
+## 폴더
+
+```
+boot/        UEFI 부트로더
+kernel/
+  arch/      GDT, IDT, APIC, SMP, ACPI, CPU 기능 확인
+  mm/        물리 메모리, 페이지 테이블, 힙
+  sched/     스케줄러, 헤일메리 배분, ELF 로더
+  syscall/   시스템 콜과 Rabbit Gate
+  fs/        FAT32, 섹터 캐시, 파일 캐시
+  drivers/   AHCI, e1000, 키보드, 마우스, PCI, RTC, 시리얼
+  net/       네트워크 스택
+  gui/       프레임버퍼, 창, 터미널
+user/        사용자 프로그램
+tools/       디스크 이미지 만들기, FAT 검사 (fatcheck.py), 리눅스 비교
+tests/       호스트 단위 시험
+docs/        설계와 측정 기록
+```
+
+## 아직 없는 것
+
+하위 디렉터리 만들기와 긴 파일 이름 쓰기, TCP, 디스크·랜카드 인터럽트 (지금은 폴링),
+PCID (에뮬레이터에서 시험할 수 없어 보류), 시스템 콜 공유 링.
