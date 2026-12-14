@@ -140,6 +140,37 @@ static inline void* px_mem_map(unsigned long bytes) {
 }
 static inline long px_ncpu(void) { return px_syscall1(34, 0); }
 
+// Memory with addresses and rights you choose (what mmap/munmap/mprotect
+// need). prot: PX_VM_WRITE, PX_VM_FIXED (addr must then be page-aligned and
+// inside the program's memory window; whatever was there goes).
+#define PX_VM_WRITE 0x1
+#define PX_VM_FIXED 0x2
+static inline long px_vm_map(unsigned long addr, unsigned long len, int prot) {
+    return px_syscall3(36, (long)addr, (long)len, prot);
+}
+static inline long px_vm_unmap(void* addr, unsigned long len) { return px_syscall3(37, (long)addr, (long)len, 0); }
+static inline long px_vm_protect(void* addr, unsigned long len, int prot) {
+    return px_syscall3(38, (long)addr, (long)len, prot);
+}
+// Thread pointer (FS base) of the calling thread
+static inline long px_set_fs(const void* p) { return px_syscall1(35, (long)p); }
+// The usual x86-64 rule: the first word at the thread pointer points to
+// itself, so %fs:0 gives the thread pointer back without a system call
+static inline void* px_get_fs(void) {
+    void* p;
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(p));
+    return p;
+}
+// whence: 0 from start, 1 from here, 2 from end. Returns the new offset.
+static inline long px_seek(long fd, long off, int whence) { return px_syscall3(39, fd, off, whence); }
+// 0: real time, 1: time since boot. Nanoseconds.
+static inline long px_clock(int id) { return px_syscall1(40, id); }
+typedef struct { unsigned long size; unsigned int kind, attr; } px_stat_t;
+static inline long px_fstat(long fd, px_stat_t* st) { return px_syscall3(41, fd, (long)st, 0); }
+static inline long px_console_write(const void* buf, unsigned long len) {
+    return px_syscall3(42, (long)buf, (long)len, 0);
+}
+
 // Futex: sleep while *addr == expected (timeout_ms 0: no limit); wake up to n
 static inline long px_futex_wait(volatile int* addr, int expected, long timeout_ms) {
     return px_syscall3(32, (long)addr, (long)(unsigned)expected, timeout_ms);

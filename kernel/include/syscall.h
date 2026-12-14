@@ -38,7 +38,25 @@
 #define SYS_FUTEX_WAIT 32  // addr, expected, timeout ms (0: no limit): sleep while *addr == expected
 #define SYS_FUTEX_WAKE 33  // addr, count: how many woke
 #define SYS_NCPU      34   // cores online
-#define SYS_COUNT     35
+#define SYS_SET_FS    35   // thread pointer (FS base) for this thread
+#define SYS_VM_MAP    36   // addr (with PX_VM_FIXED), len, prot: address of zeroed memory
+#define SYS_VM_UNMAP  37   // addr, len
+#define SYS_VM_PROTECT 38  // addr, len, prot
+#define SYS_SEEK      39   // fd, offset, whence (0 set, 1 current, 2 end): new offset
+#define SYS_CLOCK     40   // 0 real time, 1 time since boot: nanoseconds
+#define SYS_FSTAT     41   // fd, px_stat_t*: size and kind
+#define SYS_CONSOLE_WRITE 42 // buf, len: bytes to the terminal (no NUL needed)
+#define SYS_COUNT     43
+
+// prot bits for SYS_VM_MAP and SYS_VM_PROTECT (memory is always readable)
+#define PX_VM_WRITE   0x1
+#define PX_VM_FIXED   0x2
+
+typedef struct {
+    uint64_t size;
+    uint32_t kind;          // 1 regular file, 2 terminal
+    uint32_t attr;          // FAT attributes
+} px_stat_t;
 
 // Errors (negative results)
 #define PX_EPERM   13      // the gate refused: an ability is missing
@@ -48,6 +66,7 @@
 #define PX_EINVAL  22
 #define PX_EAGAIN  11      // futex: the word no longer held the value
 #define PX_ENOMEM  12
+#define PX_EBADF    9
 #define PX_EFULL   24
 #define PX_ETIMEDOUT 110
 

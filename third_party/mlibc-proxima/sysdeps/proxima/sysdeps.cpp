@@ -1,0 +1,237 @@
+// mlibc on Proxima OS: each function mlibc needs from the system, done with
+// Proxima's own system calls (kernel/include/syscall.h).
+//
+// Files: mlibc's fd 0, 1, 2 are the terminal; mlibc fd N >= 3 is kernel
+// file N - 3. Errors come back from the kernel as -errno with the same
+// numbers Linux uses, so they pass straight through.
+#include <abi-bits/errno.h>
+#include <abi-bits/fcntl.h>
+#include <abi-bits/vm-flags.h>
+#include <bits/ensure.h>
+#include <limits.h>
+#include <mlibc/all-sysdeps.hpp>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+
+namespace {
+
+enum : long {
+	PX_EXIT = 2, PX_OPEN = 3, PX_READ = 4, PX_CLOSE = 5, PX_SLEEP = 6,
+	PX_GETPID = 9, PX_CREATE = 13, PX_FWRITE = 14,
+	PX_FUTEX_WAIT = 32, PX_FUTEX_WAKE = 33,
+	PX_SET_FS = 35, PX_VM_MAP = 36, PX_VM_UNMAP = 37, PX_VM_PROTECT = 38,
+	PX_SEEK = 39, PX_CLOCK = 40, PX_FSTAT = 41, PX_CONSOLE_WRITE = 42,
+};
+constexpr int PX_VM_WRITE = 1, PX_VM_FIXED = 2;
+constexpr int FIRST_FILE = 3;   // mlibc fd of kernel file 0
+
+struct px_stat { unsigned long size; unsigned int kind, attr; };
+
+inline long sc(long n, long a = 0, long b = 0, long c = 0) {
+	long ret;
+	asm volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+	return ret;
+}
+
+// The kernel's names are short FAT names in the root: drop a leading "/"
+inline const char *kpath(const char *p) {
+	while (*p == '/') p++;
+	return p;
+}
+
+inline int vm_prot(int prot) { return (prot & PROT_WRITE) ? PX_VM_WRITE : 0; }
+
+void fill_stat(struct stat *st, unsigned long size, bool terminal) {
+	memset(st, 0, sizeof(*st));
+	st->st_mode = terminal ? (S_IFCHR | 0620) : (S_IFREG | 0644);
+	st->st_size = (off_t)size;
+	st->st_nlink = 1;
+	st->st_blksize = 4096;
+	st->st_blocks = (blkcnt_t)((size + 511) / 512);
+}
+
+} // namespace
+
+namespace mlibc {
+
+void Sysdeps<LibcLog>::operator()(const char *message) {
+	sc(PX_CONSOLE_WRITE, (long)message, (long)strlen(message));
+	sc(PX_CONSOLE_WRITE, (long)"\n", 1);
+}
+
+void Sysdeps<LibcPanic>::operator()() {
+	sysdep<LibcLog>("mlibc: panic");
+	sysdep<Exit>(-1);
+}
+
+void Sysdeps<Exit>::operator()(int status) {
+	(void)status;
+	sc(PX_EXIT);
+	__builtin_unreachable();
+}
+
+pid_t Sysdeps<GetPid>::operator()() { return (pid_t)sc(PX_GETPID); }
+
+int Sysdeps<TpSet>::operator()(void *pointer) {
+	long r = sc(PX_SET_FS, (long)pointer);
+	return r < 0 ? (int)-r : 0;
+}
+
+// --- Memory ---
+
+int Sysdeps<AnonAllocate>::operator()(size_t size, void **pointer) {
+	long r = sc(PX_VM_MAP, 0, (long)size, PX_VM_WRITE);
+	if (r < 0) return (int)-r;
+	*pointer = (void *)r;
+	return 0;
+}
+
+int Sysdeps<AnonFree>::operator()(void *pointer, size_t size) {
+	long r = sc(PX_VM_UNMAP, (long)pointer, (long)size);
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<VmMap>::operator()(void *hint, size_t size, int prot, int flags, int fd, off_t offset, void **window) {
+	(void)fd; (void)offset;
+	if (!(flags & MAP_ANONYMOUS)) return ENODEV;   // file mappings: not yet
+	int p = vm_prot(prot) | ((flags & MAP_FIXED) ? PX_VM_FIXED : 0);
+	long r = sc(PX_VM_MAP, (flags & MAP_FIXED) ? (long)hint : 0, (long)size, p);
+	if (r < 0) return (int)-r;
+	*window = (void *)r;
+	return 0;
+}
+
+int Sysdeps<VmUnmap>::operator()(void *pointer, size_t size) {
+	long r = sc(PX_VM_UNMAP, (long)pointer, (long)size);
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<VmProtect>::operator()(void *pointer, size_t size, int prot) {
+	long r = sc(PX_VM_PROTECT, (long)pointer, (long)size, vm_prot(prot));
+	return r < 0 ? (int)-r : 0;
+}
+
+// --- Futex and time ---
+
+int Sysdeps<FutexWait>::operator()(int *pointer, int expected, const struct timespec *time) {
+	long ms = 0;   // 0: no limit
+	if (time) {
+		ms = (long)time->tv_sec * 1000 + (time->tv_nsec + 999999) / 1000000;
+		if (ms <= 0) ms = 1;
+	}
+	long r = sc(PX_FUTEX_WAIT, (long)pointer, (long)(unsigned)expected, ms);
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<FutexWake>::operator()(int *pointer, bool all) {
+	long r = sc(PX_FUTEX_WAKE, (long)pointer, all ? INT_MAX : 1);
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
+	long ns = sc(PX_CLOCK, clock == CLOCK_REALTIME ? 0 : 1);
+	*secs = ns / 1000000000L;
+	*nanos = ns % 1000000000L;
+	return 0;
+}
+
+int Sysdeps<Sleep>::operator()(clockid_t, time_t *secs, long *nanos) {
+	long ms = (long)*secs * 1000 + (*nanos + 999999) / 1000000;
+	while (ms > 0) {   // the kernel takes up to 10 minutes per call
+		long part = ms > 600000 ? 600000 : ms;
+		sc(PX_SLEEP, part);
+		ms -= part;
+	}
+	*secs = 0;
+	*nanos = 0;
+	return 0;
+}
+
+// --- Files ---
+
+int Sysdeps<Isatty>::operator()(int fd) {
+	return fd >= 0 && fd < FIRST_FILE ? 0 : ENOTTY;
+}
+
+int Sysdeps<Open>::operator()(const char *pathname, int flags, mode_t, int *fd) {
+	long r;
+	int acc = flags & O_ACCMODE;
+	if (acc == O_RDONLY) {
+		r = sc(PX_OPEN, (long)kpath(pathname));
+	} else if (acc == O_WRONLY && (flags & (O_CREAT | O_APPEND | O_TRUNC))) {
+		// Files are written in one go from the start, or appended to
+		r = sc(PX_CREATE, (long)kpath(pathname), (flags & O_APPEND) ? 1 : 0);
+	} else {
+		return EINVAL;    // read+write on one fd: not yet
+	}
+	if (r < 0) return (int)-r;
+	*fd = (int)r + FIRST_FILE;
+	return 0;
+}
+
+int Sysdeps<Close>::operator()(int fd) {
+	if (fd >= 0 && fd < FIRST_FILE) return 0;
+	long r = sc(PX_CLOSE, fd - FIRST_FILE);
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Read>::operator()(int fd, void *buf, size_t count, ssize_t *bytes_read) {
+	if (fd == 0) { *bytes_read = 0; return 0; }    // no keyboard input yet
+	if (fd < FIRST_FILE) return EBADF;
+	long r = sc(PX_READ, fd - FIRST_FILE, (long)buf, (long)count);
+	if (r < 0) return (int)-r;
+	*bytes_read = r;
+	return 0;
+}
+
+int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *bytes_written) {
+	long r;
+	if (fd == 1 || fd == 2) r = sc(PX_CONSOLE_WRITE, (long)buf, (long)count);
+	else if (fd < FIRST_FILE) return EBADF;
+	else r = sc(PX_FWRITE, fd - FIRST_FILE, (long)buf, (long)count);
+	if (r < 0) return (int)-r;
+	*bytes_written = r;
+	return 0;
+}
+
+int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offset) {
+	if (fd >= 0 && fd < FIRST_FILE) return ESPIPE;
+	long r = sc(PX_SEEK, fd - FIRST_FILE, (long)offset, whence);
+	if (r < 0) return (int)-r;
+	*new_offset = (off_t)r;
+	return 0;
+}
+
+int Sysdeps<Stat>::operator()(fsfd_target fsfdt, int fd, const char *path, int flags, struct stat *statbuf) {
+	(void)flags;
+	px_stat ps;
+	if (fsfdt == fsfd_target::fd || (fsfdt == fsfd_target::fd_path && (!path || !*path))) {
+		if (fd >= 0 && fd < FIRST_FILE) { fill_stat(statbuf, 0, true); return 0; }
+		long r = sc(PX_FSTAT, fd - FIRST_FILE, (long)&ps);
+		if (r < 0) return (int)-r;
+		fill_stat(statbuf, ps.size, false);
+		return 0;
+	}
+	long k = sc(PX_OPEN, (long)kpath(path));
+	if (k < 0) return (int)-k;
+	long r = sc(PX_FSTAT, k, (long)&ps);
+	sc(PX_CLOSE, k);
+	if (r < 0) return (int)-r;
+	fill_stat(statbuf, ps.size, false);
+	return 0;
+}
+
+} // namespace mlibc
+
+// Not in Proxima yet: mlibc calls these from code it always builds
+namespace mlibc {
+
+int Sysdeps<Dup2>::operator()(int, int, int) { return ENOSYS; }
+
+int Sysdeps<Recvfrom>::operator()(int, void *, size_t, int, struct sockaddr *, socklen_t *, ssize_t *) {
+	return ENOSYS;
+}
+
+} // namespace mlibc

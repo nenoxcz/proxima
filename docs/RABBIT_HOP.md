@@ -24,7 +24,8 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | Batch | 여러 요청을 묶어 처리 | `SYS_BATCH`: 시스템 콜 64개까지 한 번에 커널로. 호출 링: 넣어 두면 yield·sleep 때 처리. FAT 섹터는 모아서 이웃끼리 한 번에 쓰고, 디스크 명령 하나에 페이지 8장 |
 | Static | 컴파일 시점에 경로 확정 | 시스템 콜 점프 테이블, 자주 쓰는 3개는 어셈블리 즉답. 할 일 없는 yield는 스케줄러를 건너뜀. 시간은 공유 페이지에서 시스템 콜 없이 읽음 |
 | Thread | 한 프로그램이 여러 코어를 같이 씀 | 스레드는 대표 프로세스의 주소 공간·파일·권한을 공유, futex로 기다리기, 새 스레드는 FPU 상태를 물려받음 |
-| Huge | 큰 메모리는 큰 페이지로 | 프로그램이 받는 2MB 이상 블록은 2MB 페이지 (TLB 한 칸에 512배), 끝날 때 통째로 돌려줌 |
+| Huge | 큰 메모리는 큰 페이지로 | 프로그램이 받는 2MB 이상 블록은 2MB 페이지 (TLB 한 칸에 512배). 돌려줄 때 2MB째면 통째로, 일부면 그때만 4KB로 쪼갬 |
+| Shoot | 다른 코어의 TLB는 그 주소 공간을 쓰는 코어에만 | 메모리를 돌려주거나 읽기 전용으로 바꾸면, 지금 같은 CR3를 쓰는 코어에만 IPI를 보내 비움. 기다리는 쪽은 프로세스 락을 기다리면서도 비우기 요청에 답함 |
 
 ## 목표 (제안값, 실측 아님)
 
@@ -362,6 +363,43 @@ Windows와 macOS는 이 환경에서 띄울 수 없어 재지 않았다. TCG 숫
 - 시험: 틀린 값 0, 256MB를 받았다 돌려준 뒤 RAM 12MB, 코어 1·2·4개 storm과 종료, `kb`, UDP·ping, TCP 틀린 바이트 0,
   권한 13개 (루트 디렉터리가 한 섹터를 다 채워서 파일 만들기 때 디렉터리가 늘어나는 길도 지남), bench와 행렬 곱셈 그대로.
 
+### 10단계: C 라이브러리 (mlibc)
+
+그래픽(SwiftShader)과 일반 프로그램으로 가는 첫 단계. 후보는 mlibc와 musl이었고, musl은 리눅스 시스템 콜 번호와
+동작을 전제로 해서 mlibc를 골랐다 (MIT, 취미 OS용으로 만들어져 OS가 채울 함수가 정해져 있음).
+
+커널에 들어간 것:
+
+| 시스템 콜 | 하는 일 |
+|---|---|
+| 35 `SYS_SET_FS` | 이 스레드의 TLS 포인터 (FS base). 스케줄러가 스레드를 바꿀 때 값이 다를 때만 MSR을 씀 |
+| 36 `SYS_VM_MAP` | 0으로 채운 메모리, `PX_VM_FIXED`면 정한 주소에 (있던 것은 내림), 쓰기 여부 |
+| 37 `SYS_VM_UNMAP` | 돌려주기. 2MB 페이지 한가운데면 그 페이지만 4KB 표로 쪼개고 나머지는 그대로 |
+| 38 `SYS_VM_PROTECT` | 읽기 전용 / 쓰기 가능 |
+| 39 `SYS_SEEK`, 41 `SYS_FSTAT` | 파일 위치 옮기기, 크기 |
+| 40 `SYS_CLOCK` | 실제 시각 (부팅 때 CMOS 시계 + TSC), 부팅 뒤 시간 (ns) |
+| 42 `SYS_CONSOLE_WRITE` | 길이로 주는 터미널 출력 (NUL 필요 없음, 255바이트씩 나눠 올림) |
+
+- 프로그램 메모리 창은 4GB~1TB, 프로세스당 1GB. 기존 `SYS_MEM_MAP`도 같은 길을 쓴다.
+- 돌려주기·권한 바꾸기 뒤에는 TLB 비우기 (Shoot Hop). 다른 스레드가 쓰던 메모리를 돌려준 뒤 그 스레드가 읽으면
+  프로그램이 끝난다 (`vmtest` 마지막 단계로 확인. 비우기가 안 되면 옛 값을 읽고 "stale"을 찍게 되어 있음).
+- 시스템 콜이 확인한 뒤 다른 스레드가 그 메모리를 돌려줘서 커널이 페이지 폴트를 내면, 기계를 멈추지 않고 그 프로그램만 끝낸다.
+- ELF 로더: 프로그램 스택에 argc, argv, envp, aux 벡터 (AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY, AT_RANDOM)를 둔다.
+  메인 스택은 16KB에서 128KB로, 자리는 주소 공간 맨 위로 옮겨 프로그램이 시간 페이지(0x800000) 아래까지 올라갈 수 있게 했다.
+- 루트 디렉터리가 한 클러스터를 다 채워서 이미지 만들기에서 두 번째 클러스터를 이어 붙인다.
+
+mlibc 쪽 (`third_party/mlibc-proxima`): 연결부 `sysdeps.cpp`에 함수 23개 (파일, 메모리, futex, 시각, 잠자기, TLS, stat 등. 그중 dup2와 recvfrom은 아직 ENOSYS).
+`build.sh`가 mlibc를 정해진 커밋으로 받아 연결부를 넣고 `build/sysroot`에 설치한다. mlibc는 C++23을 써서 clang 19 이상이 필요하다
+(clang 18은 constexpr 완화와 별칭 템플릿 인자 추론이 없어 수십 군데에서 멈춤).
+
+- `chello`: printf, malloc 64번과 8MB 두 번, fopen·fread·fseek·ftell·rewind, stat, 없는 파일의 ENOENT, clock_gettime,
+  nanosleep 30ms, strftime, `_Thread_local`, snprintf, strtod. 14개 모두 통과. 크기 1MB (정적 링크, 아직 줄이지 않음).
+- `vmtest`: 시험 29개 통과, 마지막 단계에서 기대한 대로 페이지 폴트로 끝남.
+- 기존 시험: 코어 1·2·4개 storm과 종료, `kb`, bench (getpid 81~88 사이클, 묶음 66, 링 87~88로 9단계와 같음).
+
+남은 것: `pthread_create` (mlibc의 Clone을 커널 스레드 만들기와 잇기), 파일 mmap, 4MB 넘는 프로그램 (시간 페이지 옮기기),
+그다음 libc++, 그다음 SwiftShader.
+
 ## 다음 단계
 
 1. 디스크 완료 인터럽트 (디스크 대기를 인터럽트 켠 상태로 옮긴 뒤에. 지금은 디스크에 가는 횟수를 줄이는 쪽으로 감)
@@ -369,4 +407,4 @@ Windows와 macOS는 이 환경에서 띄울 수 없어 재지 않았다. TCG 숫
 3. 호출 링을 타이머 틱에도 비우기 (막히지 않는 호출만), 실제 CPU에서 링과 묶음 호출 다시 재기
 4. 인터럽트를 내는 장치가 늘면 IOAPIC으로 코어마다 나누기, e1000e로 MSI
 5. 실제 PC에서 HWP 터보, AVX, 2MB 페이지 재기 (`matmul`, `pages`)
-6. 그래픽: musl 같은 C 라이브러리부터, 그다음 Mesa lavapipe (Vulkan을 CPU로, MIT), 그다음 virtio-gpu 또는 실제 GPU 드라이버
+6. mlibc에 스레드 (pthread), 그다음 libc++ (Apache 2.0 + LLVM 예외), 그다음 SwiftShader (Vulkan을 CPU로, Apache 2.0, Subzero JIT), 그다음 virtio-gpu 또는 실제 GPU 드라이버

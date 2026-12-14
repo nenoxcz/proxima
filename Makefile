@@ -57,7 +57,7 @@ $(BUILD)/%.o: %.c
 kernel.elf: $(KERNEL_OBJS) linker.ld
 	$(LD) $(KERNEL_LDFLAGS) -T linker.ld -o $@ $(KERNEL_OBJS)
 
-USER_PROGS := hello.elf spin.elf nap.elf bench.elf storm.elf perm.elf udp.elf netwait.elf tcp.elf httpd.elf matmul.elf pages.elf
+USER_PROGS := hello.elf spin.elf nap.elf bench.elf storm.elf perm.elf udp.elf netwait.elf tcp.elf httpd.elf matmul.elf pages.elf vmtest.elf
 
 $(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h
 	@mkdir -p $(dir $@)
@@ -66,10 +66,26 @@ $(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h
 %.elf: $(BUILD)/user/%.o
 	$(LD) -Ttext 0x400000 -o $@ $<
 
+# Programs on mlibc (build it first: third_party/mlibc-proxima/build.sh).
+# Skipped when the sysroot is not there.
+SYSROOT ?= build/sysroot
+LIBC_DIR := $(SYSROOT)/usr
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf)
+LIBC_CC ?= clang-20
+LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
+               -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \
+               -fno-stack-protector -mno-red-zone -fno-pic
+$(BUILD)/user/libc/%.o: user/libc/%.c
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) -c $< -o $@
+$(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o
+	$(LD) -static -Ttext 0x400000 -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< \
+	      $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
+
 limine/BOOTX64.EFI:
 	@echo "limine/BOOTX64.EFI is missing. Run: git submodule update --init" && exit 1
 
-proxima.img: bootloader.efi kernel.elf $(USER_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
+proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img

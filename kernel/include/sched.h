@@ -95,6 +95,7 @@ typedef struct process {
     int threads;                // leader: live threads besides itself
     spinlock_t mm_lock;         // leader: page table edits by any of its threads
     uint64_t anon_next;         // leader: where SYS_MEM_MAP puts the next block
+    uint64_t fs_base;           // this thread's FS base (thread pointer)
     uint64_t anon_bytes;        // leader: bytes handed out so far
 } process_t;
 

@@ -63,6 +63,7 @@ uint64_t interrupt_handler(struct regs* r) {
     }
 
     if (r->int_no == LAPIC_RESCHED_VECTOR) {   // another core woke us
+        smp_tlb_service();                     // or asked for a TLB flush
         this_cpu()->ticks++;                   // counted with timer ticks in irq/s
         lapic_eoi();
         return schedule((uint64_t)r, 0);
@@ -117,6 +118,19 @@ uint64_t interrupt_handler(struct regs* r) {
         write_serial("[INT] User program fault, vector "); write_serial_hex(r->int_no);
         write_serial(" at RIP "); write_serial_hex(r->rip); write_serial("\n");
         return sched_exit_current((uint64_t)r);
+    }
+    if (r->int_no == 14 && this_cpu()->current) {
+        // A system call touched program memory that another thread of the
+        // same program unmapped after the call checked it. The program
+        // broke its own rules: stop it, not the machine. (Calls that copy
+        // program memory hold no lock while they copy.)
+        uint64_t cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        if (cr2 < 0x0000800000000000ULL) {
+            write_serial("[INT] System call hit unmapped program memory at ");
+            write_serial_hex(cr2); write_serial("\n");
+            return sched_exit_current((uint64_t)r);
+        }
     }
     if (r->int_no < 32) {
         write_serial("[INT] Exception occurred. System halted.\n");

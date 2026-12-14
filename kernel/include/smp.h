@@ -72,6 +72,13 @@ struct cpu {
     // The reaper never frees a program that a core still has loaded here.
     void* volatile lazy_mm;
     uint64_t cr3_kept;             // switches that skipped the CR3 reload
+    // Page tables loaded on this core right now (a program's, or 0 / the
+    // kernel's). A core that unmaps a program's memory asks every core with
+    // the same tables loaded to flush its TLB and waits for the answer.
+    volatile uint64_t live_cr3;
+    volatile uint32_t tlb_flush_req;
+    uint64_t tlb_flushes;          // flushes done for other cores
+    uint64_t fs_live;              // FS base in this core's MSR (thread pointer)
 };
 
 // Sleep Hop: an AP's LAPIC timer fires once, only when it has to:
@@ -115,6 +122,12 @@ uint64_t smp_ap_mask(void);    // online CPUs except CPU 0, as a bit mask
 void smp_timer_oneshot(uint64_t tsc_from_now);    // arm this CPU's timer; 0 stops it
 uint32_t smp_timer_period_ms(struct cpu* c);
 void smp_kick(int cpu);        // wake-up IPI: makes that CPU run the scheduler
+// Flush the TLB on every core that has the page tables at cr3 loaded, this
+// one included, and wait until they all have. Interrupts may be off.
+void smp_tlb_shootdown(uint64_t cr3);
+// Answer a pending flush request; call it wherever this core spins with
+// interrupts off on something another core may hold while it waits on us.
+void smp_tlb_service(void);
 extern uint64_t tsc_per_ms;    // TSC ticks per millisecond, 0 if unknown
 // Uptime from the TSC: ms = high 64 bits of (rdtsc - tsc_boot) * tsc_ms_mult.
 // Both stay 0 until the TSC is calibrated (the PIT count is used until then).

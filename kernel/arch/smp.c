@@ -211,6 +211,42 @@ void smp_kick(int cpu) {
     lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
 }
 
+static inline void reload_cr3(void) {
+    __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" : : : "rax", "memory");
+}
+
+void smp_tlb_service(void) {
+    struct cpu* c = this_cpu();
+    if (__atomic_load_n(&c->tlb_flush_req, __ATOMIC_ACQUIRE)) {
+        reload_cr3();
+        c->tlb_flushes++;
+        __atomic_store_n(&c->tlb_flush_req, 0, __ATOMIC_RELEASE);
+    }
+}
+
+void smp_tlb_shootdown(uint64_t cr3) {
+    struct cpu* me = this_cpu();
+    reload_cr3();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   // tables changed before we look
+    uint64_t waiting = 0;
+    for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) {
+        struct cpu* c = &cpus[i];
+        if (c == me || !c->online) continue;
+        if ((__atomic_load_n(&c->live_cr3, __ATOMIC_ACQUIRE) & ~0xFFFULL) != cr3) continue;
+        __atomic_store_n(&c->tlb_flush_req, 1, __ATOMIC_RELEASE);
+        lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
+        waiting |= 1ULL << i;
+    }
+    while (waiting) {
+        for (int i = 0; i < 64; i++) {
+            if (!(waiting & (1ULL << i))) continue;
+            if (!__atomic_load_n(&cpus[i].tlb_flush_req, __ATOMIC_ACQUIRE)) waiting &= ~(1ULL << i);
+        }
+        smp_tlb_service();             // someone may be waiting on us too
+        __asm__ volatile("pause");
+    }
+}
+
 uint64_t smp_ap_mask(void) {
     uint64_t mask = 0;
     for (int i = 1; i < cpu_count && i < 64; i++) {

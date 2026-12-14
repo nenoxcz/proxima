@@ -201,6 +201,8 @@ def main():
         matmul_data = f.read()
     with open("pages.elf", "rb") as f:
         pages_data = f.read()
+    with open("vmtest.elf", "rb") as f:
+        vmtest_data = f.read()
         
     def allocate_file(data):
         nonlocal next_cluster
@@ -247,6 +249,7 @@ def main():
     httpd_cluster, httpd_size = allocate_file(httpd_data)
     matmul_cluster, matmul_size = allocate_file(matmul_data)
     pages_cluster, pages_size = allocate_file(pages_data)
+    vmtest_cluster, vmtest_size = allocate_file(vmtest_data)
     
     # Create BOOT directory data (Cluster next_cluster)
     boot_dir_cluster = next_cluster
@@ -291,6 +294,22 @@ def main():
     
     root_dir_offset = (start_lba + 2032) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data
+
+    # The root's first cluster holds 16 entries; the rest go in a second
+    # cluster chained after it (cluster 2 -> root2)
+    root2_data = bytearray(512)
+    root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x00, vmtest_cluster, vmtest_size)
+    # Programs built on mlibc, when they were built (see the Makefile)
+    slot = 1
+    for fname in ("chello.elf",):
+        if os.path.exists(fname):
+            with open(fname, "rb") as f:
+                cl, sz = allocate_file(f.read())
+            base, ext = fname.upper().split(".")
+            root2_data[slot * 32:(slot + 1) * 32] = make_dir_entry(base, ext, 0x00, cl, sz)
+            slot += 1
+    root2_cluster, _ = allocate_file(root2_data)
+    fat[8:12] = root2_cluster.to_bytes(4, 'little')
     
     # Write FAT tables back to disk
     fat1_offset = part_offset + 32 * 512

@@ -1,0 +1,23 @@
+# mlibc needs C++23 features that clang 18 lacks: use clang 19 or newer
+[binaries]
+c = ['clang-20', '--target=x86_64-unknown-none-elf']
+cpp = ['clang++-20', '--target=x86_64-unknown-none-elf']
+c_ld = 'lld'
+cpp_ld = 'lld'
+ar = 'llvm-ar-20'
+ranlib = 'llvm-ranlib-20'
+strip = 'llvm-strip-20'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'proxima'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+
+[built-in options]
+# g++ and clang++ define _GNU_SOURCE for C++ on Linux targets; mlibc's own
+# C++ sources expect it, and a bare ELF target leaves it out
+cpp_args = ['-D_GNU_SOURCE']

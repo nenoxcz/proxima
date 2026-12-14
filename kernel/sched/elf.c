@@ -43,9 +43,20 @@ typedef struct {
 
 
 #define PF_W 2
-#define USER_STACK_TOP   0x701000ULL      // stack grows down from here
-#define USER_STACK_PAGES 4
-#define ELF_LOAD_TOP     (USER_STACK_TOP - USER_STACK_PAGES * 4096ULL - 0x10000)
+// The main thread's stack sits at the top of user memory (one unmapped page
+// above it), so programs can load up to the shared time page
+#define USER_STACK_TOP   0x00007FFFFFFFF000ULL   // stack grows down from here
+#define USER_STACK_PAGES 32                       // 128 KB
+#define ELF_LOAD_TOP     TIME_PAGE_VIRT
+
+// Aux vector keys a C library reads at startup (same numbers as Linux)
+#define AT_NULL   0
+#define AT_PHDR   3
+#define AT_PHENT  4
+#define AT_PHNUM  5
+#define AT_PAGESZ 6
+#define AT_ENTRY  9
+#define AT_RANDOM 25
 
 // Where the bytes come from: the shared file cache, or (only when the cache
 // is full) a private copy of the file
@@ -204,13 +215,52 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     src.buf = NULL;
 
     // User stack: USER_STACK_PAGES pages below USER_STACK_TOP
+    uint8_t* top_page = NULL;
     for (int i = 1; i <= USER_STACK_PAGES; i++) {
         void* sp = pmm_alloc_zeroed();
         if (!sp) return NULL;
+        if (i == 1) top_page = (uint8_t*)((uint64_t)sp + HHDM_OFFSET);
         vmm_map_page(pml4, USER_STACK_TOP - (uint64_t)i * 4096, (uint64_t)sp,
                      PTE_PRESENT | PTE_WRITE | PTE_USER);
     }
-    uint64_t user_stack_virt = USER_STACK_TOP - 4096;
+
+    // What the program finds on its stack, as on other x86-64 systems:
+    // argc, argv[], NULL, envp[] (empty), NULL, aux vector. At the top of
+    // the page: the program's name and 16 random bytes. RSP is left at
+    // 8 mod 16 (as just after a call), so _start written in C still lines
+    // up; a C library's crt1 aligns for itself.
+    uint64_t phdr_va = 0;
+    for (int i = 0; i < eh.e_phnum; i++)
+        if (phdr[i].p_type == PT_LOAD && eh.e_phoff >= phdr[i].p_offset &&
+            eh.e_phoff - phdr[i].p_offset < phdr[i].p_filesz)
+            phdr_va = phdr[i].p_vaddr + (eh.e_phoff - phdr[i].p_offset);
+    uint64_t page_va = USER_STACK_TOP - 4096;
+    uint32_t off = 4096 - 16;                      // random bytes
+    uint64_t rnd_va = page_va + off;
+    for (int i = 0; i < 16; i += 8) {
+        uint64_t x = elf_rdtsc() * 0x9E3779B97F4A7C15ULL;
+        x ^= x >> 29;
+        memcpy(top_page + off + i, &x, 8);
+    }
+    char argv0[13];
+    int an = 0;
+    for (int i = 0; name[i] && an < 8; i++) argv0[an++] = name[i];
+    argv0[an++] = '.';
+    for (int i = 0; ext[i] && i < 3; i++) argv0[an++] = ext[i];
+    argv0[an++] = 0;
+    off -= (uint32_t)an;
+    memcpy(top_page + off, argv0, (size_t)an);
+    uint64_t argv0_va = page_va + off;
+    uint64_t words[] = {
+        1, argv0_va, 0,                            // argc, argv[0], end of argv
+        0,                                         // end of envp
+        AT_PHDR, phdr_va, AT_PHENT, sizeof(Elf64_Phdr), AT_PHNUM, eh.e_phnum,
+        AT_PAGESZ, 4096, AT_ENTRY, eh.e_entry, AT_RANDOM, rnd_va, AT_NULL, 0,
+    };
+    off = (off - (uint32_t)sizeof words) & ~15U;
+    off -= 8;                                      // 8 mod 16
+    memcpy(top_page + off, words, sizeof words);
+    uint64_t user_rsp = page_va + off;
     uint64_t tpp = __atomic_load_n(&time_page_phys, __ATOMIC_ACQUIRE);
     if (tpp) vmm_map_page(pml4, TIME_PAGE_VIRT, tpp, PTE_PRESENT | PTE_USER | PTE_SHARED);
     uint8_t* elf_buf = NULL;
@@ -241,7 +291,7 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     memset(r, 0, sizeof(struct regs));
     
     r->ss = 0x1B;                              // User Data Selector
-    r->rsp = user_stack_virt + 4088;           // User stack top
+    r->rsp = user_rsp;                         // argc, argv, envp, auxv
     r->rflags = 0x202;                         // IF = 1
     r->cs = 0x23;                              // User Code Selector
     r->rip = ehdr->e_entry;                    // Entry point from ELF Header

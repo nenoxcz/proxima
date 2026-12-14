@@ -14,6 +14,8 @@
 #include "fcache.h"
 #include "net.h"
 #include "futex.h"
+#include "uvm.h"
+#include "rtc.h"
 
 
 // --- Rabbit Gate --------------------------------------------------------
@@ -198,11 +200,24 @@ static void sys_write(struct regs* r) {
     r->rax = 0;
 }
 
+// The process lock. While it waits, it answers TLB flush requests: the
+// holder may be unmapping memory and waiting for this very core to flush.
+static inline void mm_lock_take(process_t* g) {
+    while (__atomic_exchange_n(&g->mm_lock.locked, 1, __ATOMIC_ACQUIRE)) {
+        g->mm_lock.contended++;
+        while (__atomic_load_n(&g->mm_lock.locked, __ATOMIC_RELAXED)) {
+            smp_tlb_service();
+            __asm__ volatile("pause");
+        }
+    }
+    g->mm_lock.acquired++;
+}
+
 static void sys_exit(struct regs* r) {
     (void)r;
     process_t* g = proc_group(current_process);
     sched_quiesce_group(current_process);  // its other threads stop first
-    spin_lock(&g->mm_lock);
+    mm_lock_take(g);
     syscall_close_all(g);                  // files being written are saved
     spin_unlock(&g->mm_lock);
     sched_exit();
@@ -225,52 +240,108 @@ static void sys_thread_create(struct regs* r) {
     r->rax = (uint64_t)sched_thread_create(entry, stack, r->rdx);
 }
 
-// Zeroed memory for the program (heap, thread stacks). Blocks are never
-// given back before the program ends; a page between blocks stays unmapped
-// so running off the end of one faults instead of landing in the next.
-// Huge Hop: a block of 2 MB or more starts on a 2 MB boundary and its whole
-// 2 MB pieces are large pages (one TLB entry instead of 512, no page
-// tables); the tail, or any piece when no 2 MB of free memory is left in
-// one run, uses 4 KB pages.
-#define ANON_BASE  0x100000000ULL
-#define ANON_LIMIT (1ULL << 30)           // bytes one process may ask for
-#define HUGE_SIZE  (512 * PAGE_SIZE)
-uint64_t anon_huge_pages, anon_small_pages;   // for `locks`
+// Zeroed memory for the program (heap, thread stacks, anything mlibc's
+// malloc and mmap want): see mm/uvm.c. mm_lock is held (dispatch).
 static void sys_mem_map(struct regs* r) {
-    process_t* g = proc_group(current_process);   // mm_lock held (dispatch)
-    uint64_t len = (r->rdi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-    if (!len || r->rdi > ANON_LIMIT || g->anon_bytes + len > ANON_LIMIT) {
-        r->rax = (uint64_t)-PX_ENOMEM;
+    r->rax = (uint64_t)uvm_map(proc_group(current_process), 0, r->rdi, UVM_WRITE);
+}
+static void sys_vm_map(struct regs* r) {
+    int prot = (r->rdx & PX_VM_WRITE ? UVM_WRITE : 0) | (r->rdx & PX_VM_FIXED ? UVM_FIXED : 0);
+    r->rax = (uint64_t)uvm_map(proc_group(current_process), r->rdi, r->rsi, prot);
+}
+static void sys_vm_unmap(struct regs* r) {
+    r->rax = (uint64_t)uvm_unmap(proc_group(current_process), r->rdi, r->rsi);
+}
+static void sys_vm_protect(struct regs* r) {
+    r->rax = (uint64_t)uvm_protect(proc_group(current_process), r->rdi, r->rsi,
+                                   r->rdx & PX_VM_WRITE ? UVM_WRITE : 0);
+}
+
+// Thread pointer: mlibc keeps each thread's control block behind FS
+static void sys_set_fs(struct regs* r) {
+    uint64_t v = r->rdi;
+    if (v >= USER_TOP) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    current_process->fs_base = v;
+    wrmsr(0xC0000100, v);
+    this_cpu()->fs_live = v;
+    r->rax = 0;
+}
+
+static void sys_seek(struct regs* r) {
+    process_t* g = proc_group(current_process);
+    int fd = (int)r->rdi;
+    if (fd < 0 || fd >= MAX_FD || !g->fds[fd].is_open) { r->rax = (uint64_t)-PX_EBADF; return; }
+    file_t* f = &g->fds[fd];
+    int64_t size = f->writing ? (int64_t)f->wlen : (int64_t)f->size;
+    int64_t base = r->rdx == 0 ? 0 : r->rdx == 1 ? (int64_t)f->offset : r->rdx == 2 ? size : -1;
+    int64_t to = base + (int64_t)r->rsi;
+    if (base < 0 || to < 0 || to > 0xFFFFFFFFLL || f->writing) {   // writes only append
+        r->rax = (uint64_t)-PX_EINVAL;
         return;
     }
-    if (!g->anon_next) g->anon_next = ANON_BASE;
-    uint64_t at = g->anon_next;
-    if (len >= HUGE_SIZE) at = (at + HUGE_SIZE - 1) & ~(HUGE_SIZE - 1);
-    g->anon_next = at + len + PAGE_SIZE;
-    uint64_t* pml4 = (uint64_t*)(g->cr3 + HHDM_OFFSET);
-    uint64_t off = 0;
-    while (off < len) {
-        if (len - off >= HUGE_SIZE) {
-            void* big = pmm_alloc_2m_zeroed();
-            if (big) {
-                vmm_map_page(pml4, at + off, (uint64_t)big,
-                             PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_HUGE);
-                g->anon_bytes += HUGE_SIZE;
-                anon_huge_pages++;
-                off += HUGE_SIZE;
-                continue;
-            }
-        }
-        uint64_t end = len - off >= HUGE_SIZE ? off + HUGE_SIZE : len;
-        for (; off < end; off += PAGE_SIZE) {
-            void* pg = pmm_alloc_zeroed();
-            if (!pg) { r->rax = (uint64_t)-PX_ENOMEM; return; }   // freed at exit
-            vmm_map_page(pml4, at + off, (uint64_t)pg, PTE_PRESENT | PTE_WRITE | PTE_USER);
-            g->anon_bytes += PAGE_SIZE;
-            anon_small_pages++;
-        }
+    f->offset = (uint32_t)to;
+    r->rax = (uint64_t)to;
+}
+
+static void sys_fstat(struct regs* r) {
+    process_t* g = proc_group(current_process);
+    int fd = (int)r->rdi;
+    if (fd < 0 || fd >= MAX_FD || !g->fds[fd].is_open) { r->rax = (uint64_t)-PX_EBADF; return; }
+    if (!user_range_ok(r->rsi, sizeof(px_stat_t), 1)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    file_t* f = &g->fds[fd];
+    px_stat_t* st = (px_stat_t*)r->rsi;
+    st->size = f->writing ? f->wlen : f->size;
+    st->kind = 1;
+    st->attr = 0;
+    r->rax = 0;
+}
+
+// Real time = clock at boot (CMOS, read once) + time since boot
+static uint64_t ns_since_boot(void) {
+    if (!tsc_per_ms) return sched_now_ms() * 1000000ULL;
+    uint64_t t;
+    __asm__ volatile("rdtsc; shl $32, %%rdx; or %%rdx, %%rax" : "=a"(t) : : "rdx");
+    uint64_t d = t - tsc_boot;     // whole ms, then the part of a ms
+    return d / tsc_per_ms * 1000000ULL + d % tsc_per_ms * 1000000ULL / tsc_per_ms;
+}
+static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+static uint64_t boot_epoch_ns;
+static void sys_clock(struct regs* r) {
+    uint64_t up = ns_since_boot();
+    if (r->rdi == 1) { r->rax = up; return; }
+    if (!boot_epoch_ns) {
+        rtc_time_t t;
+        rtc_read(&t);
+        int64_t secs = days_from_civil(t.year, t.month, t.day) * 86400 + t.hour * 3600 + t.min * 60 + t.sec;
+        boot_epoch_ns = (uint64_t)secs * 1000000000ULL - up;
     }
-    r->rax = at;
+    r->rax = boot_epoch_ns + up;
+}
+
+// Bytes to the terminal; unlike SYS_WRITE they need no NUL and may hold any
+// length (posted in pieces of up to 255)
+static void sys_console_write(struct regs* r) {
+    uint64_t buf = r->rdi, len = r->rsi;
+    if (len > (1 << 20) || !user_range_ok(buf, len, 0)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    char line[256];
+    for (uint64_t done = 0; done < len;) {
+        int n = 0;
+        while (done < len && n < 255) {
+            char ch = ((const char*)buf)[done++];
+            if (ch) line[n++] = ch;
+        }
+        line[n] = 0;
+        if (syscall_serial_echo) write_serial(line);
+        if (n) terminal_post(line);
+    }
+    r->rax = len;
 }
 
 static void sys_futex_wait(struct regs* r) {
@@ -705,6 +776,14 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_FUTEX_WAIT] = sys_futex_wait,
     [SYS_FUTEX_WAKE] = sys_futex_wake,
     [SYS_NCPU]      = sys_ncpu,
+    [SYS_SET_FS]    = sys_set_fs,
+    [SYS_VM_MAP]    = sys_vm_map,
+    [SYS_VM_UNMAP]  = sys_vm_unmap,
+    [SYS_VM_PROTECT] = sys_vm_protect,
+    [SYS_SEEK]      = sys_seek,
+    [SYS_CLOCK]     = sys_clock,
+    [SYS_FSTAT]     = sys_fstat,
+    [SYS_CONSOLE_WRITE] = sys_console_write,
 };
 
 // One byte per call: the abilities it needs (Rabbit Gate, the low bits)
@@ -721,6 +800,11 @@ static const uint8_t syscall_flags[SYS_COUNT] = {
     [SYS_CREATE]   = CAP_FS_WRITE | SC_LOCK,
     [SYS_FWRITE]   = SC_LOCK,
     [SYS_MEM_MAP]  = SC_LOCK,
+    [SYS_VM_MAP]   = SC_LOCK,
+    [SYS_VM_UNMAP] = SC_LOCK,
+    [SYS_VM_PROTECT] = SC_LOCK,
+    [SYS_SEEK]     = SC_LOCK,
+    [SYS_FSTAT]    = SC_LOCK,
     [SYS_UNLINK]   = CAP_FS_WRITE,
     [SYS_UDP_SEND] = CAP_NET,
     [SYS_UDP_RECV] = CAP_NET,
@@ -747,7 +831,7 @@ static inline void run_call(uint64_t nr, struct regs* t) {
         return;
     }
     if (f & SC_LOCK) {
-        spin_lock(&g->mm_lock);
+        mm_lock_take(g);
         syscall_table[nr](t);
         spin_unlock(&g->mm_lock);
     } else {

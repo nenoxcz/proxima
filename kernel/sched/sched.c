@@ -310,6 +310,7 @@ static void free_user_space(uint64_t pml4_phys) {
 
 static inline void load_kernel_cr3(struct cpu* c) {
     __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)kernel_pml4 - HHDM_OFFSET) : "memory");
+    __atomic_store_n(&c->live_cr3, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&c->lazy_mm, NULL, __ATOMIC_RELEASE);
 }
 
@@ -649,6 +650,11 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
         __asm__ volatile("mov %%cr3, %0" : "=r"(live_cr3));
         if ((live_cr3 & ~0xFFFULL) == next->cr3) c->cr3_kept++;
         else __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3) : "memory");
+        __atomic_store_n(&c->live_cr3, next->cr3, __ATOMIC_RELEASE);
+        if (c->fs_live != next->fs_base) {     // thread pointer (TLS)
+            wrmsr(0xC0000100, next->fs_base);
+            c->fs_live = next->fs_base;
+        }
         __atomic_store_n(&c->lazy_mm, NULL, __ATOMIC_RELEASE);
         pick_timer(c, next, now);
         return next->rsp;

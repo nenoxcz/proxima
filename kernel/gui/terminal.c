@@ -814,6 +814,10 @@ static void cmd_locks(const char* arg) {
     locks_out("program memory: ");
     locks_num(anon_huge_pages, 1); locks_out(" 2MB pages, ");
     locks_num(anon_small_pages, 1); locks_out(" 4KB pages\n");
+    uint64_t fl = 0;
+    for (int i = 0; i < cpu_count; i++) fl += cpus[i].tlb_flushes;
+    locks_out("TLB flushes asked by other cores: ");
+    locks_num(fl, 1); locks_out("\n");
 }
 
 // --- Shell: short commands that chain like a line of thought ---------------
