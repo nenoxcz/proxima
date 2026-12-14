@@ -8,8 +8,8 @@
 // then measures how much CPU each program actually wants and keeps adjusting:
 // programs that keep their core busy stay on a core of their own, programs
 // that mostly sleep get squeezed together onto shared cores, and the freed
-// cores go to whoever needs them. Core 0 stays with the OS when there are
-// other cores.
+// cores go to whoever needs them. Core 0 runs programs too, but it also
+// takes the interrupts and keeps the books, so it is handed out last.
 //
 // Pure functions, no locks or globals, unit-tested on the host
 // (tests/hailmary_test.c). Core counts and masks come from Tablely's planner
@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
     uint64_t shared_mask; // in/out: cores of the shared group
     uint64_t spawn_mask;  // out: where a program started before the next plan runs
+    uint64_t late_mask;   // in: cores given out last (core 0, which takes the interrupts)
 } hm_state_t;
 
 // Smooth a new sample into the running demand (half old, half new)

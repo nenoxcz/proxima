@@ -207,7 +207,7 @@ uint32_t smp_timer_period_ms(struct cpu* c) {
 
 void smp_kick(int cpu) {
     struct cpu* c = &cpus[cpu];
-    if (cpu == 0 || !c->online || c == this_cpu()) return;
+    if (!c->online || c == this_cpu()) return;
     // A locked exchange, so that what the caller stored before (an inbox
     // entry, a wake flag) is seen by the target before it can clear `kicked`
     // and miss both the store and this IPI

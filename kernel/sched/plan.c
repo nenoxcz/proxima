@@ -39,6 +39,11 @@ static uint32_t popcount64(uint64_t v) {
 
 void sched_pick_cpus(uint64_t all_mask, const uint32_t* counts, const uint64_t* current,
                      uint64_t* out, int n) {
+    sched_pick_cpus_late(all_mask, 0, counts, current, out, n);
+}
+
+void sched_pick_cpus_late(uint64_t all_mask, uint64_t late, const uint32_t* counts,
+                          const uint64_t* current, uint64_t* out, int n) {
     uint64_t used = 0;
     // First pass: keep cores each demand already holds, lowest first.
     for (int i = 0; i < n; i++) {
@@ -51,13 +56,17 @@ void sched_pick_cpus(uint64_t all_mask, const uint32_t* counts, const uint64_t* 
         }
         used |= out[i];
     }
-    // Second pass: fill the rest from the lowest free cores.
+    // Second pass: fill the rest from the lowest free cores, the `late`
+    // ones only once no other core is free.
     for (int i = 0; i < n; i++) {
-        for (int cpu = 0; cpu < SCHED_MAX_CPUS && popcount64(out[i]) < counts[i]; cpu++) {
-            uint64_t bit = 1ULL << cpu;
-            if ((all_mask & bit) && !(used & bit)) {
-                out[i] |= bit;
-                used |= bit;
+        for (int round = 0; round < 2; round++) {
+            uint64_t from = all_mask & (round ? late : ~late);
+            for (int cpu = 0; cpu < SCHED_MAX_CPUS && popcount64(out[i]) < counts[i]; cpu++) {
+                uint64_t bit = 1ULL << cpu;
+                if ((from & bit) && !(used & bit)) {
+                    out[i] |= bit;
+                    used |= bit;
+                }
             }
         }
     }

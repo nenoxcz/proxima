@@ -364,7 +364,7 @@ static void sys_futex_wait(struct regs* r) {
 static void sys_futex_wake(struct regs* r) {
     r->rax = (uint64_t)futex_wake(r->rdi, (uint32_t)r->rsi);
 }
-// Cores programs can use (core 0 is left out when there are others)
+// Cores programs can use (all of them)
 static void sys_ncpu(struct regs* r) {
     r->rax = (uint64_t)sched_program_cores();
 }

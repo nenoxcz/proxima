@@ -27,4 +27,9 @@ int sched_share_cpus(uint32_t total, const cpu_demand_t* demands, int n, uint32_
 void sched_pick_cpus(uint64_t all_mask, const uint32_t* counts, const uint64_t* current,
                      uint64_t* out, int n);
 
+// The same, but free cores in `late` are handed out only after every other
+// free core (the kernel puts core 0 there: it also takes the interrupts)
+void sched_pick_cpus_late(uint64_t all_mask, uint64_t late, const uint32_t* counts,
+                          const uint64_t* current, uint64_t* out, int n);
+
 #endif

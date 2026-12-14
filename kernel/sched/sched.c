@@ -45,7 +45,7 @@ spinlock_t proc_lock = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
 static int next_pid = 1;
 
-static hm_state_t hm_state = { 0, 0 };
+static hm_state_t hm_state = { 0, 0, 1 };  // core 0 is handed out last
 static volatile int plan_dirty = 0;     // a program started or ended
 static volatile int dead_pending = 0;   // programs waiting to be freed
 static uint64_t last_plan_tsc = 0;
@@ -72,9 +72,10 @@ uint64_t sched_now_ms(void) {
     return (uint64_t)(((unsigned __int128)(rdtsc() - tsc_boot) * m) >> 64);
 }
 
+// Every core runs programs. Core 0 also takes the device interrupts and
+// keeps the books (planning, freeing), so the planner gives it out last.
 static uint64_t program_pool(void) {
-    uint64_t aps = smp_ap_mask();
-    return aps ? aps : 1; // only core 0 when it is alone
+    return smp_ap_mask() | 1;
 }
 
 #define irq_off irq_save
@@ -257,11 +258,13 @@ void sched_init_process(process_t* p, const char* name) {
     *(uint32_t*)&p->fpu[24] = 0x1F80;
 }
 
-// The core in mask with the fewest shared programs homed on it
+// The core in mask with the fewest shared programs homed on it. On a tie
+// another core wins over core 0, which also has the interrupts.
 static int least_loaded(uint64_t mask) {
     int best = -1;
-    for (int i = 0; i < cpu_count && i < 64; i++) {
-        if (!((mask >> i) & 1)) continue;
+    for (int k = 1; k <= cpu_count && k <= 64; k++) {
+        int i = k % cpu_count;  // cores 1, 2, ..., then 0
+        if (i >= 64 || !((mask >> i) & 1)) continue;
         if (best < 0 || home_count[i] < home_count[best]) best = i;
     }
     return best < 0 ? 0 : best;
@@ -290,10 +293,10 @@ void sched_add(process_t* p) {
     // creator): no IPI comes, and the creator may hold the core on a long
     // alone-timer. Cut that to one slice so the newcomer gets a turn soon.
     struct cpu* me = this_cpu();
-    if (home == me->index && me->index != 0 && me->current) {
+    if (home == me->index && me->current) {
         uint64_t t = rdtsc(), want = t + SLICE_MS * tsc_ms();
-        if (!me->timer_deadline || me->timer_deadline > want) {
-            me->timer_mode = SMP_TIMER_FAST;
+        if (!me->timer_deadline || me->timer_deadline <= t || me->timer_deadline > want) {
+            if (me->index != 0) me->timer_mode = SMP_TIMER_FAST;
             smp_timer_oneshot(want - t);
             me->timer_deadline = want;
         }
@@ -529,8 +532,8 @@ static void replan(uint64_t now) {
         int from = p->home;
         cpus[from].scan = 1;
         if (p->state == TASK_RUNNING && p->cpu >= 0) cpus[p->cpu].scan = 1;
-        if (from != 0) smp_kick(from);
-        if (p->state == TASK_RUNNING && p->cpu > 0) smp_kick(p->cpu);
+        smp_kick(from);
+        if (p->state == TASK_RUNNING && p->cpu >= 0) smp_kick(p->cpu);
     }
     plan_dirty = 0;
 }
@@ -764,11 +767,7 @@ void sched_wake(process_t* p) {
     struct cpu* c = &cpus[home];
     __atomic_store_n(&c->wake_scan, 1, __ATOMIC_SEQ_CST);
     if (c == this_cpu() || !c->online) return;
-    if (home != 0) { smp_kick(home); return; }
-    // Core 0 is never kicked for planning, but a wake should not wait for
-    // its next 55 ms PIT tick
-    if (!__atomic_exchange_n(&c->kicked, 1, __ATOMIC_ACQ_REL))
-        lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
+    smp_kick(home);
 }
 
 // Direct Hop for yield: when nothing else could run here and nothing is
@@ -797,8 +796,8 @@ static void kill_one(process_t* p) {
     p->killed = 1;
     int home = p->home, on = p->cpu;
     cpus[home].scan = 1;
-    if (home != 0 && home != this_cpu()->index) smp_kick(home);
-    if (on > 0 && on != home && on != this_cpu()->index) smp_kick(on);
+    if (home != this_cpu()->index) smp_kick(home);
+    if (on >= 0 && on != home && on != this_cpu()->index) smp_kick(on);
 }
 
 // Killing any thread of a process kills all of it
@@ -935,7 +934,7 @@ int sched_task_count(void) {
     return n;
 }
 
-// Cores a program's threads can run on: the APs, as core 0 keeps the books.
+// Cores a program's threads can run on: all of them (core 0 too).
 // This is what a program is told when it asks how many cores there are, so
 // a thread pool (marl, OpenMP, std::thread::hardware_concurrency) makes one
 // worker per core it can really use, and no two of them share one core.

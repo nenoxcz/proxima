@@ -22,12 +22,12 @@ int main(void) {
     CHECK(hailmary_smooth(0, 200) == 50);
 
     // No tasks: new programs may go anywhere
-    { hm_state_t st = {0, 0}; CHECK(hailmary_plan(pool3, NULL, 0, &st) == 0); CHECK(st.spawn_mask == pool3); }
+    { hm_state_t st = {0, 0, 0}; CHECK(hailmary_plan(pool3, NULL, 0, &st) == 0); CHECK(st.spawn_mask == pool3); }
 
     // Two busy programs and three sleepy ones: busy ones get a core each,
     // the sleepy ones share the last core
     {
-        hm_task_t t[5]; hm_state_t st = {0, 0};
+        hm_task_t t[5]; hm_state_t st = {0, 0, 0};
         task(&t[0], 100); task(&t[1], 90); task(&t[2], 10); task(&t[3], 5); task(&t[4], 20);
         CHECK(hailmary_plan(pool3, t, 5, &st) == 2);
         CHECK(t[0].dedicated && t[1].dedicated && !t[2].dedicated);
@@ -54,7 +54,7 @@ int main(void) {
     // Four busy programs, three cores: the two hungriest get their own core,
     // the other two share the third
     {
-        hm_task_t t[4]; hm_state_t st = {0, 0};
+        hm_task_t t[4]; hm_state_t st = {0, 0, 0};
         task(&t[0], 70); task(&t[1], 100); task(&t[2], 95); task(&t[3], 80);
         CHECK(hailmary_plan(pool3, t, 4, &st) == 2);
         CHECK(t[1].dedicated && t[2].dedicated && !t[0].dedicated && !t[3].dedicated);
@@ -63,7 +63,7 @@ int main(void) {
 
     // Three busy programs, three cores, nobody else: one core each
     {
-        hm_task_t t[3]; hm_state_t st = {0, 0};
+        hm_task_t t[3]; hm_state_t st = {0, 0, 0};
         task(&t[0], 100); task(&t[1], 100); task(&t[2], 100);
         CHECK(hailmary_plan(pool3, t, 3, &st) == 3);
         CHECK((t[0].mask | t[1].mask | t[2].mask) == pool3);
@@ -73,7 +73,7 @@ int main(void) {
 
     // One busy program alone: its own core, two cores idle for newcomers
     {
-        hm_task_t t[1]; hm_state_t st = {0, 0};
+        hm_task_t t[1]; hm_state_t st = {0, 0, 0};
         task(&t[0], 100);
         CHECK(hailmary_plan(pool3, t, 1, &st) == 1);
         CHECK(bits(t[0].mask) == 1);
@@ -82,7 +82,7 @@ int main(void) {
 
     // Single core machine: everyone shares core 0
     {
-        hm_task_t t[2]; hm_state_t st = {0, 0};
+        hm_task_t t[2]; hm_state_t st = {0, 0, 0};
         task(&t[0], 100); task(&t[1], 100);
         CHECK(hailmary_plan(0x1, t, 2, &st) == 0);
         CHECK(t[0].mask == 1 && t[1].mask == 1);
@@ -93,7 +93,7 @@ int main(void) {
 
     // Hysteresis: 50% keeps whatever it was
     {
-        hm_task_t t[2]; hm_state_t st = {0, 0};
+        hm_task_t t[2]; hm_state_t st = {0, 0, 0};
         task(&t[0], 50); t[0].heavy = 1;
         task(&t[1], 50); t[1].heavy = 0;
         hailmary_plan(pool3, t, 2, &st);
@@ -105,7 +105,7 @@ int main(void) {
     // core each and one shares. Demand wobbling by a few points must not
     // move the cores around (each move costs the thread its warm cache).
     {
-        hm_task_t t[4]; hm_state_t st = {0, 0};
+        hm_task_t t[4]; hm_state_t st = {0, 0, 0};
         task(&t[0], 96); task(&t[1], 97); task(&t[2], 98); task(&t[3], 5);
         CHECK(hailmary_plan(pool3, t, 4, &st) == 2);
         CHECK(t[1].dedicated && t[2].dedicated && !t[0].dedicated);
@@ -119,6 +119,34 @@ int main(void) {
         hailmary_plan(pool3, t, 4, &st);
         CHECK(t[0].dedicated && t[2].dedicated && !t[1].dedicated);
         CHECK(t[2].mask == m2);
+    }
+
+    // All four cores, core 0 handed out last
+    {
+        const uint64_t pool4 = 0x0F;
+        hm_task_t t[4]; hm_state_t st = {0, 0, 0x01};
+        // Three busy programs: cores 1-3, a new one would go to core 0
+        task(&t[0], 100); task(&t[1], 100); task(&t[2], 100);
+        CHECK(hailmary_plan(pool4, t, 3, &st) == 3);
+        CHECK(((t[0].mask | t[1].mask | t[2].mask) & 1) == 0);
+        CHECK(st.spawn_mask == 0x01);
+        // Four busy programs: one core each, core 0 included
+        st = (hm_state_t){0, 0, 0x01};
+        task(&t[0], 100); task(&t[1], 100); task(&t[2], 100); task(&t[3], 100);
+        CHECK(hailmary_plan(pool4, t, 4, &st) == 4);
+        CHECK((t[0].mask | t[1].mask | t[2].mask | t[3].mask) == pool4);
+        // Two busy, two sleepy: the busy ones stay off core 0, the sleepy share the rest
+        st = (hm_state_t){0, 0, 0x01};
+        task(&t[0], 100); task(&t[1], 100); task(&t[2], 5); task(&t[3], 5);
+        CHECK(hailmary_plan(pool4, t, 4, &st) == 2);
+        CHECK(((t[0].mask | t[1].mask) & 1) == 0);
+        CHECK(st.shared_mask == (pool4 & ~t[0].mask & ~t[1].mask));
+        // One sleepy program alone: the shared group has every core (the
+        // kernel homes on core 0 only when it has the fewest programs)
+        st = (hm_state_t){0, 0, 0x01};
+        task(&t[0], 5);
+        hailmary_plan(pool4, t, 1, &st);
+        CHECK(st.shared_mask == pool4 && (st.spawn_mask & 0x0E) == 0x0E);
     }
 
     if (failures) { printf("hailmary: %d failure(s)\n", failures); return 1; }

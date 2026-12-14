@@ -148,9 +148,9 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | 커널 파일 | 약 180KB | 15MB |
 | 64MB 무작위 읽기, 2MB 페이지 (Proxima 4KB 페이지는 약 380ns) | 약 240ns | |
 | 행렬 곱셈 SSE2, 스레드 1개 | 약 230~290 MFLOPS | 약 130 MFLOPS |
-| 행렬 곱셈 SSE2, 코어 수만큼 스레드 (Proxima 3, 리눅스 4) | 약 870 MFLOPS | 약 400~440 MFLOPS |
-| Vulkan(SwiftShader) 삼각형 한 프레임, 코어 4개 | 약 2.9 ms | 약 4.5 ms |
-| Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 4개 (같은 날 같은 호스트, 리눅스도 같은 패치) | 약 24 ms (16단계 34, 15단계 66~79) | 약 18.5 ms |
+| 행렬 곱셈 SSE2, 코어 수만큼 스레드 (둘 다 4) | 약 1170 MFLOPS (코어 0을 빼던 때 3스레드 870) | 약 400~440 MFLOPS |
+| Vulkan(SwiftShader) 삼각형 한 프레임, 코어 4개 (같은 날 같은 호스트) | 약 2.1~2.2 ms | 약 2.3~2.5 ms |
+| Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 4개 (리눅스도 같은 패치) | 약 14.5 ms (코어 0을 빼던 때 18.5~19) | 약 11~11.7 ms |
 | Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 1개 | 약 46 ms | 약 58 ms |
 
 TCG 숫자는 실제 CPU와 다르고 호스트 사정에 따라 10~40% 흔들린다. 재는 법과 단계별 전후 비교,

@@ -41,6 +41,30 @@ int main(void) {
         CHECK(out[0] == 0x10);
     }
 
+    // Late cores (core 0) are handed out only once the others are taken
+    {
+        uint32_t counts[] = {1, 1, 1, 1};
+        uint64_t out[4];
+        sched_pick_cpus_late(0x0F, 0x01, counts, NULL, out, 4);
+        CHECK(out[0] == 0x02 && out[1] == 0x04 && out[2] == 0x08 && out[3] == 0x01);
+    }
+    {
+        uint32_t counts[] = {3};
+        uint64_t out[1];
+        sched_pick_cpus_late(0x0F, 0x01, counts, NULL, out, 1);
+        CHECK(out[0] == 0x0E);
+        counts[0] = 4;
+        sched_pick_cpus_late(0x0F, 0x01, counts, NULL, out, 1);
+        CHECK(out[0] == 0x0F);
+    }
+    {
+        uint32_t counts[] = {1};
+        uint64_t cur[] = {0x01};    // already on core 0: keeps it (warm cache)
+        uint64_t out[1];
+        sched_pick_cpus_late(0x0F, 0x01, counts, cur, out, 1);
+        CHECK(out[0] == 0x01);
+    }
+
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("sched_plan: all tests passed\n");
     return 0;

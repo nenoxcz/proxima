@@ -97,7 +97,7 @@ int hailmary_plan(uint64_t pool, hm_task_t* t, int n, hm_state_t* st) {
         st->spawn_mask = pool;
         return 0;
     }
-    sched_pick_cpus(pool, counts, held, out, groups);
+    sched_pick_cpus_late(pool, st->late_mask, counts, held, out, groups);
 
     uint64_t own_union = 0;
     for (int i = 0; i < n; i++) t[i].dedicated = 0;
@@ -112,6 +112,7 @@ int hailmary_plan(uint64_t pool, hm_task_t* t, int n, hm_state_t* st) {
 
     // A new program goes to an idle core if there is one, else the shared group
     uint64_t idle = pool & ~own_union & ~st->shared_mask;
+    if (idle & ~st->late_mask) idle &= ~st->late_mask;
     if (idle) st->spawn_mask = idle;
     else if (st->shared_mask) st->spawn_mask = st->shared_mask;
     else st->spawn_mask = pool;
