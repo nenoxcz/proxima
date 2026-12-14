@@ -58,3 +58,8 @@ make                                       # then builds vkdemo.elf and puts it 
     instead of one coroutine start per workgroup), with base groups and 2D/3D dispatches handled.
   - 1M-element dispatch on a real CPU: 14-16 ms to 2.7-4.2 ms on one thread, 2.7-4.0 to
     1.25-1.6 ms on four. Under QEMU on Proxima: 123 to 56 ms on one core, 66-79 to 32-33 ms on four.
+- `0004-reactor-mem2reg.patch`: Reactor's optimizer promotes stack variables that live across
+  basic blocks (loop counters, values merged after branches) to SSA values with phis, so Subzero
+  keeps them in registers. Phis that only feed each other are removed. 1M-element dispatch on a
+  real CPU, one thread: 2.6-2.9 to 2.2-2.5 ms. Under QEMU on Proxima: 60 to 46 ms on one core,
+  34 to 24 ms on four. Shader compile is 10-20% slower on a real CPU.

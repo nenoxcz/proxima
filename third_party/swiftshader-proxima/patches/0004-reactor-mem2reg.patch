@@ -1,0 +1,486 @@
+diff --git a/src/Reactor/Optimizer.cpp b/src/Reactor/Optimizer.cpp
+index b4872be..0c28bb7 100644
+--- a/src/Reactor/Optimizer.cpp
++++ b/src/Reactor/Optimizer.cpp
+@@ -17,6 +17,8 @@
+ #include "src/IceCfg.h"
+ #include "src/IceCfgNode.h"
+ 
++#include <algorithm>
++#include <unordered_set>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -40,6 +42,7 @@ private:
+ 	void propagateAlloca();
+ 	void performScalarReplacementOfAggregates();
+ 	void optimizeSingleBasicBlockLoadsStores();
++	void promoteAllocasToRegisters();
+ 
+ 	void replace(Ice::Inst *instruction, Ice::Operand *newValue);
+ 	void deleteInstruction(Ice::Inst *instruction);
+@@ -116,6 +119,10 @@ void Optimizer::run(Ice::Cfg *function)
+ 	// Iterate through basic blocks to propagate loads following stores.
+ 	optimizeSingleBasicBlockLoadsStores();
+ 
++	// Proxima: keep variables that live across basic blocks (loop counters,
++	// values set in one branch and read after it) in registers, with phis.
++	promoteAllocasToRegisters();
++
+ 	for(auto operand : operandsWithUses)
+ 	{
+ 		// Deletes the Uses instance on the operand
+@@ -467,6 +474,453 @@ void Optimizer::optimizeSingleBasicBlockLoadsStores()
+ 	eliminateDeadCode();
+ }
+ 
++// Proxima: promote stack variables to SSA values across basic blocks
++// ("mem2reg"). An alloca qualifies when it is only ever loaded from and
++// stored to directly, with plain loads and stores of one type. Blocks are
++// visited in reverse post-order: a block with one visited predecessor takes
++// that block's value, other blocks get a phi, filled in once every block's
++// outgoing value is known. Phis that end up choosing a single value are then
++// removed, and the now unread stores and allocas die.
++void Optimizer::promoteAllocasToRegisters()
++{
++	auto &nodes = function->getNodes();
++	const Ice::SizeT numNodes = nodes.size();
++
++	for(Ice::CfgNode *node : nodes)
++	{
++		if(!node->getPhis().empty())
++		{
++			return;  // Not expected from Reactor; stay on the safe side.
++		}
++	}
++
++	auto terminatorOf = [](Ice::CfgNode *node) -> Ice::Inst * {
++		for(Ice::Inst &inst : Ice::reverse_range(node->getInsts()))
++		{
++			if(!inst.isDeleted())
++			{
++				return &inst;
++			}
++		}
++		return nullptr;
++	};
++
++	// Predecessors (without duplicates) and reverse post-order from the entry.
++	std::vector<std::vector<Ice::CfgNode *>> preds(numNodes);
++	std::vector<std::vector<Ice::CfgNode *>> succs(numNodes);
++	for(Ice::CfgNode *node : nodes)
++	{
++		Ice::Inst *term = terminatorOf(node);
++		if(!term)
++		{
++			return;
++		}
++		for(Ice::CfgNode *succ : term->getTerminatorEdges())
++		{
++			auto &p = preds[succ->getIndex()];
++			if(std::find(p.begin(), p.end(), node) == p.end())
++			{
++				p.push_back(node);
++				succs[node->getIndex()].push_back(succ);
++			}
++		}
++	}
++
++	std::vector<Ice::CfgNode *> rpo;
++	{
++		std::vector<char> seen(numNodes, 0);
++		std::vector<std::pair<Ice::CfgNode *, size_t>> stack;
++		Ice::CfgNode *entry = function->getEntryNode();
++		stack.push_back({ entry, 0 });
++		seen[entry->getIndex()] = 1;
++		while(!stack.empty())
++		{
++			auto &top = stack.back();
++			auto &out = succs[top.first->getIndex()];
++			if(top.second < out.size())
++			{
++				Ice::CfgNode *next = out[top.second++];
++				if(!seen[next->getIndex()])
++				{
++					seen[next->getIndex()] = 1;
++					stack.push_back({ next, 0 });
++				}
++			}
++			else
++			{
++				rpo.push_back(top.first);
++				stack.pop_back();
++			}
++		}
++		std::reverse(rpo.begin(), rpo.end());
++	}
++
++	std::vector<int> order(numNodes, -1);  // position in rpo, -1 if unreachable
++	for(size_t i = 0; i < rpo.size(); i++)
++	{
++		order[rpo[i]->getIndex()] = int(i);
++	}
++
++	// Collect the allocas to promote.
++	std::vector<Ice::InstAlloca *> candidates;
++	for(Ice::Inst &inst : function->getEntryNode()->getInsts())
++	{
++		if(inst.isDeleted())
++		{
++			continue;
++		}
++		auto *alloca = llvm::dyn_cast<Ice::InstAlloca>(&inst);
++		if(!alloca)
++		{
++			break;  // Allocas are all at the top
++		}
++
++		Ice::Operand *address = alloca->getDest();
++		if(!hasUses(address))
++		{
++			continue;
++		}
++		const Uses &uses = *getUses(address);
++		if(!uses.areOnlyLoadStore() || uses.loads.empty())
++		{
++			continue;
++		}
++
++		Ice::Type type = Ice::IceType_void;
++		bool ok = true;
++		auto sameType = [&](Ice::Type t) {
++			if(type == Ice::IceType_void)
++			{
++				type = t;
++			}
++			return t == type;
++		};
++		for(Ice::Inst *load : uses.loads)
++		{
++			ok = ok && llvm::isa<Ice::InstLoad>(load) && load->getLoadAddress() == address &&
++			     sameType(load->getDest()->getType());
++		}
++		for(Ice::Inst *store : uses.stores)
++		{
++			ok = ok && llvm::isa<Ice::InstStore>(store) && store->getStoreAddress() == address &&
++			     store->getData() != address && sameType(store->getData()->getType());
++		}
++		switch(type)
++		{
++		case Ice::IceType_i1:
++		case Ice::IceType_v4i1:
++		case Ice::IceType_v8i1:
++		case Ice::IceType_v16i1:
++		case Ice::IceType_void:
++			ok = false;
++			break;
++		default:
++			break;
++		}
++		if(ok)
++		{
++			candidates.push_back(alloca);
++		}
++	}
++
++	if(candidates.empty())
++	{
++		return;
++	}
++
++	std::unordered_map<Ice::Inst *, Ice::SizeT> nodeOf;
++	for(Ice::CfgNode *node : nodes)
++	{
++		for(Ice::Inst &inst : node->getInsts())
++		{
++			nodeOf[&inst] = node->getIndex();
++		}
++	}
++
++	std::vector<Ice::InstPhi *> phis;
++
++	// An undef value of a type. Phi lowering can't take an undef vector
++	// constant, so for vectors this is a variable assigned from it at the top
++	// of the function (after the allocas); that assignment lowers to a zeroed
++	// register.
++	std::unordered_map<int, Ice::Operand *> undefs;
++	auto undefOf = [&](Ice::Type type) -> Ice::Operand * {
++		Ice::Operand *undef = context->getConstantUndef(type);
++		if(!Ice::isVectorType(type))
++		{
++			return undef;
++		}
++		auto found = undefs.find(int(type));
++		if(found != undefs.end())
++		{
++			return found->second;
++		}
++		Ice::Variable *var = function->makeVariable(type);
++		auto *assign = Ice::InstAssign::create(function, var, undef);
++		Ice::InstList &entryInsts = function->getEntryNode()->getInsts();
++		auto it = entryInsts.begin();
++		while(it != entryInsts.end() && (it->isDeleted() || llvm::isa<Ice::InstAlloca>(&*it)))
++		{
++			++it;
++		}
++		entryInsts.insert(it, assign);
++		setDefinition(var, assign);
++		getUses(undef)->insert(undef, assign);
++		nodeOf[assign] = function->getEntryNode()->getIndex();
++		undefs[int(type)] = var;
++		return var;
++	};
++
++	for(Ice::InstAlloca *alloca : candidates)
++	{
++		Ice::Operand *address = alloca->getDest();
++		Uses uses = *getUses(address);  // Hard copy, replace() changes it
++		Ice::Type type = uses.loads[0]->getDest()->getType();
++		Ice::Operand *undef = undefOf(type);
++
++		// Each block's last stored value, and the loads in it with the value
++		// they read (filled in below, in block order).
++		std::vector<char> touched(numNodes, 0);
++		for(Ice::Inst *use : uses)
++		{
++			touched[nodeOf[use]] = 1;
++		}
++
++		std::vector<Ice::Operand *> entryValue(numNodes, nullptr);
++		std::vector<Ice::Operand *> exitValue(numNodes, nullptr);
++		std::vector<std::pair<Ice::Inst *, Ice::Operand *>> loadValues;
++		std::vector<std::pair<Ice::InstPhi *, Ice::CfgNode *>> newPhis;
++
++		for(Ice::CfgNode *node : rpo)
++		{
++			Ice::SizeT index = node->getIndex();
++			auto &p = preds[index];
++			Ice::Operand *in = nullptr;
++
++			if(node == function->getEntryNode() && p.empty())
++			{
++				in = undef;
++			}
++			else if(p.size() == 1 && order[p[0]->getIndex()] >= 0 && order[p[0]->getIndex()] < order[index])
++			{
++				in = exitValue[p[0]->getIndex()];
++			}
++			else
++			{
++				Ice::Variable *dest = function->makeVariable(type);
++				auto *phi = Ice::InstPhi::create(function, Ice::SizeT(p.size()), dest);
++				node->getPhis().push_back(phi);  // appendInst() refuses phis after other instructions
++				setDefinition(dest, phi);
++				newPhis.push_back({ phi, node });
++				in = dest;
++			}
++
++			entryValue[index] = in;
++			Ice::Operand *current = in;
++
++			if(touched[index])
++			{
++				for(Ice::Inst &inst : node->getInsts())
++				{
++					if(inst.isDeleted())
++					{
++						continue;
++					}
++					if(llvm::isa<Ice::InstStore>(&inst) && inst.getStoreAddress() == address)
++					{
++						current = inst.getData();
++					}
++					else if(llvm::isa<Ice::InstLoad>(&inst) && inst.getLoadAddress() == address)
++					{
++						loadValues.push_back({ &inst, current });
++					}
++				}
++			}
++
++			exitValue[index] = current;
++		}
++
++		// Phi arguments: every predecessor's outgoing value.
++		for(auto &entry : newPhis)
++		{
++			Ice::InstPhi *phi = entry.first;
++			for(Ice::CfgNode *pred : preds[entry.second->getIndex()])
++			{
++				if(order[pred->getIndex()] < 0)
++				{
++					continue;  // Unreachable: Subzero prunes it before lowering phis
++				}
++				Ice::Operand *value = exitValue[pred->getIndex()];
++				phi->addArgument(value, pred);
++				getUses(value)->insert(value, phi);
++			}
++			phis.push_back(phi);
++		}
++
++		// Loads in unreachable blocks read undef.
++		for(Ice::Inst *load : uses.loads)
++		{
++			if(!load->isDeleted() && order[nodeOf[load]] < 0)
++			{
++				loadValues.push_back({ load, undef });
++			}
++		}
++
++		// A value may itself be a load of this alloca (stored back) that is
++		// replaced earlier in this loop, so resolve through what replaced it.
++		std::unordered_map<Ice::Operand *, Ice::Operand *> replacedBy;
++		auto resolve = [&](Ice::Operand *v) {
++			for(auto it = replacedBy.find(v); it != replacedBy.end(); it = replacedBy.find(v))
++			{
++				v = it->second;
++			}
++			return v;
++		};
++		for(auto &lv : loadValues)
++		{
++			if(!lv.first->isDeleted())
++			{
++				Ice::Variable *dest = lv.first->getDest();
++				Ice::Operand *value = resolve(lv.second);
++				if(value == dest)
++				{
++					value = undef;  // Reads itself: never stored before
++				}
++				replace(lv.first, value);
++				replacedBy[dest] = value;
++			}
++		}
++	}
++
++	// Remove phis that pick a single value (or only themselves).
++	bool changed = true;
++	while(changed)
++	{
++		changed = false;
++		for(Ice::InstPhi *phi : phis)
++		{
++			if(phi->isDeleted())
++			{
++				continue;
++			}
++			Ice::Variable *dest = phi->getDest();
++			Ice::Operand *same = nullptr;
++			bool trivial = true;
++			for(Ice::SizeT i = 0; i < phi->getSrcSize(); i++)
++			{
++				Ice::Operand *src = phi->getSrc(i);
++				if(src == dest || src == same)
++				{
++					continue;
++				}
++				if(same)
++				{
++					trivial = false;
++					break;
++				}
++				same = src;
++			}
++			if(!trivial)
++			{
++				continue;
++			}
++			if(!same)
++			{
++				same = undefOf(dest->getType());
++			}
++			// Drop the phi's self references before replacing its uses.
++			for(Ice::SizeT i = 0; i < phi->getSrcSize(); i++)
++			{
++				if(phi->getSrc(i) == dest)
++				{
++					phi->replaceSource(i, same);
++					getUses(dest)->erase(phi);
++					getUses(same)->insert(same, phi);
++				}
++			}
++			replace(phi, same);
++			changed = true;
++		}
++	}
++
++	// Phis nothing reads, including loops of phis that only feed each other
++	// (eliminateDeadCode() only walks the instruction lists). A phi is live
++	// when a real instruction reads it, or a live phi does.
++	std::unordered_map<Ice::Variable *, Ice::InstPhi *> phiOf;
++	for(Ice::InstPhi *phi : phis)
++	{
++		if(!phi->isDeleted())
++		{
++			phiOf[phi->getDest()] = phi;
++		}
++	}
++	std::unordered_set<Ice::InstPhi *> live;
++	std::vector<Ice::InstPhi *> work;
++	for(Ice::InstPhi *phi : phis)
++	{
++		if(phi->isDeleted() || !hasUses(phi->getDest()))
++		{
++			continue;
++		}
++		for(Ice::Inst *use : *getUses(phi->getDest()))
++		{
++			if(!use->isDeleted() && !llvm::isa<Ice::InstPhi>(use))
++			{
++				live.insert(phi);
++				work.push_back(phi);
++				break;
++			}
++		}
++	}
++	while(!work.empty())
++	{
++		Ice::InstPhi *phi = work.back();
++		work.pop_back();
++		for(Ice::SizeT i = 0; i < phi->getSrcSize(); i++)
++		{
++			if(Ice::Variable *var = llvm::dyn_cast<Ice::Variable>(phi->getSrc(i)))
++			{
++				auto it = phiOf.find(var);
++				if(it != phiOf.end() && live.insert(it->second).second)
++				{
++					work.push_back(it->second);
++				}
++			}
++		}
++	}
++	for(Ice::InstPhi *phi : phis)
++	{
++		if(phi->isDeleted() || live.count(phi))
++		{
++			continue;
++		}
++		phi->setDeleted();
++		setUses(phi->getDest(), nullptr);
++		for(Ice::SizeT i = 0; i < phi->getSrcSize(); i++)
++		{
++			Ice::Operand *src = phi->getSrc(i);
++			if(!hasUses(src))
++			{
++				continue;
++			}
++			auto &srcUses = *getUses(src);
++			srcUses.erase(phi);
++			if(srcUses.empty())
++			{
++				setUses(src, nullptr);
++				Ice::Variable *var = llvm::dyn_cast<Ice::Variable>(src);
++				if(var && !phiOf.count(var))
++				{
++					deleteInstruction(getDefinition(var));
++				}
++			}
++		}
++	}
++
++	// Stores to promoted allocas are now dead.
++	eliminateDeadCode();
++}
++
+ void Optimizer::analyzeUses(Ice::Cfg *function)
+ {
+ 	for(Ice::CfgNode *basicBlock : function->getNodes())
