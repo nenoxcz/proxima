@@ -99,10 +99,32 @@ $(LIBCXX_PROGS): %.elf: $(BUILD)/user/libcxx/%.o
 	      $(LIBC_DIR)/lib/libc++.a $(LIBC_DIR)/lib/libc++abi.a $(LIBC_DIR)/lib/libunwind.a \
 	      $(LIBC_DIR)/lib/libc.a $(CLANG_RT) $(LIBC_DIR)/lib/crtn.o
 
+# Vulkan programs: SwiftShader (Vulkan 1.3 on the CPU) linked in statically,
+# when third_party/swiftshader-proxima/build.sh has built it. No loader:
+# the program calls vkCreateInstance and the rest straight into the library.
+VK_BUILD ?= build/swiftshader-build
+VK_SRC ?= build/swiftshader-src
+VK_PROGS := $(if $(wildcard $(VK_BUILD)/src/Vulkan/libvk_swiftshader.a),vkdemo.elf)
+VK_LIBS = $(VK_BUILD)/src/Vulkan/libvk_swiftshader.a $(VK_BUILD)/src/Pipeline/libvk_pipeline.a \
+          $(VK_BUILD)/src/Device/libvk_device.a $(VK_BUILD)/src/WSI/libvk_wsi.a \
+          $(VK_BUILD)/src/System/libvk_system.a $(VK_BUILD)/src/Reactor/libReactorSubzero.a \
+          $(VK_BUILD)/third_party/subzero/libsubzero.a $(VK_BUILD)/third_party/llvm-subzero/libllvm-subzero.a \
+          $(VK_BUILD)/third_party/marl/libmarl.a \
+          $(VK_BUILD)/third_party/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a \
+          $(VK_BUILD)/third_party/SPIRV-Tools/source/libSPIRV-Tools.a
+$(BUILD)/user/vulkan/%.o: user/vulkan/%.cpp $(wildcard user/vulkan/*.h)
+	@mkdir -p $(dir $@)
+	$(LIBCXX_CXX) $(LIBCXX_FLAGS) -Wno-missing-field-initializers -I$(VK_SRC)/include -Iuser/vulkan -c $< -o $@
+$(VK_PROGS): %.elf: $(BUILD)/user/vulkan/%.o $(VK_LIBS)
+	$(LD) -static --eh-frame-hdr -Ttext 0x400000 -L$(LIBC_DIR)/lib -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< \
+	      --start-group $(VK_LIBS) $(LIBC_DIR)/lib/libc++.a $(LIBC_DIR)/lib/libc++abi.a \
+	      $(LIBC_DIR)/lib/libunwind.a $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/libm.a $(CLANG_RT) --end-group \
+	      $(LIBC_DIR)/lib/crtn.o
+
 limine/BOOTX64.EFI:
 	@echo "limine/BOOTX64.EFI is missing. Run: git submodule update --init" && exit 1
 
-proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
+proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img
@@ -132,6 +154,6 @@ $(BUILD)/hailmary_test: tests/hailmary_test.c kernel/sched/hailmary.c kernel/sch
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -Ikernel/include tests/hailmary_test.c kernel/sched/hailmary.c kernel/sched/plan.c -o $@
 
 clean:
-	rm -rf $(BUILD) bootloader.efi kernel.elf $(USER_PROGS) proxima.img
+	rm -rf $(BUILD) bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) proxima.img
 
 -include $(KERNEL_OBJS:.o=.d)

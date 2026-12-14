@@ -20,7 +20,7 @@ namespace {
 
 enum : long {
 	PX_EXIT = 2, PX_OPEN = 3, PX_READ = 4, PX_CLOSE = 5, PX_SLEEP = 6,
-	PX_GETPID = 9, PX_CREATE = 13, PX_FWRITE = 14,
+	PX_GETPID = 9, PX_YIELD = 10, PX_CREATE = 13, PX_FWRITE = 14,
 	PX_FUTEX_WAIT = 32, PX_FUTEX_WAKE = 33,
 	PX_SET_FS = 35, PX_VM_MAP = 36, PX_VM_UNMAP = 37, PX_VM_PROTECT = 38,
 	PX_NCPU = 34,
@@ -75,6 +75,9 @@ void Sysdeps<Exit>::operator()(int status) {
 }
 
 pid_t Sysdeps<GetPid>::operator()() { return (pid_t)sc(PX_GETPID); }
+
+// sched_yield: give the core to the next thread waiting on it
+void Sysdeps<Yield>::operator()() { sc(PX_YIELD); }
 
 // Values mlibc can't know by itself; EINVAL lets it use its own defaults
 int Sysdeps<Sysconf>::operator()(int num, long *ret) {

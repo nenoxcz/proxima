@@ -102,6 +102,13 @@ extern "C" void proxima_malloc_flush();
 
 // Each Proxima thread has its own id; the first thread's id is the program's.
 pid_t Sysdeps<GetTid>::operator()() { return (pid_t)sc(PX_GETPID); }
+
+// Thread names: Proxima keeps none yet, so naming succeeds and reads back empty
+int Sysdeps<ThreadSetname>::operator()(void *, const char *) { return 0; }
+int Sysdeps<ThreadGetname>::operator()(void *, char *name, size_t size) {
+	if (size) name[0] = 0;
+	return 0;
+}
 pid_t Sysdeps<FutexTid>::operator()() { return (pid_t)sc(PX_GETPID); }
 
 } // namespace mlibc

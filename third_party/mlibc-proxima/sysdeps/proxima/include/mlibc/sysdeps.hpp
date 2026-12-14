@@ -26,6 +26,7 @@ struct ProximaSysdepTags :
 	ClockGet,
 	Sleep,
 	GetPid,
+	Yield,
 	Sysconf,
 	Dup2,
 	Recvfrom,
@@ -33,6 +34,8 @@ struct ProximaSysdepTags :
 	Clone,
 	ThreadExit,
 	GetTid,
+	ThreadSetname,
+	ThreadGetname,
 	FutexTid,
 	Exit
 {};

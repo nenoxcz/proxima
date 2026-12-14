@@ -1,0 +1,22 @@
+diff --git a/src/Pipeline/ComputeProgram.cpp b/src/Pipeline/ComputeProgram.cpp
+index a26f3f4..296fb09 100644
+--- a/src/Pipeline/ComputeProgram.cpp
++++ b/src/Pipeline/ComputeProgram.cpp
+@@ -248,6 +248,17 @@ void ComputeProgram::run(
+ 				MARL_SCOPED_EVENT("groupX: %d, groupY: %d, groupZ: %d", groupX, groupY, groupZ);
+ 
+ 				using Coroutine = std::unique_ptr<rr::Stream<SpirvEmitter::YieldResult>>;
++
++				if(!shader->getAnalysis().ContainsControlBarriers)
++				{
++					// One call runs the whole workgroup: no queue to build
++					// (a std::queue allocates a block per workgroup)
++					auto coroutine = (*this)(device, &data, groupX, groupY, groupZ, workgroupMemory.data(), 0, subgroupsPerWorkgroup);
++					SpirvEmitter::YieldResult result;
++					while(coroutine->await(result)) {}
++					continue;
++				}
++
+ 				std::queue<Coroutine> coroutines;
+ 
+ 				if(shader->getAnalysis().ContainsControlBarriers)

@@ -1,0 +1,158 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0ef4a68..fb89853 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -686,8 +686,10 @@ endif()
+ ###########################################################
+ # LLVM
+ ###########################################################
+-add_subdirectory(${THIRD_PARTY_DIR}/llvm-${SWIFTSHADER_LLVM_VERSION} EXCLUDE_FROM_ALL)
+-set_target_properties(llvm PROPERTIES FOLDER "third_party")
++if(${REACTOR_BACKEND} STREQUAL "LLVM")
++    add_subdirectory(${THIRD_PARTY_DIR}/llvm-${SWIFTSHADER_LLVM_VERSION} EXCLUDE_FROM_ALL)
++    set_target_properties(llvm PROPERTIES FOLDER "third_party")
++endif()
+ 
+ ###########################################################
+ # LLVM-Submodule
+diff --git a/src/Reactor/Debug.cpp b/src/Reactor/Debug.cpp
+index cdb1afc..b87f091 100644
+--- a/src/Reactor/Debug.cpp
++++ b/src/Reactor/Debug.cpp
+@@ -23,7 +23,7 @@
+ #	include <android/log.h>
+ #endif
+ 
+-#if defined(__unix__)
++#if defined(__unix__) && !defined(__proxima__)
+ #	define PTRACE
+ #	include <sys/ptrace.h>
+ #	include <sys/types.h>
+diff --git a/src/System/Debug.cpp b/src/System/Debug.cpp
+index 2b5eb63..98bd901 100644
+--- a/src/System/Debug.cpp
++++ b/src/System/Debug.cpp
+@@ -18,7 +18,7 @@
+ #	include <android/log.h>
+ #endif
+ 
+-#if defined(__unix__)
++#if defined(__unix__) && !defined(__proxima__)
+ #	define PTRACE
+ #	include <sys/ptrace.h>
+ #	include <sys/types.h>
+diff --git a/src/System/Linux/MemFd.cpp b/src/System/Linux/MemFd.cpp
+index 1319d11..6ff501e 100644
+--- a/src/System/Linux/MemFd.cpp
++++ b/src/System/Linux/MemFd.cpp
+@@ -63,7 +63,7 @@ bool LinuxMemFd::allocate(const char *name, size_t size)
+ {
+ 	close();
+ 
+-#ifndef __NR_memfd_create
++#if !defined(__NR_memfd_create) || defined(__proxima__)
+ 	TRACE("memfd_create() not supported on this system!");
+ 	return false;
+ #else
+diff --git a/src/Vulkan/CMakeLists.txt b/src/Vulkan/CMakeLists.txt
+index bd05b0f..96fffab 100644
+--- a/src/Vulkan/CMakeLists.txt
++++ b/src/Vulkan/CMakeLists.txt
+@@ -154,9 +154,16 @@ if(FUCHSIA)
+     list(APPEND VULKAN_LINKER_FLAGS "-static-libstdc++")
+ endif()
+ 
+-add_library(vk_swiftshader SHARED
+-    ${VULKAN_SRC_FILES}
+-)
++if(PROXIMA)
++    # Proxima OS has no shared libraries: programs link SwiftShader in
++    add_library(vk_swiftshader STATIC
++        ${VULKAN_SRC_FILES}
++    )
++else()
++    add_library(vk_swiftshader SHARED
++        ${VULKAN_SRC_FILES}
++    )
++endif()
+ 
+ set_target_properties(vk_swiftshader PROPERTIES
+     POSITION_INDEPENDENT_CODE 1
+@@ -201,7 +208,9 @@ target_link_libraries(vk_swiftshader
+         $<$<BOOL:${SWIFTSHADER_ENABLE_VULKAN_DEBUGGER}>:cppdap>
+ )
+ 
+-set_shared_library_export_map(vk_swiftshader ${CMAKE_CURRENT_SOURCE_DIR})
++if(NOT PROXIMA)
++    set_shared_library_export_map(vk_swiftshader ${CMAKE_CURRENT_SOURCE_DIR})
++endif()
+ 
+ # The name of the application-facing library. Usually this would be the Vulkan Loader,
+ # which then loads the Installable Client Driver (ICD), see:
+diff --git a/third_party/llvm-subzero/build/Linux/include/llvm/Config/config.h b/third_party/llvm-subzero/build/Linux/include/llvm/Config/config.h
+index 0ffd1bf..20f6cb5 100644
+--- a/third_party/llvm-subzero/build/Linux/include/llvm/Config/config.h
++++ b/third_party/llvm-subzero/build/Linux/include/llvm/Config/config.h
+@@ -124,7 +124,9 @@
+ #define HAVE_LINK_H 1
+ 
+ /* Define to 1 if you have the `lseek64' function. */
++#ifndef __proxima__
+ #define HAVE_LSEEK64 1
++#endif
+ 
+ /* Define to 1 if you have the <mach/mach.h> header file. */
+ /* #undef HAVE_MACH_MACH_H */
+@@ -133,7 +135,9 @@
+ /* #undef HAVE_MALLCTL */
+ 
+ /* Define to 1 if you have the `mallinfo' function. */
++#ifndef __proxima__
+ #define HAVE_MALLINFO 1
++#endif
+ 
+ /* Some projects using SwiftShader bypass cmake (eg Chromium via gn) */
+ /* so we need to check glibc version for the new API to be safe */
+@@ -142,7 +146,9 @@
+ #endif
+ 
+ /* Define to 1 if you have the <malloc.h> header file. */
++#ifndef __proxima__
+ #define HAVE_MALLOC_H 1
++#endif
+ 
+ /* Define to 1 if you have the <malloc/malloc.h> header file. */
+ /* #undef HAVE_MALLOC_MALLOC_H */
+@@ -187,7 +193,9 @@
+ #define HAVE_REALPATH 1
+ 
+ /* Define to 1 if you have the `sbrk' function. */
++#ifndef __proxima__
+ #define HAVE_SBRK 1
++#endif
+ 
+ /* Define to 1 if you have the `setenv' function. */
+ #define HAVE_SETENV 1
+@@ -221,7 +229,9 @@
+ #define HAVE_SYS_DIR_H 1
+ 
+ /* Define to 1 if you have the <sys/ioctl.h> header file. */
++#ifndef __proxima__
+ #define HAVE_SYS_IOCTL_H 1
++#endif
+ 
+ /* Define to 1 if you have the <sys/mman.h> header file. */
+ #define HAVE_SYS_MMAN_H 1
+diff --git a/third_party/marl/src/memory.cpp b/third_party/marl/src/memory.cpp
+index 803b80d..3d9a227 100644
+--- a/third_party/marl/src/memory.cpp
++++ b/third_party/marl/src/memory.cpp
+@@ -19,7 +19,7 @@
+ 
+ #include <cstring>
+ 
+-#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__) || defined(__EMSCRIPTEN__)
++#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__) || defined(__EMSCRIPTEN__) || defined(__proxima__)
+ #include <sys/mman.h>
+ #include <unistd.h>
+ namespace {

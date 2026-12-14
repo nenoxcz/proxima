@@ -279,7 +279,15 @@ static void sys_seek(struct regs* r) {
     int64_t size = f->writing ? (int64_t)f->wlen : (int64_t)f->size;
     int64_t base = r->rdx == 0 ? 0 : r->rdx == 1 ? (int64_t)f->offset : r->rdx == 2 ? size : -1;
     int64_t to = base + (int64_t)r->rsi;
-    if (base < 0 || to < 0 || to > 0xFFFFFFFFLL || f->writing) {   // writes only append
+    if (f->writing) {
+        // Writes only append: asking where the end is (what stdio does
+        // before its first write) is fine, moving anywhere else is not
+        int64_t at = (int64_t)f->wlen;
+        if (r->rdx == 1) base = at;
+        r->rax = (base >= 0 && base + (int64_t)r->rsi == at) ? (uint64_t)at : (uint64_t)-PX_EINVAL;
+        return;
+    }
+    if (base < 0 || to < 0 || to > 0xFFFFFFFFLL) {
         r->rax = (uint64_t)-PX_EINVAL;
         return;
     }
@@ -356,8 +364,9 @@ static void sys_futex_wait(struct regs* r) {
 static void sys_futex_wake(struct regs* r) {
     r->rax = (uint64_t)futex_wake(r->rdi, (uint32_t)r->rsi);
 }
+// Cores programs can use (core 0 is left out when there are others)
 static void sys_ncpu(struct regs* r) {
-    r->rax = (uint64_t)__atomic_load_n(&cpus_online, __ATOMIC_ACQUIRE);
+    r->rax = (uint64_t)sched_program_cores();
 }
 
 static uint64_t ring_drain(struct regs* r);

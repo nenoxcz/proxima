@@ -1,0 +1,50 @@
+# SwiftShader for Proxima OS (Vulkan on the CPU)
+
+Vulkan 1.3 comes from Google's [SwiftShader](https://github.com/google/swiftshader), a CPU
+implementation of Vulkan, at commit `391ec386e00f0918de2aff8841419bda24cdbf71`. Shaders are
+compiled to x86-64 machine code at run time by its Subzero JIT.
+
+| Part | What it does | License | File here |
+|---|---|---|---|
+| SwiftShader | Vulkan driver, rasterizer, SPIR-V to machine code | Apache 2.0 | `LICENSE.swiftshader` |
+| Subzero | the JIT back end (from the Chromium/PNaCl project) | University of Illinois/NCSA | `LICENSE.subzero` |
+| llvm-subzero | the small part of LLVM that Subzero uses | University of Illinois/NCSA | `LICENSE.llvm-subzero` |
+| marl | fiber task scheduler that spreads draws and dispatches over cores | Apache 2.0 | `LICENSE.marl` |
+| SPIRV-Tools | SPIR-V validator and optimizer | Apache 2.0 | `LICENSE.spirv-tools` |
+| SPIRV-Headers | SPIR-V grammar headers | Khronos, MIT style | `LICENSE.spirv-headers` |
+
+The Vulkan headers that programs include come with SwiftShader (`include/vulkan`, Khronos,
+Apache 2.0 / MIT).
+
+This folder holds only the build script and our patches. `build.sh` makes a sparse clone of
+SwiftShader at the commit (only the five `third_party` folders above) into
+`build/swiftshader-src`, applies `patches/*.patch` once, and builds the static library
+`libvk_swiftshader.a` (plus its helper libraries) with CMake and Ninja against the mlibc and
+libc++ sysroot.
+
+```
+third_party/mlibc-proxima/build.sh         # the C library
+third_party/libcxx-proxima/build.sh        # the C++ library
+third_party/swiftshader-proxima/build.sh   # needs git, cmake, ninja, python3, clang 20, lld 20
+make                                       # then builds vkdemo.elf and puts it in the image
+```
+
+## How it fits Proxima
+
+- No shared libraries and no Vulkan loader: a program links the driver in statically and calls
+  `vkCreateInstance` and the rest directly. `vkdemo.elf` is about 11 MB.
+- Built as if for Linux (`CMAKE_SYSTEM_NAME=Linux`) but without `__linux__`, with
+  `__proxima__` and `__unix__` defined, so the generic POSIX paths in SwiftShader and marl are used.
+- JIT memory needs nothing special: Proxima's user pages are executable, and the JIT's memory
+  comes from `mmap`.
+- marl starts one worker per online core (`sysconf(_SC_NPROCESSORS_ONLN)`).
+
+## Patches
+
+- `0001-proxima-port.patch`: build the LLVM back end only when it is chosen (we use Subzero);
+  make `vk_swiftshader` a static library on Proxima; turn off glibc-only bits that mlibc lacks
+  (`lseek64`, `mallinfo`, `malloc.h`, `sys/ioctl.h`, `sbrk`, `memfd_create`, `ptrace`);
+  let marl use its POSIX page allocator.
+- `0002-compute-no-queue-without-barriers.patch`: a compute shader with no barriers runs each
+  workgroup in one direct call instead of building a queue of coroutines (one heap block per
+  workgroup). 1M-element dispatch on one core: 116 ms to 90 ms under QEMU.
