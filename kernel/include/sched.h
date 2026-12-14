@@ -99,6 +99,13 @@ typedef struct process {
     uint64_t anon_next;         // leader: where SYS_MEM_MAP puts the next block
     uint64_t fs_base;           // this thread's FS base (thread pointer)
     uint64_t anon_bytes;        // leader: bytes handed out so far
+
+    // Futex wait: a link in one bucket's list (futex.c), under that bucket's lock
+    struct process* fx_next;
+    struct process* fx_prev;
+    uint64_t fx_mm, fx_addr;
+    volatile int fx_bucket;     // 1 + bucket while it is linked, 0 otherwise
+    int fx_counted;             // 1 + bucket while it counts in that bucket's waiters
 } process_t;
 
 // The process that owns p's memory and files

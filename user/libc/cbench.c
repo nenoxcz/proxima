@@ -16,9 +16,23 @@ static double now_ns(void) {
 
 static volatile long sink;
 
-static void per_op(const char* what, double ns, long n) {
-    printf("CBENCH %-28s %10.1f ns\n", what, ns / (double)n);
+// The whole set runs PASSES times; each line keeps its best pass (least
+// time, most MB/s), since QEMU's timing can swing 2x between runs.
+enum { PASSES = 5, MAX_LINES = 64 };
+static struct { const char* what; double v; int mbs; } line[MAX_LINES];
+static int lines, pass;
+
+static void keep(const char* what, double v, int mbs) {
+    for (int i = 0; i < lines; i++) {
+        if (strcmp(line[i].what, what) != 0) continue;
+        if (mbs ? v > line[i].v : v < line[i].v) line[i].v = v;
+        return;
+    }
+    if (lines < MAX_LINES) { line[lines].what = what; line[lines].v = v; line[lines].mbs = mbs; lines++; }
 }
+
+static void per_op(const char* what, double ns, long n) { keep(what, ns / (double)n, 0); }
+static void per_mb(const char* what, double mbs) { keep(what, mbs, 1); }
 
 
 static inline long rawsc(long n, long a, long b, long c) {
@@ -61,7 +75,7 @@ static void* ponger(void* a) {
     return NULL;
 }
 
-int main(void) {
+static void run_all(void) {
     double t;
     long n;
 
@@ -93,7 +107,7 @@ int main(void) {
     }
 
     n = 2000; t = now_ns();
-    for (long i = 0; i < n; i++) { char* p = malloc(256 * 1024); p[0] = 1; sink += p[0]; free(p); }
+    for (long i = 0; i < n; i++) { char* p = malloc(256 * 1024); p[0] = 1; sink += p[0] + (long)p; free(p); }
     per_op("malloc+touch+free 256 KB", now_ns() - t, n);
 
     {
@@ -108,11 +122,11 @@ int main(void) {
         n = 50; t = now_ns();
         for (long i = 0; i < n; i++) { memcpy(b, a, sz); sink += b[i]; }
         double s = (now_ns() - t) / 1e9;
-        printf("CBENCH %-28s %10.0f MB/s\n", "memcpy 4 MB", (double)sz * n / s / 1e6);
+        per_mb("memcpy 4 MB", (double)sz * n / s / 1e6);
         n = 50; t = now_ns();
         for (long i = 0; i < n; i++) { memset(a, (int)i, sz); sink += a[i]; }
         s = (now_ns() - t) / 1e9;
-        printf("CBENCH %-28s %10.0f MB/s\n", "memset 4 MB", (double)sz * n / s / 1e6);
+        per_mb("memset 4 MB", (double)sz * n / s / 1e6);
         n = 200000; t = now_ns();
         for (long i = 0; i < n; i++) { memcpy(b + (i & 1023), a + 64, 100); sink += b[i & 1023]; }
         per_op("memcpy 100 B", now_ns() - t, n);
@@ -120,7 +134,7 @@ int main(void) {
         n = 200; t = now_ns();
         for (long i = 0; i < n; i++) sink += strlen(a + (i & 7));
         double s2 = (now_ns() - t) / 1e9;
-        printf("CBENCH %-28s %10.0f MB/s\n", "strlen 64 KB", 65535.0 * n / s2 / 1e6);
+        per_mb("strlen 64 KB", 65535.0 * n / s2 / 1e6);
         a[1000] = 'y';
         // (the barrier keeps the compiler from computing these once for the loop)
         n = 2000; t = now_ns();
@@ -198,7 +212,7 @@ int main(void) {
         }
         per_op("  sys thread_create", c, n);
         per_op("  sys thread until it runs", r, n);
-        printf("CBENCH   same core as creator          %ld of %ld\n", same, n);
+        if (pass == 0) printf("CBENCH   same core as creator          %ld of %ld\n", same, n);
     }
     {   // the system calls pthread_create and join make, one by one
         double m = 0, g = 0, u = 0, w = 0;
@@ -247,7 +261,7 @@ int main(void) {
                 while ((got = fread(fb, 1, sizeof fb, f)) > 0) total += (long)got;
             }
             double s = (now_ns() - t) / 1e9;
-            printf("CBENCH %-28s %10.0f MB/s\n", "fread file (cached)", (double)total / s / 1e6);
+            per_mb("fread file (cached)", (double)total / s / 1e6);
             t = now_ns();
             n = 20000; long c = 0;
             fseek(f, 0, SEEK_SET);
@@ -256,9 +270,18 @@ int main(void) {
             sink += c;
             fclose(f);
         } else {
-            printf("CBENCH fread: no KERNEL.ELF\n");
+            if (pass == 0) printf("CBENCH fread: no KERNEL.ELF\n");
         }
     }
-    printf("CBENCH done\n");
+}
+
+int main(void) {
+    for (pass = 0; pass < PASSES; pass++) run_all();
+    for (int i = 0; i < lines; i++) {
+        if (line[i].mbs) printf("CBENCH %-28s %10.0f MB/s\n", line[i].what, line[i].v);
+        else printf("CBENCH %-28s %10.1f ns\n", line[i].what, line[i].v);
+    }
+    printf("CBENCH done (best of %d)\n", PASSES);
     return 0;
 }
+

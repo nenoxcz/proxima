@@ -37,6 +37,9 @@ struct cpu {
     uint64_t acct_tsc;             // TSC when this core last charged time to a program
     uint8_t timer_mode;            // SMP_TIMER_FAST / SLOW / OFF, for display (APs only)
     volatile uint8_t kicked;       // a wake-up IPI is on its way
+    volatile uint64_t idle_since;  // TSC when this core last ran out of work (idle poll)
+    volatile uint8_t polling;      // in idle poll: a kick needs no IPI (smp_kick)
+    uint64_t idle_poll_hits;       // wakes that found it still polling, not halted
     volatile uint8_t scan;         // someone asked this core to look over its programs
     volatile uint8_t wake_scan;    // a sleeper here was woken early (sched_wake)
     uint64_t timer_deadline;       // TSC when the armed one-shot timer fires, 0 = none

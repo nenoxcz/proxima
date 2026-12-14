@@ -1,0 +1,20 @@
+diff --git a/options/ansi/generic/stdlib.cpp b/options/ansi/generic/stdlib.cpp
+index a33b9a5..d65a362 100644
+--- a/options/ansi/generic/stdlib.cpp
++++ b/options/ansi/generic/stdlib.cpp
+@@ -625,6 +625,7 @@ size_t wcstombs(char *__restrict mb_string, const wchar_t *__restrict wc_string,
+ 	return wcsrtombs(mb_string, &wcs, max_size, nullptr);
+ }
+ 
++#ifndef MLIBC_PROXIMA_MALLOC
+ void free(void *ptr) {
+ 	// TODO: Print PID only if POSIX option is enabled.
+ 	if (mlibc::globalConfig().debugMalloc) {
+@@ -644,6 +645,7 @@ void *malloc(size_t size) {
+ 				<< nptr << frg::endlog;
+ 	return nptr;
+ }
++#endif // !MLIBC_PROXIMA_MALLOC
+ 
+ void *realloc(void *ptr, size_t size) {
+ 	auto nptr = getAllocator().reallocate(ptr, size);

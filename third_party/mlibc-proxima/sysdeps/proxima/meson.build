@@ -7,12 +7,19 @@ sysdep_supported_options = {
 rtld_sources += files('sysdeps.cpp', 'string-x86_64.c')
 rtld_include_dirs += include_directories('include')
 
-libc_sources += files('entry.cpp', 'sysdeps.cpp', 'thread.cpp', 'string-x86_64.c')
+libc_sources += files('entry.cpp', 'sysdeps.cpp', 'thread.cpp', 'string-x86_64.c', 'malloc.cpp')
 
 # SSE2 memcpy, memset, strlen and friends (string-x86_64.c) stand in for
 # mlibc's generic ones, which patch 0003 leaves out under this define
 # (mlibc_c_args reaches every C++ file of both rtld and libc)
 mlibc_c_args += ['-DMLIBC_PROXIMA_STRING=1']
+
+# A per-thread cache in front of mlibc's malloc and free (malloc.cpp);
+# patch 0004 leaves mlibc's own two out under this define
+mlibc_c_args += ['-DMLIBC_PROXIMA_MALLOC=1']
+
+# fgetc and fgetc_unlocked take a byte straight from the read buffer (patch 0005)
+mlibc_c_args += ['-DMLIBC_PROXIMA_STDIO=1']
 libc_include_dirs += include_directories('include')
 
 if not no_headers

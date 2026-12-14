@@ -689,6 +689,9 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     c->current_pid = 0;
     pick_timer(c, NULL, now);
     if (!cur) { drop_lazy_if_dead(c); return current_rsp; }
+    // Work just ran out here: the idle loop stays awake a short while
+    // (idle_poll in arch/smp.c), as the next wake often comes right away
+    c->idle_since = rdtsc();
     if (cur->state != TASK_DEAD) {
         // Keep its page tables loaded: if it is the next to run here (a sleep
         // ending, say), it comes back with no CR3 reload and a warm TLB

@@ -88,7 +88,11 @@ int Sysdeps<Clone>::operator()(void *tp, pid_t *pid_out, void *stack) {
 
 // The kernel gives back the stack PrepareStack made once the thread is off it.
 // Nothing reads it after this: pthread_join reads the result from the TCB.
+extern "C" void proxima_malloc_flush();
+
 [[noreturn]] void Sysdeps<ThreadExit>::operator()() {
+	// Blocks the thread kept for quick reuse go back to the shared allocator.
+	proxima_malloc_flush();
 	auto tcb = mlibc::get_current_tcb();
 	if (tcb && tcb->guardSize && tcb->stackAddr)
 		sc(PX_THREAD_EXIT, (long)tcb->stackAddr, (long)tcb->stackSize);

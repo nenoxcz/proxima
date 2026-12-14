@@ -212,6 +212,8 @@ void smp_kick(int cpu) {
     // entry, a wake flag) is seen by the target before it can clear `kicked`
     // and miss both the store and this IPI
     if (__atomic_exchange_n(&c->kicked, 1, __ATOMIC_SEQ_CST)) return;
+    // Still in idle poll: it sees `kicked` by itself (see idle_poll)
+    if (__atomic_load_n(&c->polling, __ATOMIC_SEQ_CST)) return;
     lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
 }
 
@@ -293,6 +295,45 @@ static void bsp_wait_ap(int index, int ms) {
     }
 }
 
+// Idle poll: when work runs out on a core, it spins (with interrupts on)
+// for IDLE_POLL_US before it halts. Cond-variable and mutex hand-offs
+// between threads mostly land in that window. While it polls, `polling` is
+// set and smp_kick sends no IPI: the core sees `kicked` itself and enters
+// the scheduler with a software interrupt. An IPI costs the sender an APIC
+// write and the target an interrupt, and in a VM both are slow exits.
+// Linux's haltpoll does much the same for guests.
+//
+// The hand-over is Dekker style: smp_kick sets kicked, then reads polling;
+// the poller clears polling, then reads kicked (all sequentially consistent).
+// So either the kicker sends the IPI or the poller sees the kick, or both.
+#define IDLE_POLL_US 50
+
+static inline uint64_t poll_tsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void idle_poll(struct cpu* me) {
+    if (!tsc_per_ms) return;
+    uint64_t win = tsc_per_ms * IDLE_POLL_US / 1000;
+    __asm__ volatile("sti");
+    for (;;) {
+        __atomic_exchange_n(&me->polling, 1, __ATOMIC_SEQ_CST);
+        int kicked = 0;
+        while (poll_tsc() - me->idle_since < win) {
+            if (__atomic_load_n(&me->kicked, __ATOMIC_ACQUIRE)) { kicked = 1; break; }
+            __asm__ volatile("pause");
+        }
+        __atomic_exchange_n(&me->polling, 0, __ATOMIC_SEQ_CST);
+        if (!kicked && !__atomic_load_n(&me->kicked, __ATOMIC_SEQ_CST)) return;   // time is up: halt
+        // Woken while polling: run the scheduler here. It comes back to this
+        // spot when the core is idle again, with a new idle_since.
+        me->idle_poll_hits++;
+        __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR) : "memory");
+    }
+}
+
 static void ap_main(uint64_t index) __attribute__((noreturn, used));
 static void ap_main(uint64_t index) {
     struct cpu* me = &cpus[index];
@@ -316,6 +357,7 @@ static void ap_main(uint64_t index) {
     for (;;) {
         // Idle Hop: zero spare pages first, one at a time, then sleep
         if (pmm_prezero_one()) { __asm__ volatile("sti; nop"); continue; }
+        idle_poll(me);
         __asm__ volatile("sti; hlt");
     }
 }

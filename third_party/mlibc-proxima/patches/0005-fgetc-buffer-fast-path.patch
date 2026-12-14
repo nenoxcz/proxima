@@ -1,0 +1,35 @@
+diff --git a/options/ansi/generic/stdio.cpp b/options/ansi/generic/stdio.cpp
+index c195243..4d43f19 100644
+--- a/options/ansi/generic/stdio.cpp
++++ b/options/ansi/generic/stdio.cpp
+@@ -2123,6 +2123,17 @@ int fgetc(FILE *stream) {
+ 		return EOF;
+ 	}
+ 
++#ifdef MLIBC_PROXIMA_STDIO
++	// Fast path: the last operation was a read and the read-ahead buffer
++	// still has a byte, with nothing pushed back by ungetc().
++	{
++		frg::unique_lock lock(f->_lock);
++		if (f->__io_mode == 0 && f->__unget_ptr == f->__buffer_ptr
++				&& f->__offset < f->__valid_limit)
++			return static_cast<unsigned char>(f->__buffer_ptr[f->__offset++]);
++	}
++#endif
++
+ 	unsigned char c;
+ 	auto bytes_read = fread(&c, 1, 1, stream);
+ 	if(bytes_read != 1)
+@@ -2522,6 +2533,12 @@ int ferror_unlocked(FILE *file_base) {
+ 
+ // byte-oriented
+ int fgetc_unlocked(FILE *stream) {
++#ifdef MLIBC_PROXIMA_STDIO
++	auto f = static_cast<mlibc::abstract_file *>(stream);
++	if (f->__io_mode == 0 && f->__unget_ptr == f->__buffer_ptr
++			&& f->__offset < f->__valid_limit)
++		return static_cast<unsigned char>(f->__buffer_ptr[f->__offset++]);
++#endif
+ 	unsigned char d;
+ 	if(fread_unlocked(&d, 1, 1, stream) != 1)
+ 		return EOF;

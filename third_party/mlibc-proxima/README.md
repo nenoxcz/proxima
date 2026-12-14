@@ -25,6 +25,7 @@ make                                  # then builds the C programs (chello, cthr
 | `sysdeps/proxima/crt-x86_64/crti.S`, `crtn.S` | mlibc's `sysdeps/astral/crt-x86_64` (MIT) |
 | `sysdeps/proxima/crt-x86_64/crt1.S` | mlibc's astral `crt1.S`, plus stack alignment |
 | `sysdeps/proxima/string-x86_64.c` | written for Proxima: SSE2 memcpy, memmove, memset, memcmp, memchr, strlen, strchr, strcmp |
+| `sysdeps/proxima/malloc.cpp` | written for Proxima: malloc and free with a per-thread cache in front of mlibc's slab allocator (small blocks per size class, up to 4 large blocks), handed back when a thread exits |
 | `patches/*.patch` | written for Proxima: small changes to mlibc itself, applied by `build.sh` in order |
 | `proxima.cross-file`, `build.sh` | written for Proxima |
 
@@ -35,6 +36,8 @@ make                                  # then builds the C programs (chello, cthr
 | `0001-mutex-uncontended-unlock.patch` | A mutex taken with nobody waiting is marked that way, so unlocking it needs no futex wake (system call). |
 | `0002-thread-exit-skip-unset-keys.patch` | At thread exit, only keys the thread set are looked at (was 1024 keys × 8 rounds, each under a lock: ~0.4 ms per thread), and the rounds stop once no destructor ran. A key's value is cleared before its destructor runs, as POSIX says. |
 | `0003-use-proxima-string-functions.patch` | Leaves mlibc's generic memcpy, memmove, memset, strlen, memcmp, strcmp, memchr and strchr out when `MLIBC_PROXIMA_STRING` is defined (our `meson.build` defines it). |
+| `0004-use-proxima-malloc-front-cache.patch` | Leaves mlibc's own malloc and free out when `MLIBC_PROXIMA_MALLOC` is defined, so `malloc.cpp` provides them. realloc, calloc and the rest stay mlibc's. |
+| `0005-fgetc-buffer-fast-path.patch` | With `MLIBC_PROXIMA_STDIO`, fgetc and fgetc_unlocked return a byte straight from the read buffer when the last operation was a read and nothing was pushed back with ungetc. |
 
 `string-x86_64.c` can be checked on Linux: build it with `-DPX_HOST_TEST` (every name gets a
 `px_` prefix) and compare against the host's C library; it was run 300,000 random times that way,
