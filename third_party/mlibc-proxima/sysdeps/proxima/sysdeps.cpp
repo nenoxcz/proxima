@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 namespace {
 
@@ -22,6 +23,7 @@ enum : long {
 	PX_GETPID = 9, PX_CREATE = 13, PX_FWRITE = 14,
 	PX_FUTEX_WAIT = 32, PX_FUTEX_WAKE = 33,
 	PX_SET_FS = 35, PX_VM_MAP = 36, PX_VM_UNMAP = 37, PX_VM_PROTECT = 38,
+	PX_NCPU = 34,
 	PX_SEEK = 39, PX_CLOCK = 40, PX_FSTAT = 41, PX_CONSOLE_WRITE = 42,
 };
 constexpr int PX_VM_WRITE = 1, PX_VM_FIXED = 2;
@@ -73,6 +75,18 @@ void Sysdeps<Exit>::operator()(int status) {
 }
 
 pid_t Sysdeps<GetPid>::operator()() { return (pid_t)sc(PX_GETPID); }
+
+// Values mlibc can't know by itself; EINVAL lets it use its own defaults
+int Sysdeps<Sysconf>::operator()(int num, long *ret) {
+	switch (num) {
+	case _SC_NPROCESSORS_ONLN:
+	case _SC_NPROCESSORS_CONF:
+		*ret = sc(PX_NCPU);
+		return *ret > 0 ? 0 : EINVAL;
+	default:
+		return EINVAL;
+	}
+}
 
 int Sysdeps<TpSet>::operator()(void *pointer) {
 	long r = sc(PX_SET_FS, (long)pointer);

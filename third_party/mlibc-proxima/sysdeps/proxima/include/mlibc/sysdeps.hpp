@@ -26,6 +26,7 @@ struct ProximaSysdepTags :
 	ClockGet,
 	Sleep,
 	GetPid,
+	Sysconf,
 	Dup2,
 	Recvfrom,
 	PrepareStack,

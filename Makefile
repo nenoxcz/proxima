@@ -82,10 +82,27 @@ $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o
 	$(LD) -static -Ttext 0x400000 -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< \
 	      $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
 
+# C++ programs: LLVM libc++ on mlibc, when third_party/libcxx-proxima/build.sh
+# has installed it. Static, with libunwind for exceptions and compiler-rt's
+# builtins for the few helper routines the compiler calls.
+LIBCXX_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc++.a),cxxtest.elf)
+LIBCXX_CXX ?= clang++-20
+LIBCXX_FLAGS := --target=x86_64-unknown-none-elf --sysroot=$(SYSROOT) -nostdinc++ \
+                -isystem $(LIBC_DIR)/include/c++/v1 -D_GNU_SOURCE \
+                -O2 -Wall -Wextra -fno-stack-protector -fno-pic -std=c++20
+CLANG_RT := $(shell $(LIBC_CC) --rtlib=compiler-rt --target=x86_64-linux-gnu -print-libgcc-file-name)
+$(BUILD)/user/libcxx/%.o: user/libcxx/%.cpp
+	@mkdir -p $(dir $@)
+	$(LIBCXX_CXX) $(LIBCXX_FLAGS) -c $< -o $@
+$(LIBCXX_PROGS): %.elf: $(BUILD)/user/libcxx/%.o
+	$(LD) -static --eh-frame-hdr -Ttext 0x400000 -L$(LIBC_DIR)/lib -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< \
+	      $(LIBC_DIR)/lib/libc++.a $(LIBC_DIR)/lib/libc++abi.a $(LIBC_DIR)/lib/libunwind.a \
+	      $(LIBC_DIR)/lib/libc.a $(CLANG_RT) $(LIBC_DIR)/lib/crtn.o
+
 limine/BOOTX64.EFI:
 	@echo "limine/BOOTX64.EFI is missing. Run: git submodule update --init" && exit 1
 
-proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
+proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img

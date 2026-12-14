@@ -35,6 +35,7 @@ make                                  # then builds chello.elf and cthread.elf a
   Mapping files is not there yet.
 - Thread-local storage: `SYS_SET_FS` sets the FS base of the calling thread.
 - Clocks: `SYS_CLOCK` (real time from the CMOS clock at boot plus the TSC; time since boot from the TSC).
+- `sysconf(_SC_NPROCESSORS_ONLN)` asks the kernel for the number of online cores (call 34).
 - Not yet: sockets, `dup2`, signals, `fork`/`exec`.
 - Threads: `pthread_create` maps a 1 MB stack (reserved, filled on first touch), puts a small
   frame at its top and starts a kernel thread (`SYS_THREAD_CREATE`) at `proxima_thread_start`.

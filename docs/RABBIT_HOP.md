@@ -426,7 +426,25 @@ mlibc 쪽 (`third_party/mlibc-proxima`): 연결부 `sysdeps.cpp`에 함수 23개
 읽어 들이기 약 70ms (QEMU). bench의 "shared page" 시계도 새 자리에서 맞음.
 
 남은 것: 끝난 스레드 스택 돌려주기 (스레드가 스택을 떠난 뒤 커널이 알려 주는 방법 필요), 파일 mmap,
-프로그램의 0 데이터(.bss)도 처음 쓸 때 채우기, 그다음 libc++, 그다음 SwiftShader.
+프로그램의 0 데이터(.bss)도 처음 쓸 때 채우기, 그다음 SwiftShader.
+
+### 12단계: C++ 표준 라이브러리 (libc++)
+
+- LLVM 20.1.2의 libc++, libc++abi, libunwind (Apache 2.0 + LLVM 예외)를 mlibc 위에 정적 라이브러리로 빌드한다
+  (`third_party/libcxx-proxima/build.sh`). LLVM 소스는 고치지 않았다. 프로그램은 clang 20으로 컴파일하고
+  compiler-rt builtins와 함께 `ld.lld -static`으로 묶는다.
+- mlibc 연결부에 `sysconf(_SC_NPROCESSORS_ONLN)`을 더했다 (커널의 코어 수 호출 34번). 그래서
+  `std::thread::hardware_concurrency()`가 1이 아니라 실제 코어 수(4)를 돌려준다.
+- `cxxtest` 15개 통과: 전역 생성자, vector 정렬, map/unordered_map, string, 20단 깊이 예외, `at()`의 out_of_range,
+  스마트 포인터, std::function, ostringstream, std::cout, std::thread 4개 + mutex, thread_local 소멸자,
+  condition_variable, 스레드 안의 예외. 스레드 4개 × 잠금 덧셈 2만 번 약 80~90ms (QEMU 4코어).
+
+이 시험 중에 찾은 버그: 4코어에서 `cthread` 다음에 `cbig`을 띄우면 커널이 RIP 0에서 멈췄다. 원인은 부트로더였다.
+메모리 지도를 먼저 읽어 커널에 넘기고, 커널의 첫 스택(64KB)과 부팅용 페이지 표를 그 뒤에 잡았다. 그래서 지도에는
+그 자리가 "빈 메모리"로 적혀 있었고, 메모리를 많이 쓰고 나면 커널이 0번 코어의 스택을 프로그램 메모리로 내주고 0으로
+지웠다. 이제 스택, 페이지 표, RSDP 답, 메모리 지도 답을 담을 자리까지 모두 지도를 읽기 전에 잡는다.
+고친 뒤 4코어에서 `cthread`→`chello`→`cbig`→`cthread`→`cbig`, `cthread`→`cbig`→`cxxtest`→`cbig`을 여러 번 돌려 통과,
+코어 1·2·4개 storm, `vmtest` 29개, `pages`, `chello` 13개 모두 통과.
 
 ## 다음 단계
 
@@ -435,4 +453,4 @@ mlibc 쪽 (`third_party/mlibc-proxima`): 연결부 `sysdeps.cpp`에 함수 23개
 3. 호출 링을 타이머 틱에도 비우기 (막히지 않는 호출만), 실제 CPU에서 링과 묶음 호출 다시 재기
 4. 인터럽트를 내는 장치가 늘면 IOAPIC으로 코어마다 나누기, e1000e로 MSI
 5. 실제 PC에서 HWP 터보, AVX, 2MB 페이지 재기 (`matmul`, `pages`)
-6. libc++ (Apache 2.0 + LLVM 예외), 그다음 SwiftShader (Vulkan을 CPU로, Apache 2.0, Subzero JIT), 그다음 virtio-gpu 또는 실제 GPU 드라이버
+6. SwiftShader (Vulkan을 CPU로, Apache 2.0, Subzero JIT), 그다음 virtio-gpu 또는 실제 GPU 드라이버

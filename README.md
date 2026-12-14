@@ -26,6 +26,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 스레드 | 한 프로세스 안에 스레드 64개까지 (주소 공간, 파일, 권한 공유), futex로 기다리기·깨우기, 스레드마다 TLS 포인터 (FS) |
 | 프로그램 메모리 | 원하는 주소에 받기, 돌려주기, 읽기 전용으로 바꾸기 (mmap·munmap·mprotect에 해당). 프로세스당 1GB, 2MB 넘는 블록은 2MB 페이지로, 2MB 페이지 한가운데를 돌려줘도 나머지는 그대로. 다른 코어의 TLB는 IPI로 비움. 받을 때는 자리만 잡고 처음 쓸 때 채움 |
 | C 라이브러리 | [mlibc](https://github.com/managarm/mlibc) (MIT)를 Proxima용으로 옮김: printf, malloc, stdio 파일, 시각, TLS, pthread(뮤텍스, 조건 변수)가 돎 ([third_party/mlibc-proxima](third_party/mlibc-proxima)) |
+| C++ 라이브러리 | LLVM [libc++](https://libcxx.llvm.org/), libc++abi, libunwind (Apache 2.0 + LLVM 예외): 컨테이너, 문자열, 스트림, 예외, std::thread가 돎 ([third_party/libcxx-proxima](third_party/libcxx-proxima)) |
 
 커널과 부트로더는 모두 직접 쓴 코드다. 바깥 코드는 출처만 밝히면 되는 라이선스 (MIT, BSD, Apache, zlib)만 쓰기로 했다.
 GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
@@ -37,6 +38,8 @@ GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 | [mlibc](https://github.com/managarm/mlibc) (managarm 프로젝트) | MIT | C 라이브러리. 저장소에는 Proxima용 연결부와 mlibc에서 가져온 시작 코드 몇 개만 있고, `third_party/mlibc-proxima/build.sh`가 정해진 커밋을 받아 빌드한다. 라이선스는 `third_party/mlibc-proxima/LICENSE.mlibc` |
 | mlibc가 빌드 때 받는 [frigg](https://github.com/managarm/frigg), [libsmarter](https://github.com/managarm/libsmarter) | MIT | mlibc 안에서 쓰는 C++ 도구. `libc.a`에 일부가 들어감 |
 | mlibc가 빌드 때 받는 freestanding-c-hdrs, freestanding-cxx-hdrs, freestanding-lgrt (Mintsuki 외) | 0BSD | 컴파일러 없이 쓰는 표준 헤더와 런타임 함수. `libc.a`에 일부가 들어감 |
+| [LLVM](https://github.com/llvm/llvm-project) libc++, libc++abi, libunwind (20.1.2) | Apache 2.0 + LLVM 예외 | C++ 표준 라이브러리, 예외, 스택 되감기. `third_party/libcxx-proxima/build.sh`가 정해진 태그를 받아 빌드하고, 소스는 고치지 않는다. 라이선스는 `third_party/libcxx-proxima/LICENSE.llvm` |
+| LLVM compiler-rt builtins | Apache 2.0 + LLVM 예외 | 설치된 clang에 딸린 `libclang_rt.builtins`를 C++ 프로그램에 함께 묶음 |
 | [Limine](https://github.com/limine-bootloader/limine) 부트로더 바이너리 | BSD-2 | 서브모듈로 받아 디스크 이미지에만 넣음 |
 
 ## 빌드
@@ -56,6 +59,8 @@ C 라이브러리로 만든 프로그램(`chello`)까지 넣으려면 먼저 mli
 ```
 third_party/mlibc-proxima/build.sh   # build/sysroot에 헤더, libc.a, crt 파일
 make                                  # sysroot가 있으면 chello, cthread, cbig도 이미지에 들어감
+third_party/libcxx-proxima/build.sh  # (선택) libc++. cmake, clang 20, lld 20 필요
+make                                  # libc++가 있으면 cxxtest도 이미지에 들어감
 ```
 
 서브모듈 없이 받았다면 `git submodule update --init`. 코어 수는 `make run SMP=2`처럼 바꾼다.
@@ -112,6 +117,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `pages` | 같은 64MB를 4KB 페이지와 2MB 페이지로 받아 받는 시간, 첫 쓰기, 무작위 읽기를 비교 |
 | `cthread` (`user/libc/`) | mlibc pthread 시험 10개: 스레드 4개 잠금 덧셈, join 값, 스레드별 TLS, 조건 변수 왕복, pthread_once, 동시 malloc, 200번 연달아 만들기 |
 | `cbig` (`user/libc/`) | 4MB 넘는 프로그램 시험: 초기값 데이터 6MB와 0 데이터 64MB를 읽고 써서 확인 |
+| `cxxtest` (`user/libcxx/`) | libc++ 시험 15개: 컨테이너, 문자열, 20단 예외, 스마트 포인터, iostream, std::thread 4개, thread_local 소멸자, condition_variable, 스레드 안의 예외 |
 | `vmtest` | 메모리 받기·돌려주기·읽기 전용, 2MB 페이지 가운데 돌려주기, 스레드별 TLS, seek, 파일 정보, 시계, 긴 출력 시험 29개. 마지막에 다른 코어가 쓰던 메모리를 돌려준 뒤 그 코어가 읽으면 프로그램이 끝나는지 확인 (TLB 비우기 확인) |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
@@ -153,7 +159,7 @@ kernel/
   net/       네트워크 스택
   gui/       프레임버퍼, 창, 터미널
 user/        사용자 프로그램 (user/libc/는 mlibc로 빌드)
-third_party/ 바깥 코드의 Proxima 연결부 (mlibc)
+third_party/ 바깥 코드의 Proxima 연결부 (mlibc, libc++)
 tools/       디스크 이미지 만들기, FAT 검사 (fatcheck.py), 리눅스 비교
 tests/       호스트 단위 시험
 docs/        설계와 측정 기록

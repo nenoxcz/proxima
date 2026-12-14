@@ -903,6 +903,24 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                     }
                                 }
                                 
+                                // Everything the kernel keeps using (its first stack, the
+                                // boot page tables, the RSDP answer) is allocated before the
+                                // memory map is read, so the map shows it as taken. Read
+                                // later, the map called the boot stack free and the kernel
+                                // handed it out as program memory.
+                                UINT64* pml4 = 0;
+                                UINT64* pdpt = 0;
+                                UINT64* pd = 0;
+                                UINT64* pd_hi = 0;
+                                EFI_STATUS pt_status = alloc_low_pages(SystemTable, 1, (UINT64*)&pml4);
+                                pt_status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pdpt);
+                                pt_status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pd);
+                                pt_status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pd_hi);
+                                UINT64 stack_phys = 0;
+                                EFI_STATUS stack_status = alloc_low_pages(SystemTable, 16, &stack_phys);
+                                UINT64* rsdp_resp = 0;
+                                alloc_low(SystemTable, 16, (void**)&rsdp_resp);
+
                                 UINT64 memmap_req_sig[4] = {
                                     0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
                                     0x67cf3d9d378a806f, 0xe304acdfc50c3c62
@@ -919,20 +937,24 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                     SystemTable->BootServices->GetMemoryMap(&mmap_sz, 0, &mmap_key, &d_sz, &d_ver);
                                     mmap_sz += d_sz * 4;
                                     
+                                    // The answer's own storage is taken before the map is read
+                                    // too, sized with room for the entries these allocations add
+                                    UINTN max_entries = mmap_sz / d_sz + 16;
+                                    struct limine_memmap_response* mm_resp = 0;
+                                    struct limine_memmap_entry* mm_entries_pool = 0;
+                                    struct limine_memmap_entry** mm_list = 0;
+                                    alloc_low(SystemTable, sizeof(struct limine_memmap_response), (void**)&mm_resp);
+                                    alloc_low(SystemTable, sizeof(struct limine_memmap_entry) * max_entries, (void**)&mm_entries_pool);
+                                    alloc_low(SystemTable, sizeof(struct limine_memmap_entry*) * max_entries, (void**)&mm_list);
+
                                     void* mmap_buf = 0;
-                                    SystemTable->BootServices->AllocatePool(2, mmap_sz, &mmap_buf);
+                                    SystemTable->BootServices->AllocatePool(2, mmap_sz + d_sz * 16, &mmap_buf);
+                                    mmap_sz += d_sz * 16;
                                     if (mmap_buf != 0) {
                                         status = SystemTable->BootServices->GetMemoryMap(&mmap_sz, mmap_buf, &mmap_key, &d_sz, &d_ver);
                                         if (status == 0) {
                                             UINTN num_entries = mmap_sz / d_sz;
-                                            
-                                            struct limine_memmap_response* mm_resp = 0;
-                                            struct limine_memmap_entry* mm_entries_pool = 0;
-                                            struct limine_memmap_entry** mm_list = 0;
-                                            
-                                            alloc_low(SystemTable, sizeof(struct limine_memmap_response), (void**)&mm_resp);
-                                            alloc_low(SystemTable, sizeof(struct limine_memmap_entry) * num_entries, (void**)&mm_entries_pool);
-                                            alloc_low(SystemTable, sizeof(struct limine_memmap_entry*) * num_entries, (void**)&mm_list);
+                                            if (num_entries > max_entries) num_entries = max_entries;
                                             
                                             if (mm_resp && mm_entries_pool && mm_list) {
                                                 SystemTable->BootServices->SetMem(mm_resp, sizeof(struct limine_memmap_response), 0);
@@ -989,8 +1011,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                 UINT8* rsdp_req_ptr = find_signature((void*)min_paddr, (void*)max_paddr, rsdp_req_sig, 32);
                                 if (rsdp_req_ptr != 0) {
                                     UINT64 rsdp_phys = find_acpi_rsdp(SystemTable);
-                                    UINT64* rsdp_resp = 0;
-                                    alloc_low(SystemTable, 16, (void**)&rsdp_resp);
                                     if (rsdp_phys != 0 && rsdp_resp != 0) {
                                         rsdp_resp[0] = 0;          // revision
                                         rsdp_resp[1] = rsdp_phys;  // physical address
@@ -1004,17 +1024,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                     }
                                 }
 
-                                // Set up page tables
-                                UINT64* pml4 = 0;
-                                UINT64* pdpt = 0;
-                                UINT64* pd = 0;
-                                UINT64* pd_hi = 0;
-                                
-                                status = alloc_low_pages(SystemTable, 1, (UINT64*)&pml4);
-                                status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pdpt);
-                                status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pd);
-                                status |= alloc_low_pages(SystemTable, 1, (UINT64*)&pd_hi);
-                                
+                                // Set up page tables (allocated above, before the memory map)
+                                status = pt_status;
                                 if (status == 0) {
                                     SystemTable->BootServices->SetMem(pml4, 4096, 0);
                                     SystemTable->BootServices->SetMem(pdpt, 4096, 0);
@@ -1035,8 +1046,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                         pd_hi[i] = ((512 + i) * 2 * 1024 * 1024) | 0x83;
                                     }
                                     
-                                    UINT64 stack_phys = 0;
-                                    status = alloc_low_pages(SystemTable, 16, &stack_phys);
+                                    status = stack_status;
                                     if (status == 0) {
                                         UINT64 stack_top_phys = stack_phys + 16 * 4096;
                                         UINT64 stack_top_virt = 0xffffffff80000000 + stack_top_phys;
