@@ -11,7 +11,7 @@ mlibc downloads its own helper libraries (frigg, freestanding headers) the same 
 
 ```
 third_party/mlibc-proxima/build.sh   # needs git, clang 19+, lld, meson, ninja
-make                                  # then builds chello.elf and puts it in the image
+make                                  # then builds chello.elf and cthread.elf and puts them in the image
 ```
 
 ## What is ours and what is mlibc's
@@ -20,6 +20,7 @@ make                                  # then builds chello.elf and puts it in th
 |---|---|
 | `sysdeps/proxima/sysdeps.cpp` | written for Proxima: each system function mlibc needs, on Proxima system calls |
 | `sysdeps/proxima/include/mlibc/sysdeps.hpp`, `meson.build` | written for Proxima, after the shape of mlibc's `sysdeps/demo` |
+| `sysdeps/proxima/thread.cpp` | written for Proxima; the thread start routine follows mlibc's `sysdeps/astral/threading` (MIT) |
 | `sysdeps/proxima/entry.cpp` | mlibc's `sysdeps/astral/generic/entry.cpp` (MIT) |
 | `sysdeps/proxima/crt-x86_64/crti.S`, `crtn.S` | mlibc's `sysdeps/astral/crt-x86_64` (MIT) |
 | `sysdeps/proxima/crt-x86_64/crt1.S` | mlibc's astral `crt1.S`, plus stack alignment |
@@ -34,4 +35,7 @@ make                                  # then builds chello.elf and puts it in th
   Mapping files is not there yet.
 - Thread-local storage: `SYS_SET_FS` sets the FS base of the calling thread.
 - Clocks: `SYS_CLOCK` (real time from the CMOS clock at boot plus the TSC; time since boot from the TSC).
-- Not yet: `pthread_create` (needs a clone call), sockets, `dup2`, signals, `fork`/`exec`.
+- Not yet: sockets, `dup2`, signals, `fork`/`exec`.
+- Threads: `pthread_create` maps a 1 MB stack (reserved, filled on first touch), puts a small
+  frame at its top and starts a kernel thread (`SYS_THREAD_CREATE`) at `proxima_thread_start`.
+  Like mlibc itself, finished threads' stacks are not given back yet.

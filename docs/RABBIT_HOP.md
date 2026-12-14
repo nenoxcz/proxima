@@ -393,12 +393,35 @@ mlibc 쪽 (`third_party/mlibc-proxima`): 연결부 `sysdeps.cpp`에 함수 23개
 (clang 18은 constexpr 완화와 별칭 템플릿 인자 추론이 없어 수십 군데에서 멈춤).
 
 - `chello`: printf, malloc 64번과 8MB 두 번, fopen·fread·fseek·ftell·rewind, stat, 없는 파일의 ENOENT, clock_gettime,
-  nanosleep 30ms, strftime, `_Thread_local`, snprintf, strtod. 14개 모두 통과. 크기 1MB (정적 링크, 아직 줄이지 않음).
+  nanosleep 30ms, strftime, `_Thread_local`, snprintf, strtod. 13개 모두 통과. 크기 1MB (정적 링크, 아직 줄이지 않음).
 - `vmtest`: 시험 29개 통과, 마지막 단계에서 기대한 대로 페이지 폴트로 끝남.
 - 기존 시험: 코어 1·2·4개 storm과 종료, `kb`, bench (getpid 81~88 사이클, 묶음 66, 링 87~88로 9단계와 같음).
 
-남은 것: `pthread_create` (mlibc의 Clone을 커널 스레드 만들기와 잇기), 파일 mmap, 4MB 넘는 프로그램 (시간 페이지 옮기기),
-그다음 libc++, 그다음 SwiftShader.
+### 11단계: pthread와 처음 쓸 때 채우는 메모리 (Lazy Hop)
+
+- mlibc의 스레드 연결부 `thread.cpp`: PrepareStack, Clone, ThreadExit, GetTid, FutexTid. 커널의 스레드 만들기(30번)가 이미
+  "함수를 막 부른 것처럼" 스택을 맞춰 주므로 어셈블리 없이 C 함수 하나로 시작한다. 새 스레드는 TLS를 걸고, 만든 쪽이
+  tid를 적을 때까지 futex로 기다린 뒤 스레드 함수를 부른다 (mlibc astral 포트와 같은 순서, MIT).
+- 처음에는 스레드 200개를 연달아 만들고 기다리면 179번째에서 ENOMEM이 났다. mlibc는 끝난 스레드의 스택을 돌려주지
+  않고 (원본의 FIXME), 커널은 받은 메모리를 바로 0으로 채워 내줬기 때문에 1MB 스택마다 실제 1MB가 묶였다.
+- Lazy Hop: 메모리 받기는 이제 자리만 잡는다. 페이지 표에 "없음 + 예약됨"(PTE_LAZY)만 적고, 프로그램이나 시스템 콜이
+  처음 건드릴 때 페이지 폴트에서 0 페이지를 채운다. 작은 페이지는 둘레 32KB(8쪽)를 한 번에, 2MB 블록은 2MB 페이지
+  하나로 채운다. 2MB 블록이 모자라면 작은 페이지로 나눠 채운다. 돌려주기·권한 바꾸기는 예약만 된 칸도 다룬다.
+- 폴트 처리는 mm_lock을 잡는데, 이 락을 이미 잡은 시스템 콜 안에서 난 폴트는 다시 잡지 않는다 (락에 주인 코어를 적음).
+  `user_range_ok`는 예약된 칸도 통과시키고, 복사하다 처음 닿을 때 채운다.
+- `locks`에 "filled by N first touches" (채운 횟수)를 더했다.
+
+결과 (QEMU TCG):
+- `cthread` 10개 통과: 스레드 4개 × 잠금 덧셈 5만 번 정확, join 값, 스레드마다 다른 `_Thread_local`, pthread_self,
+  조건 변수 왕복 500번, pthread_once, 스레드 4개가 동시에 malloc/free, 만들고 기다리기 200번 연달아.
+- `pages`: 64MB 받기가 4KB 쪽 36ms → 0.2ms, 2MB 쪽 33ms → 0.03ms. 대신 처음 쓰기에 그만큼 옮겨 가서 합은 비슷하다
+  (4KB 39ms → 35ms, 2MB 35ms → 38ms, 실행마다 흔들림).
+- 기존 시험: 코어 1·2·4개 storm, `vmtest` 29개, `chello` 13개, `kb`, bench, 권한 13개, UDP, TCP, `matmul` 모두 전과 같음.
+- 스레드 하나 만들기 약 1~2ms (QEMU 4코어, 실행마다 흔들림). 끝난 스레드의 스택 자리는 아직 돌려주지 않는다
+  (mlibc 원본과 같음). 실제로 채워진 몇십 KB만 묶이고, 예약 자리는 1MB씩 1GB 한도에서 빠진다.
+
+남은 것: 끝난 스레드 스택 돌려주기 (스레드가 스택을 떠난 뒤 커널이 알려 주는 방법 필요), 파일 mmap,
+4MB 넘는 프로그램 (시간 페이지 옮기기), 그다음 libc++, 그다음 SwiftShader.
 
 ## 다음 단계
 
@@ -407,4 +430,4 @@ mlibc 쪽 (`third_party/mlibc-proxima`): 연결부 `sysdeps.cpp`에 함수 23개
 3. 호출 링을 타이머 틱에도 비우기 (막히지 않는 호출만), 실제 CPU에서 링과 묶음 호출 다시 재기
 4. 인터럽트를 내는 장치가 늘면 IOAPIC으로 코어마다 나누기, e1000e로 MSI
 5. 실제 PC에서 HWP 터보, AVX, 2MB 페이지 재기 (`matmul`, `pages`)
-6. mlibc에 스레드 (pthread), 그다음 libc++ (Apache 2.0 + LLVM 예외), 그다음 SwiftShader (Vulkan을 CPU로, Apache 2.0, Subzero JIT), 그다음 virtio-gpu 또는 실제 GPU 드라이버
+6. libc++ (Apache 2.0 + LLVM 예외), 그다음 SwiftShader (Vulkan을 CPU로, Apache 2.0, Subzero JIT), 그다음 virtio-gpu 또는 실제 GPU 드라이버

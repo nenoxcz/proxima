@@ -133,6 +133,10 @@ static int user_page_ok(uint64_t* pml4, uint64_t va, int write) {
     uint64_t* t = pml4;
     for (int level = 3; level >= 0; level--) {
         uint64_t e = t[(va >> (12 + 9 * level)) & 0x1FF];
+        if (!(e & PTE_PRESENT) && (e & PTE_LAZY) && level <= 1) {
+            // reserved, not filled yet: the copy's first touch fills it
+            return (e & PTE_USER) && (!write || (e & PTE_WRITE));
+        }
         if ((e & need) != need) return 0;
         if (level == 0 || ((e & PTE_HUGE) && level <= 2)) return 1;
         t = (uint64_t*)((e & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
@@ -202,24 +206,14 @@ static void sys_write(struct regs* r) {
 
 // The process lock. While it waits, it answers TLB flush requests: the
 // holder may be unmapping memory and waiting for this very core to flush.
-static inline void mm_lock_take(process_t* g) {
-    while (__atomic_exchange_n(&g->mm_lock.locked, 1, __ATOMIC_ACQUIRE)) {
-        g->mm_lock.contended++;
-        while (__atomic_load_n(&g->mm_lock.locked, __ATOMIC_RELAXED)) {
-            smp_tlb_service();
-            __asm__ volatile("pause");
-        }
-    }
-    g->mm_lock.acquired++;
-}
 
 static void sys_exit(struct regs* r) {
     (void)r;
     process_t* g = proc_group(current_process);
     sched_quiesce_group(current_process);  // its other threads stop first
-    mm_lock_take(g);
+    uvm_lock(g);
     syscall_close_all(g);                  // files being written are saved
-    spin_unlock(&g->mm_lock);
+    uvm_unlock(g);
     sched_exit();
 }
 
@@ -831,9 +825,9 @@ static inline void run_call(uint64_t nr, struct regs* t) {
         return;
     }
     if (f & SC_LOCK) {
-        mm_lock_take(g);
+        uvm_lock(g);
         syscall_table[nr](t);
-        spin_unlock(&g->mm_lock);
+        uvm_unlock(g);
     } else {
         syscall_table[nr](t);
     }

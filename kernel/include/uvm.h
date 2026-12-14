@@ -16,6 +16,16 @@ long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot);   // address 
 long uvm_unmap(process_t* g, uint64_t a, uint64_t len);
 long uvm_protect(process_t* g, uint64_t a, uint64_t len, int prot);
 
-extern uint64_t anon_huge_pages, anon_small_pages;
+// mm_lock with its holder noted, so a fault inside a call that already
+// holds it does not wait for itself
+void uvm_lock(process_t* g);
+void uvm_unlock(process_t* g);
+int uvm_lock_mine(process_t* g);
+
+// A touch of memory that uvm_map reserved but has not filled yet: fill it
+// and return 1 (the access is retried), or 0 when va is not such memory.
+int uvm_fault(uint64_t va, int write);
+
+extern uint64_t anon_huge_pages, anon_small_pages, anon_faults;
 
 #endif

@@ -7,7 +7,7 @@ sysdep_supported_options = {
 rtld_sources += files('sysdeps.cpp')
 rtld_include_dirs += include_directories('include')
 
-libc_sources += files('entry.cpp', 'sysdeps.cpp')
+libc_sources += files('entry.cpp', 'sysdeps.cpp', 'thread.cpp')
 libc_include_dirs += include_directories('include')
 
 if not no_headers

@@ -9,6 +9,7 @@
 #include "lapic.h"
 #include "net.h"
 #include "smp.h"
+#include "uvm.h"
 #include "terminal.h"
 
 // --- IDT (Interrupt Descriptor Table) & PIC ---
@@ -112,6 +113,14 @@ uint64_t interrupt_handler(struct regs* r) {
         return (uint64_t)r;
     }
 
+    // Lazy Hop: first touch of reserved program memory, from the program
+    // or from a system call copying into it
+    if (r->int_no == 14 && this_cpu()->current) {
+        uint64_t cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        if (uvm_fault(cr2, (r->err_code & 2) != 0)) return (uint64_t)r;
+    }
+
     // Exception Handler
     if (r->int_no < 32 && (r->cs & 3)) {
         // A user program faulted: stop just that program
@@ -129,6 +138,8 @@ uint64_t interrupt_handler(struct regs* r) {
         if (cr2 < 0x0000800000000000ULL) {
             write_serial("[INT] System call hit unmapped program memory at ");
             write_serial_hex(cr2); write_serial("\n");
+            process_t* g = proc_group(this_cpu()->current);
+            if (uvm_lock_mine(g)) uvm_unlock(g);   // the call held it
             return sched_exit_current((uint64_t)r);
         }
     }

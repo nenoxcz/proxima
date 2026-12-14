@@ -28,6 +28,11 @@ struct ProximaSysdepTags :
 	GetPid,
 	Dup2,
 	Recvfrom,
+	PrepareStack,
+	Clone,
+	ThreadExit,
+	GetTid,
+	FutexTid,
 	Exit
 {};
 

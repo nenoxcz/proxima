@@ -301,7 +301,7 @@ def main():
     root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x00, vmtest_cluster, vmtest_size)
     # Programs built on mlibc, when they were built (see the Makefile)
     slot = 1
-    for fname in ("chello.elf",):
+    for fname in ("chello.elf", "cthread.elf"):
         if os.path.exists(fname):
             with open(fname, "rb") as f:
                 cl, sz = allocate_file(f.read())

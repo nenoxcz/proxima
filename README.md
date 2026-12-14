@@ -24,8 +24,8 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 화면 | GOP 프레임버퍼, 창 관리자, 터미널 |
 | FPU·벡터 | XSAVE로 AVX/AVX2 상태까지 저장 (CPU가 되면 AVX-512도), 프로그램이 벡터 레지스터를 처음 쓸 때만 상태를 불러옴 |
 | 스레드 | 한 프로세스 안에 스레드 64개까지 (주소 공간, 파일, 권한 공유), futex로 기다리기·깨우기, 스레드마다 TLS 포인터 (FS) |
-| 프로그램 메모리 | 원하는 주소에 받기, 돌려주기, 읽기 전용으로 바꾸기 (mmap·munmap·mprotect에 해당). 프로세스당 1GB, 2MB 넘는 블록은 2MB 페이지로, 2MB 페이지 한가운데를 돌려줘도 나머지는 그대로. 다른 코어의 TLB는 IPI로 비움 |
-| C 라이브러리 | [mlibc](https://github.com/managarm/mlibc) (MIT)를 Proxima용으로 옮김: printf, malloc, stdio 파일, 시각, TLS가 돎 ([third_party/mlibc-proxima](third_party/mlibc-proxima)) |
+| 프로그램 메모리 | 원하는 주소에 받기, 돌려주기, 읽기 전용으로 바꾸기 (mmap·munmap·mprotect에 해당). 프로세스당 1GB, 2MB 넘는 블록은 2MB 페이지로, 2MB 페이지 한가운데를 돌려줘도 나머지는 그대로. 다른 코어의 TLB는 IPI로 비움. 받을 때는 자리만 잡고 처음 쓸 때 채움 |
+| C 라이브러리 | [mlibc](https://github.com/managarm/mlibc) (MIT)를 Proxima용으로 옮김: printf, malloc, stdio 파일, 시각, TLS, pthread(뮤텍스, 조건 변수)가 돎 ([third_party/mlibc-proxima](third_party/mlibc-proxima)) |
 
 커널과 부트로더는 모두 직접 쓴 코드다. 바깥 코드는 출처만 밝히면 되는 라이선스 (MIT, BSD, Apache, zlib)만 쓰기로 했다.
 GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
@@ -55,7 +55,7 @@ C 라이브러리로 만든 프로그램(`chello`)까지 넣으려면 먼저 mli
 
 ```
 third_party/mlibc-proxima/build.sh   # build/sysroot에 헤더, libc.a, crt 파일
-make                                  # sysroot가 있으면 chello.elf도 이미지에 들어감
+make                                  # sysroot가 있으면 chello.elf, cthread.elf도 이미지에 들어감
 ```
 
 서브모듈 없이 받았다면 `git submodule update --init`. 코어 수는 `make run SMP=2`처럼 바꾼다.
@@ -110,6 +110,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `tcp` | 호스트 10.0.2.2:7778에 TCP로 256KB 보내고 되돌아온 바이트 비교 |
 | `matmul` | 256×256 행렬 곱셈을 스칼라·SSE2·AVX2+FMA로, 스레드 1·2·4개로 재고 답을 서로 맞춰 봄 (리눅스판은 `tools/linux-compare/lmatmul.c`, 같은 `matmul_core.h` 사용) |
 | `pages` | 같은 64MB를 4KB 페이지와 2MB 페이지로 받아 받는 시간, 첫 쓰기, 무작위 읽기를 비교 |
+| `cthread` (`user/libc/`) | mlibc pthread 시험 10개: 스레드 4개 잠금 덧셈, join 값, 스레드별 TLS, 조건 변수 왕복, pthread_once, 동시 malloc, 200번 연달아 만들기 |
 | `vmtest` | 메모리 받기·돌려주기·읽기 전용, 2MB 페이지 가운데 돌려주기, 스레드별 TLS, seek, 파일 정보, 시계, 긴 출력 시험 29개. 마지막에 다른 코어가 쓰던 메모리를 돌려준 뒤 그 코어가 읽으면 프로그램이 끝나는지 확인 (TLB 비우기 확인) |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
@@ -161,4 +162,4 @@ docs/        설계와 측정 기록
 
 하위 디렉터리 만들기와 긴 파일 이름 쓰기, TCP의 SACK·창 크기 확장·타임스탬프, 디스크 완료 인터럽트 (지금은 폴링, 이유는 설계 문서에),
 PCID (에뮬레이터에서 시험할 수 없어 보류), 스레드별 TCP 연결 정리, 파일을 메모리에 매핑하는 mmap,
-mlibc의 pthread_create (커널의 스레드 만들기와 잇는 일이 남음), 4MB가 넘는 프로그램 (시간 페이지를 옮겨야 함).
+끝난 스레드의 스택 돌려주기, 4MB가 넘는 프로그램 (시간 페이지를 옮겨야 함).

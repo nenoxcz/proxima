@@ -810,10 +810,11 @@ static void cmd_locks(const char* arg) {
     locks_num(ft, 1); locks_out("\n");
     locks_out("address space kept on wake: ");
     locks_num(ck, 1); locks_out("\n");
-    extern uint64_t anon_huge_pages, anon_small_pages;
+    extern uint64_t anon_huge_pages, anon_small_pages, anon_faults;
     locks_out("program memory: ");
     locks_num(anon_huge_pages, 1); locks_out(" 2MB pages, ");
-    locks_num(anon_small_pages, 1); locks_out(" 4KB pages\n");
+    locks_num(anon_small_pages, 1); locks_out(" 4KB pages, filled by ");
+    locks_num(anon_faults, 1); locks_out(" first touches\n");
     uint64_t fl = 0;
     for (int i = 0; i < cpu_count; i++) fl += cpus[i].tlb_flushes;
     locks_out("TLB flushes asked by other cores: ");

@@ -7,6 +7,12 @@
 // 2 MB pieces are large pages. Unmapping or protecting part of a large page
 // first splits it into 512 small ones.
 //
+// Lazy Hop: map only reserves. Each entry is written "not present, lazy"
+// (PTE_LAZY) and gets a zeroed page the first time the program touches it
+// (uvm_fault, from the page fault handler). A 1 MB thread stack that uses
+// 8 KB costs 8 KB. A small page fault fills its aligned 32 KB neighbourhood
+// at once, so walking through fresh memory takes one fault per 8 pages.
+//
 // After pages go away or lose write access, every core that has this
 // process's page tables loaded flushes its TLB before the call returns
 // (smp_tlb_shootdown), so no thread keeps using memory that was given back.
@@ -21,7 +27,34 @@
 #define PHYS_MASK   0x000FFFFFFFFFF000ULL
 #define HUGE_MASK   0x000FFFFFFFE00000ULL
 
-uint64_t anon_huge_pages, anon_small_pages;   // handed out, for `locks`
+uint64_t anon_huge_pages, anon_small_pages;   // filled, for `locks`
+uint64_t anon_faults;                         // first touches that filled memory
+
+#define FAULT_AROUND 8                        // small pages filled per fault
+
+void uvm_lock(process_t* g) {
+    while (__atomic_exchange_n(&g->mm_lock.locked, 1, __ATOMIC_ACQUIRE)) {
+        g->mm_lock.contended++;
+        while (__atomic_load_n(&g->mm_lock.locked, __ATOMIC_RELAXED)) {
+            smp_tlb_service();   // the holder may be waiting for our TLB flush
+            __asm__ volatile("pause");
+        }
+    }
+    g->mm_lock.acquired++;
+    g->mm_owner = this_cpu()->index + 1;
+}
+
+void uvm_unlock(process_t* g) {
+    g->mm_owner = 0;
+    spin_unlock(&g->mm_lock);
+}
+
+int uvm_lock_mine(process_t* g) {
+    return __atomic_load_n(&g->mm_lock.locked, __ATOMIC_ACQUIRE) &&
+           g->mm_owner == this_cpu()->index + 1;
+}
+
+static inline int lazy(uint64_t e) { return !(e & PTE_PRESENT) && (e & PTE_LAZY); }
 
 static inline uint64_t* tables(process_t* g) {
     return (uint64_t*)(g->cr3 + HHDM_OFFSET);
@@ -53,6 +86,12 @@ static int split_huge(uint64_t* pde) {
     void* t = pmm_alloc_page();
     if (!t) return 0;
     uint64_t* pt = (uint64_t*)((uint64_t)t + HHDM_OFFSET);
+    if (lazy(*pde)) {          // a reserved 2 MB piece becomes 512 reserved pages
+        uint64_t flags = *pde & (PTE_LAZY | PTE_WRITE | PTE_USER);
+        for (int i = 0; i < 512; i++) pt[i] = flags;
+        *pde = (uint64_t)t | PTE_PRESENT | PTE_WRITE | PTE_USER;
+        return 1;
+    }
     uint64_t base = *pde & HUGE_MASK;
     uint64_t flags = *pde & (PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_SHARED);
     for (int i = 0; i < 512; i++) pt[i] = (base + (uint64_t)i * PAGE_SIZE) | flags;
@@ -64,56 +103,50 @@ static int in_window(uint64_t a, uint64_t len) {
     return a >= UVM_BASE && len <= UVM_TOP - UVM_BASE && a <= UVM_TOP - len;
 }
 
-// Walk [a, a+len) and apply op to each mapped page: UNMAP frees it,
-// PROTECT sets or clears write access. Returns 1 when some mapping changed.
+// Walk [a, a+len) and apply op to each page, filled or only reserved:
+// UNMAP gives it back, PROTECT sets or clears write access. Returns 1 when a
+// present mapping changed (reserved entries are never in any TLB).
 enum { OP_UNMAP, OP_PROTECT };
+static uint64_t apply(process_t* g, uint64_t e, uint64_t size, int op, int writable, int* flush) {
+    int present = (e & PTE_PRESENT) != 0;
+    if (present) *flush = 1;
+    if (op == OP_UNMAP) {
+        if (!(e & PTE_SHARED)) {
+            if (present) {
+                if (size == HUGE_SIZE) pmm_free_2m((void*)(e & HUGE_MASK));
+                else pmm_free_page((void*)(e & PHYS_MASK));
+            }
+            g->anon_bytes -= size;
+        }
+        return 0;
+    }
+    return writable ? (e | PTE_WRITE) : (e & ~PTE_WRITE);
+}
+
 static int walk(process_t* g, uint64_t a, uint64_t len, int op, int writable, int* nomem) {
     uint64_t end = a + len, va = a;
-    int changed = 0;
+    int flush = 0;
     while (va < end) {
         uint64_t* pde = pd_entry(g, va);
         uint64_t next2m = (va & ~(HUGE_SIZE - 1)) + HUGE_SIZE;
-        if (!pde || !(*pde & PTE_PRESENT)) { va = next2m; continue; }
-        if (*pde & PTE_HUGE) {
+        if (!pde || !*pde) { va = next2m; continue; }
+        if ((*pde & PTE_HUGE) || lazy(*pde)) {
             if ((va & (HUGE_SIZE - 1)) == 0 && end - va >= HUGE_SIZE) {
-                if (op == OP_UNMAP) {
-                    if (!(*pde & PTE_SHARED)) {
-                        pmm_free_2m((void*)(*pde & HUGE_MASK));
-                        g->anon_bytes -= HUGE_SIZE;
-                    }
-                    *pde = 0;
-                } else if (writable) {
-                    *pde |= PTE_WRITE;
-                } else {
-                    *pde &= ~PTE_WRITE;
-                }
-                changed = 1;
+                *pde = apply(g, *pde, HUGE_SIZE, op, writable, &flush);
                 va = next2m;
                 continue;
             }
-            if (!split_huge(pde)) { *nomem = 1; return changed; }
-            changed = 1;
+            if (*pde & PTE_PRESENT) flush = 1;
+            if (!split_huge(pde)) { *nomem = 1; return flush; }
         }
         uint64_t* pt = (uint64_t*)((*pde & PHYS_MASK) + HHDM_OFFSET);
         uint64_t stop = end < next2m ? end : next2m;
         for (; va < stop; va += PAGE_SIZE) {
             uint64_t* pte = &pt[(va >> 12) & 0x1FF];
-            if (!(*pte & PTE_PRESENT)) continue;
-            if (op == OP_UNMAP) {
-                if (!(*pte & PTE_SHARED)) {
-                    pmm_free_page((void*)(*pte & PHYS_MASK));
-                    g->anon_bytes -= PAGE_SIZE;
-                }
-                *pte = 0;
-            } else if (writable) {
-                *pte |= PTE_WRITE;
-            } else {
-                *pte &= ~PTE_WRITE;
-            }
-            changed = 1;
+            if (*pte) *pte = apply(g, *pte, PAGE_SIZE, op, writable, &flush);
         }
     }
-    return changed;
+    return flush;
 }
 
 long uvm_unmap(process_t* g, uint64_t a, uint64_t len) {
@@ -135,10 +168,10 @@ long uvm_protect(process_t* g, uint64_t a, uint64_t len, int prot) {
 
 // An empty page table under a 2 MB slot can give way to a large page
 static int slot_free_for_huge(uint64_t* pde) {
-    if (!(*pde & PTE_PRESENT)) return 1;
-    if (*pde & PTE_HUGE) return 0;
+    if (!*pde) return 1;
+    if ((*pde & PTE_HUGE) || lazy(*pde)) return 0;
     uint64_t* pt = (uint64_t*)((*pde & PHYS_MASK) + HHDM_OFFSET);
-    for (int i = 0; i < 512; i++) if (pt[i] & PTE_PRESENT) return 0;
+    for (int i = 0; i < 512; i++) if (pt[i]) return 0;   // filled or reserved
     pmm_free_page((void*)(*pde & PHYS_MASK));
     *pde = 0;
     return 1;
@@ -162,33 +195,80 @@ long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot) {
         if (!in_window(at, len + PAGE_SIZE)) return -PX_ENOMEM;
         g->anon_next = at + len + PAGE_SIZE;   // one unmapped page after each block
     }
-    uint64_t flags = PTE_PRESENT | PTE_USER | ((prot & UVM_WRITE) ? PTE_WRITE : 0);
-    uint64_t* pml4 = tables(g);
+    // Reserve only: pages come on first touch (uvm_fault)
+    uint64_t flags = PTE_LAZY | PTE_USER | ((prot & UVM_WRITE) ? PTE_WRITE : 0);
     uint64_t off = 0;
     while (off < len) {
         uint64_t va = at + off;
-        if ((va & (HUGE_SIZE - 1)) == 0 && len - off >= HUGE_SIZE) {
-            uint64_t* pde = pd_entry_alloc(g, va);
-            if (pde && slot_free_for_huge(pde)) {
-                void* big = pmm_alloc_2m_zeroed();
-                if (big) {
-                    *pde = (uint64_t)big | flags | PTE_HUGE;
-                    g->anon_bytes += HUGE_SIZE;
-                    anon_huge_pages++;
-                    off += HUGE_SIZE;
-                    continue;
-                }
-            }
+        uint64_t* pde = pd_entry_alloc(g, va);
+        if (!pde) goto nomem;
+        if ((va & (HUGE_SIZE - 1)) == 0 && len - off >= HUGE_SIZE && slot_free_for_huge(pde)) {
+            *pde = flags | PTE_HUGE;
+            g->anon_bytes += HUGE_SIZE;
+            off += HUGE_SIZE;
+            continue;
         }
-        void* pg = pmm_alloc_zeroed();
-        if (!pg) {
-            uvm_unmap(g, at, off);
-            return -PX_ENOMEM;
+        if (!*pde) {                       // a page table for this 2 MB slot
+            void* t = pmm_alloc_zeroed();
+            if (!t) goto nomem;
+            *pde = (uint64_t)t | PTE_PRESENT | PTE_WRITE | PTE_USER;
         }
-        vmm_map_page(pml4, va, (uint64_t)pg, flags);
-        g->anon_bytes += PAGE_SIZE;
-        anon_small_pages++;
-        off += PAGE_SIZE;
+        uint64_t* pt = (uint64_t*)((*pde & PHYS_MASK) + HHDM_OFFSET);
+        uint64_t stop = (va & ~(HUGE_SIZE - 1)) + HUGE_SIZE;
+        if (stop > at + len) stop = at + len;
+        for (; va < stop; va += PAGE_SIZE) {
+            pt[(va >> 12) & 0x1FF] = flags;
+            g->anon_bytes += PAGE_SIZE;
+        }
+        off = va - at;
     }
     return (long)at;
+nomem:
+    if (off) uvm_unmap(g, at, off);
+    return -PX_ENOMEM;
+}
+
+// Page fault on va: fill a reserved page (and its reserved neighbours), or
+// a reserved 2 MB piece. Runs from the fault handler with interrupts off;
+// takes mm_lock unless this core holds it already (a fault inside a call).
+int uvm_fault(uint64_t va, int write) {
+    process_t* cur = this_cpu()->current;
+    if (!cur || va < UVM_BASE || va >= UVM_TOP) return 0;
+    process_t* g = proc_group(cur);
+    int mine = uvm_lock_mine(g);
+    if (!mine) uvm_lock(g);
+    int ok = 0;
+    uint64_t* pde = pd_entry(g, va);
+    if (!pde || !*pde) goto out;
+    if (lazy(*pde)) {
+        if (write && !(*pde & PTE_WRITE)) goto out;
+        void* big = pmm_alloc_2m_zeroed();
+        if (big) {
+            *pde = (uint64_t)big | PTE_PRESENT | PTE_HUGE | (*pde & (PTE_USER | PTE_WRITE));
+            anon_huge_pages++;
+            anon_faults++;
+            ok = 1;
+            goto out;
+        }
+        if (!split_huge(pde)) goto out;   // no 2 MB block free: fill small pages instead
+    }
+    if (*pde & PTE_HUGE) { ok = !write || (*pde & PTE_WRITE); goto out; }  // another thread filled it
+    uint64_t* pt = (uint64_t*)((*pde & PHYS_MASK) + HHDM_OFFSET);
+    int idx = (int)((va >> 12) & 0x1FF);
+    uint64_t e = pt[idx];
+    if (e & PTE_PRESENT) { ok = !write || (e & PTE_WRITE); goto out; }
+    if (!lazy(e) || (write && !(e & PTE_WRITE))) goto out;
+    int first = idx & ~(FAULT_AROUND - 1);
+    for (int i = first; i < first + FAULT_AROUND; i++) {
+        if (!lazy(pt[i])) continue;
+        void* pg = pmm_alloc_zeroed();
+        if (!pg) { if (i == idx) goto out; continue; }
+        pt[i] = (uint64_t)pg | PTE_PRESENT | (pt[i] & (PTE_USER | PTE_WRITE));
+        anon_small_pages++;
+    }
+    anon_faults++;
+    ok = 1;
+out:
+    if (!mine) uvm_unlock(g);
+    return ok;
 }
