@@ -1,0 +1,13 @@
+#version 450
+// Checks the ids a shader sees: a 3D dispatch with a base group.
+// Each invocation writes its global id and its local index.
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 2) in;
+layout(set = 0, binding = 0) buffer Out { uint v[]; } o;
+layout(push_constant) uniform P { uvec4 base; uvec4 ext; } p;
+void main() {
+    uvec3 g = gl_GlobalInvocationID;
+    uvec3 r = g - p.base.xyz;
+    uint idx = (r.z * p.ext.y + r.y) * p.ext.x + r.x;
+    o.v[2u * idx] = g.x | (g.y << 10) | (g.z << 20);
+    o.v[2u * idx + 1u] = gl_LocalInvocationIndex | (gl_WorkGroupID.x << 8) | (gl_WorkGroupID.y << 16) | (gl_WorkGroupID.z << 24);
+}

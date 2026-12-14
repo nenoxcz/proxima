@@ -18,7 +18,7 @@ Apache 2.0 / MIT).
 
 This folder holds only the build script and our patches. `build.sh` makes a sparse clone of
 SwiftShader at the commit (only the five `third_party` folders above) into
-`build/swiftshader-src`, applies `patches/*.patch` once, and builds the static library
+`build/swiftshader-src`, applies `patches/*.patch` (again from a clean tree whenever the list of patches changes), and builds the static library
 `libvk_swiftshader.a` (plus its helper libraries) with CMake and Ninja against the mlibc and
 libc++ sysroot.
 
@@ -48,3 +48,13 @@ make                                       # then builds vkdemo.elf and puts it 
 - `0002-compute-no-queue-without-barriers.patch`: a compute shader with no barriers runs each
   workgroup in one direct call instead of building a queue of coroutines (one heap block per
   workgroup). 1M-element dispatch on one core: 116 ms to 90 ms under QEMU.
+- `0003-faster-compute-jit.patch`: faster compute shaders.
+  - `gl_LocalInvocationID` comes from the workgroup size known when the pipeline is made, so no
+    run-time vector division (it was 8 `idiv` per 4 lanes): none for 1D, shifts for powers of two.
+  - Buffer loads and stores whose offsets are only known at run time take one vector access when
+    every lane is active, in bounds and 4 bytes apart (checked at run time), instead of one
+    branch and scalar access per lane.
+  - A shader with no barriers runs a whole batch of workgroups per call (16 calls per dispatch
+    instead of one coroutine start per workgroup), with base groups and 2D/3D dispatches handled.
+  - 1M-element dispatch on a real CPU: 14-16 ms to 2.7-4.2 ms on one thread, 2.7-4.0 to
+    1.25-1.6 ms on four. Under QEMU on Proxima: 123 to 56 ms on one core, 66-79 to 32-33 ms on four.

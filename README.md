@@ -125,7 +125,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `cbench` (`user/libc/`) | C 라이브러리 벤치: 시계, malloc, memcpy·memset·strlen·strchr·memcmp·memchr·strcmp, snprintf, 뮤텍스, 스레드 만들기와 join (단계별), futex, 조건 변수 왕복, fread·fgetc. 전체를 5번 돌려 줄마다 가장 좋은 값을 찍음 |
 | `cbig` (`user/libc/`) | 4MB 넘는 프로그램 시험: 초기값 데이터 6MB와 0 데이터 64MB를 읽고 써서 확인 |
 | `cxxtest` (`user/libcxx/`) | libc++ 시험 15개: 컨테이너, 문자열, 20단 예외, 스마트 포인터, iostream, std::thread 4개, thread_local 소멸자, condition_variable, 스레드 안의 예외 |
-| `vkdemo` (`user/vulkan/`) | SwiftShader Vulkan 시험: 연산 셰이더로 실수 100만 개 제곱, 256x256 삼각형 렌더링과 색 검사, 결과를 `TRI.PPM`으로 저장, 시간 측정. 메모리 1GB 이상에서 돌림 |
+| `vkdemo` (`user/vulkan/`) | SwiftShader Vulkan 시험: 연산 셰이더로 실수 100만 개 제곱, 256x256 삼각형 렌더링과 색 검사, 3차원 디스패치에서 모든 호출의 id 검사 (장벽 있는 것과 없는 것), 결과를 `TRI.PPM`으로 저장, 시간 측정. 메모리 1GB 이상에서 돌림 |
 | `vmtest` | 메모리 받기·돌려주기·읽기 전용, 2MB 페이지 가운데 돌려주기, 스레드별 TLS, seek, 파일 정보, 시계, 긴 출력 시험 29개. 마지막에 다른 코어가 쓰던 메모리를 돌려준 뒤 그 코어가 읽으면 프로그램이 끝나는지 확인 (TLB 비우기 확인) |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
@@ -150,7 +150,8 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | 행렬 곱셈 SSE2, 스레드 1개 | 약 230~290 MFLOPS | 약 130 MFLOPS |
 | 행렬 곱셈 SSE2, 코어 수만큼 스레드 (Proxima 3, 리눅스 4) | 약 870 MFLOPS | 약 400~440 MFLOPS |
 | Vulkan(SwiftShader) 삼각형 한 프레임, 코어 4개 | 약 2.9 ms | 약 4.5 ms |
-| Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 4개 | 약 52 ms | 약 43 ms |
+| Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 4개 (같은 날 같은 호스트) | 약 32 ms (셰이더 JIT 고치기 전 66~79) | 약 27 ms |
+| Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 1개 | 약 56 ms | 약 65 ms |
 
 TCG 숫자는 실제 CPU와 다르고 호스트 사정에 따라 10~40% 흔들린다. 재는 법과 단계별 전후 비교,
 리눅스 비교의 공정하지 않은 점은 [docs/RABBIT_HOP.md](docs/RABBIT_HOP.md)에 있다.

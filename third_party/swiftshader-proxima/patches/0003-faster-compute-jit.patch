@@ -1,0 +1,253 @@
+diff --git a/src/Pipeline/ComputeProgram.cpp b/src/Pipeline/ComputeProgram.cpp
+--- a/src/Pipeline/ComputeProgram.cpp
++++ b/src/Pipeline/ComputeProgram.cpp
+@@ -89,28 +89,53 @@
+ 
+ void ComputeProgram::setSubgroupBuiltins(Pointer<Byte> data, SpirvRoutine *routine, Int workgroupID[3], SIMD::Int localInvocationIndex, Int subgroupIndex)
+ {
+-	Int4 numWorkgroups = *Pointer<Int4>(data + OFFSET(Data, numWorkgroups));
+-	Int4 workgroupSize = *Pointer<Int4>(data + OFFSET(Data, workgroupSize));
+-
+-	Int workgroupSizeX = workgroupSize.x;
+-	Int workgroupSizeY = workgroupSize.y;
++	// The workgroup size is fixed when the pipeline is made (run() fills
++	// Data::workgroupSize from these same values), so use it as constants:
++	// no vector division at run time, and shifts for powers of two.
++	const uint32_t sizeX = shader->getWorkgroupSizeX();
++	const uint32_t sizeY = shader->getWorkgroupSizeY();
++	const uint32_t sizeZ = shader->getWorkgroupSizeZ();
++	auto isPow2 = [](uint32_t v) { return v != 0 && (v & (v - 1)) == 0; };
++	auto log2u = [](uint32_t v) { int n = 0; while((1u << n) < v) n++; return n; };
++
++	// idx / d and idx % d for a constant d
++	auto divC = [&](SIMD::Int v, uint32_t d) -> SIMD::Int {
++		if(d == 1) return v;
++		if(isPow2(d)) return v >> log2u(d);
++		return v / SIMD::Int(int(d));
++	};
+ 
+ 	SIMD::Int localInvocationID[3];
+ 	{
+ 		SIMD::Int idx = localInvocationIndex;
+-		localInvocationID[2] = idx / SIMD::Int(workgroupSizeX * workgroupSizeY);
+-		idx -= localInvocationID[2] * SIMD::Int(workgroupSizeX * workgroupSizeY);  // modulo
+-		localInvocationID[1] = idx / SIMD::Int(workgroupSizeX);
+-		idx -= localInvocationID[1] * SIMD::Int(workgroupSizeX);  // modulo
+-		localInvocationID[0] = idx;
++		if(sizeY == 1 && sizeZ == 1)
++		{
++			localInvocationID[0] = idx;
++			localInvocationID[1] = SIMD::Int(0);
++			localInvocationID[2] = SIMD::Int(0);
++		}
++		else
++		{
++			uint32_t xy = sizeX * sizeY;
++			if(sizeZ == 1)
++			{
++				localInvocationID[2] = SIMD::Int(0);
++			}
++			else
++			{
++				localInvocationID[2] = divC(idx, xy);
++				idx -= localInvocationID[2] * SIMD::Int(int(xy));  // modulo
++			}
++			localInvocationID[1] = divC(idx, sizeX);
++			idx -= localInvocationID[1] * SIMD::Int(int(sizeX));  // modulo
++			localInvocationID[0] = idx;
++		}
+ 	}
+ 
+-	Int4 wgID = Insert(Insert(Insert(Int4(0), workgroupID[0], 0), workgroupID[1], 1), workgroupID[2], 2);
+-	auto localBase = workgroupSize * wgID;
+ 	SIMD::Int globalInvocationID[3];
+-	globalInvocationID[0] = SIMD::Int(Extract(localBase, 0)) + localInvocationID[0];
+-	globalInvocationID[1] = SIMD::Int(Extract(localBase, 1)) + localInvocationID[1];
+-	globalInvocationID[2] = SIMD::Int(Extract(localBase, 2)) + localInvocationID[2];
++	globalInvocationID[0] = SIMD::Int(workgroupID[0] * Int(int(sizeX))) + localInvocationID[0];
++	globalInvocationID[1] = SIMD::Int(workgroupID[1] * Int(int(sizeY))) + localInvocationID[1];
++	globalInvocationID[2] = SIMD::Int(workgroupID[2] * Int(int(sizeZ))) + localInvocationID[2];
+ 
+ 	routine->localInvocationIndex = localInvocationIndex;
+ 	routine->subgroupIndex = subgroupIndex;
+@@ -168,22 +193,61 @@
+ 
+ 	Int invocationsPerWorkgroup = *Pointer<Int>(data + OFFSET(Data, invocationsPerWorkgroup));
+ 
+-	Int workgroupID[3] = { workgroupX, workgroupY, workgroupZ };
+-	setWorkgroupBuiltins(data, routine, workgroupID);
++	auto runSubgroups = [&](Int workgroupID[3]) {
++		setWorkgroupBuiltins(data, routine, workgroupID);
+ 
+-	For(Int i = 0, i < subgroupCount, i++)
+-	{
+-		auto subgroupIndex = firstSubgroup + i;
++		For(Int i = 0, i < subgroupCount, i++)
++		{
++			auto subgroupIndex = firstSubgroup + i;
+ 
+-		// TODO: Replace SIMD::Int(0, 1, 2, 3) with SIMD-width equivalent
+-		auto localInvocationIndex = SIMD::Int(subgroupIndex * SIMD::Width) + SIMD::Int(0, 1, 2, 3);
++			// TODO: Replace SIMD::Int(0, 1, 2, 3) with SIMD-width equivalent
++			auto localInvocationIndex = SIMD::Int(subgroupIndex * SIMD::Width) + SIMD::Int(0, 1, 2, 3);
+ 
+-		// Disable lanes where (invocationIDs >= invocationsPerWorkgroup)
+-		auto activeLaneMask = CmpLT(localInvocationIndex, SIMD::Int(invocationsPerWorkgroup));
++			// Disable lanes where (invocationIDs >= invocationsPerWorkgroup)
++			auto activeLaneMask = CmpLT(localInvocationIndex, SIMD::Int(invocationsPerWorkgroup));
+ 
+-		setSubgroupBuiltins(data, routine, workgroupID, localInvocationIndex, subgroupIndex);
++			setSubgroupBuiltins(data, routine, workgroupID, localInvocationIndex, subgroupIndex);
++
++			shader->emit(routine, activeLaneMask, activeLaneMask, descriptorSets);
++		}
++	};
+ 
+-		shader->emit(routine, activeLaneMask, activeLaneMask, descriptorSets);
++	if(!shader->getAnalysis().ContainsControlBarriers)
++	{
++		// Proxima: with no barriers one call runs a whole batch of
++		// workgroups. The arguments are then (first group index, stride,
++		// group count) instead of (x, y, z), so a dispatch of 16384
++		// workgroups makes 16 calls, not 16384 coroutine starts.
++		Int4 numWorkgroups = *Pointer<Int4>(data + OFFSET(Data, numWorkgroups));
++		Int4 baseGroup = *Pointer<Int4>(data + OFFSET(Data, baseGroup));
++		Int countX = Extract(numWorkgroups, 0);
++		Int countXY = countX * Extract(numWorkgroups, 1);
++		Int baseX = Extract(baseGroup, 0);
++		Int baseY = Extract(baseGroup, 1);
++		Int baseZ = Extract(baseGroup, 2);
++		Int stride = workgroupY;
++		Int groupCount = workgroupZ;
++
++		For(Int g = workgroupX, g < groupCount, g += stride)
++		{
++			Int modulo = g;
++			Int offZ = 0;
++			Int offY = 0;
++			If(countX != groupCount)  // a 1D dispatch needs no division
++			{
++				offZ = modulo / countXY;
++				modulo -= offZ * countXY;
++				offY = modulo / countX;
++				modulo -= offY * countX;
++			}
++			Int workgroupID[3] = { baseX + modulo, baseY + offY, baseZ + offZ };
++			runSubgroups(workgroupID);
++		}
++	}
++	else
++	{
++		Int workgroupID[3] = { workgroupX, workgroupY, workgroupZ };
++		runSubgroups(workgroupID);
+ 	}
+ }
+ 
+@@ -216,6 +280,10 @@
+ 	data.invocationsPerWorkgroup = invocationsPerWorkgroup;
+ 	data.subgroupsPerWorkgroup = subgroupsPerWorkgroup;
+ 	data.pushConstants = pushConstants;
++	data.baseGroup[0] = baseGroupX;
++	data.baseGroup[1] = baseGroupY;
++	data.baseGroup[2] = baseGroupZ;
++	data.baseGroup[3] = 0;
+ 
+ 	marl::WaitGroup wg;
+ 	constexpr uint32_t batchCount = 16;
+@@ -233,6 +301,16 @@
+ 			defer(wg.done());
+ 			std::vector<uint8_t> workgroupMemory(shader->workgroupMemory.size());
+ 
++			if(!shader->getAnalysis().ContainsControlBarriers)
++			{
++				// One call runs every workgroup of this batch (see emit()).
++				auto coroutine = (*this)(device, &data, int32_t(batchID), int32_t(batchCount), int32_t(groupCount),
++				                         workgroupMemory.data(), 0, int32_t(subgroupsPerWorkgroup));
++				SpirvEmitter::YieldResult result;
++				while(coroutine->await(result)) {}
++				return;
++			}
++
+ 			for(uint32_t groupIndex = batchID; groupIndex < groupCount; groupIndex += batchCount)
+ 			{
+ 				auto modulo = groupIndex;
+@@ -249,16 +327,6 @@
+ 
+ 				using Coroutine = std::unique_ptr<rr::Stream<SpirvEmitter::YieldResult>>;
+ 
+-				if(!shader->getAnalysis().ContainsControlBarriers)
+-				{
+-					// One call runs the whole workgroup: no queue to build
+-					// (a std::queue allocates a block per workgroup)
+-					auto coroutine = (*this)(device, &data, groupX, groupY, groupZ, workgroupMemory.data(), 0, subgroupsPerWorkgroup);
+-					SpirvEmitter::YieldResult result;
+-					while(coroutine->await(result)) {}
+-					continue;
+-				}
+-
+ 				std::queue<Coroutine> coroutines;
+ 
+ 				if(shader->getAnalysis().ContainsControlBarriers)
+diff --git a/src/Pipeline/ComputeProgram.hpp b/src/Pipeline/ComputeProgram.hpp
+--- a/src/Pipeline/ComputeProgram.hpp
++++ b/src/Pipeline/ComputeProgram.hpp
+@@ -77,6 +77,7 @@
+ 		uint32_t invocationsPerSubgroup;   // SPIR-V: "SubgroupSize"
+ 		uint32_t subgroupsPerWorkgroup;    // SPIR-V: "NumSubgroups"
+ 		uint32_t invocationsPerWorkgroup;  // Total number of invocations per workgroup.
++		uint4 baseGroup;                   // Proxima: first group of the dispatch [x, y, z, -]
+ 		vk::Pipeline::PushConstantStorage pushConstants;
+ 	};
+ 
+diff --git a/src/Reactor/SIMD.hpp b/src/Reactor/SIMD.hpp
+--- a/src/Reactor/SIMD.hpp
++++ b/src/Reactor/SIMD.hpp
+@@ -574,6 +574,26 @@
+ 
+ 		// TODO(b/195446858): Optimize static sequential offsets case by using masked load.
+ 
++		if(SIMD::Width == 4 && (std::is_same<T, SIMD::Float>::value || std::is_same<T, SIMD::Int>::value || std::is_same<T, SIMD::UInt>::value))
++		{
++			// Proxima: offsets that are only known at run time are still
++			// usually sequential (buffer[gl_GlobalInvocationID.x]). When every
++			// lane is active and in bounds and the lanes sit side by side, one
++			// vector load does what four branchy scalar loads would.
++			T out;
++			auto rel = offs - SIMD::Int(Extract(offs, 0));
++			auto ok = CmpEQ(rel, SIMD::Int(0, 4, 8, 12)) & mask;
++			If(SignMask(ok) == 0xF)
++			{
++				out = rr::Load(scalar::Pointer<T>(&base[Extract(offs, 0)]), alignment, false, order);
++			}
++			Else
++			{
++				out = Gather(scalar::Pointer<EL>(base), offs, mask, alignment, zeroMaskedLanes);
++			}
++			return out;
++		}
++
+ 		return Gather(scalar::Pointer<EL>(base), offs, mask, alignment, zeroMaskedLanes);
+ 	}
+ 	else
+@@ -686,6 +706,21 @@
+ 			auto prev = *p;
+ 			*p = (prev & ~mask) | (As<SIMD::Int>(val) & mask);
+ 		}
++		else if(SIMD::Width == 4 && (std::is_same<T, SIMD::Float>::value || std::is_same<T, SIMD::Int>::value || std::is_same<T, SIMD::UInt>::value))
++		{
++			// Proxima: run-time sequential offsets with every lane active and
++			// in bounds -> one vector store (see Load above).
++			auto rel = offs - SIMD::Int(Extract(offs, 0));
++			auto ok = CmpEQ(rel, SIMD::Int(0, 4, 8, 12)) & mask;
++			If(SignMask(ok) == 0xF)
++			{
++				rr::Store(val, scalar::Pointer<T>(&base[Extract(offs, 0)]), alignment, false, order);
++			}
++			Else
++			{
++				Scatter(scalar::Pointer<EL>(base), val, offs, mask, alignment);
++			}
++		}
+ 		else
+ 		{
+ 			Scatter(scalar::Pointer<EL>(base), val, offs, mask, alignment);

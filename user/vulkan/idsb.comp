@@ -1,0 +1,19 @@
+#version 450
+// Checks the ids a shader sees: a 3D dispatch with a base group.
+// Each invocation writes the global id of its mirror (35 - local index),
+// passed through shared memory and a barrier,
+// and its local index.
+layout(local_size_x = 6, local_size_y = 3, local_size_z = 2) in;  // not powers of two
+layout(set = 0, binding = 0) buffer Out { uint v[]; } o;
+layout(push_constant) uniform P { uvec4 base; uvec4 ext; } p;
+shared uint s[36];
+void main() {
+    uvec3 g = gl_GlobalInvocationID;
+    uvec3 r = g - p.base.xyz;
+    uint idx = (r.z * p.ext.y + r.y) * p.ext.x + r.x;
+    s[gl_LocalInvocationIndex] = g.x | (g.y << 10) | (g.z << 20);
+    barrier();
+    uint li = gl_LocalInvocationIndex;
+    o.v[2u * idx] = s[35u - li];  // the mirror invocation's id
+    o.v[2u * idx + 1u] = gl_LocalInvocationIndex | (gl_WorkGroupID.x << 8) | (gl_WorkGroupID.y << 16) | (gl_WorkGroupID.z << 24);
+}

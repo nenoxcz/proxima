@@ -3,6 +3,8 @@
 //    CPU cores, JIT-compiled by Subzero) and checks every result
 // 2. graphics: draws a colored triangle into a 256x256 image, checks a few
 //    pixels, times frames and saves the picture as TRI.PPM
+// 3. ids: a 3D dispatch with a base group checks the ids every invocation
+//    sees, once without and once with a barrier and shared memory
 // The shader headers (*.comp.h, *.frag.h, *.vert.h) are SPIR-V made from the
 // shader sources next to them with:
 //   glslangValidator -V --vn spv_tri_vert -o tri.vert.h tri.vert
@@ -13,6 +15,8 @@
 #include <cstring>
 #include <ctime>
 
+#include "ids.comp.h"
+#include "idsb.comp.h"
 #include "square.comp.h"
 #include "tri.frag.h"
 #include "tri.vert.h"
@@ -211,6 +215,104 @@ static int compute_test() {
     printf("VKDEMO compute 1M floats: wrong %d, shader compile %llu us, first run %llu us, then %llu us (%llu MB/s)\n",
            bad, (unsigned long long)((t1 - t0) / 1000), (unsigned long long)((t3 - t2) / 1000),
            (unsigned long long)(again / 1000), (unsigned long long)(2ull * N * 4 * 1000 / (again + 1)));
+    return bad;
+}
+
+// A 3D dispatch with a base group (vkCmdDispatchBase): every invocation
+// writes its ids, and the CPU checks all of them. "barrier" picks the shader
+// that swaps values through shared memory across a barrier.
+static int ids_test(bool barrier) {
+    const uint32_t LX = barrier ? 6 : 8, LY = barrier ? 3 : 4, LZ = 2;  // local size (as in the shaders)
+    const uint32_t BX = 1, BY = 2, BZ = 1;               // base group
+    const uint32_t GX = 5, GY = 3, GZ = 2;               // group count
+    const uint32_t W = GX * LX, H = GY * LY, D = GZ * LZ;
+    const uint32_t N = W * H * D;
+    Buffer b = make_buffer(N * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    uint32_t* v = (uint32_t*)b.map;
+    memset(v, 0xff, N * 2 * sizeof(uint32_t));
+
+    VkDescriptorSetLayoutBinding lb{};
+    lb.binding = 0;
+    lb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    lb.descriptorCount = 1;
+    lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 1;
+    li.pBindings = &lb;
+    VkDescriptorSetLayout dsl;
+    CHECK(vkCreateDescriptorSetLayout(dev, &li, nullptr, &dsl));
+    VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pr;
+    VkPipelineLayout pl;
+    CHECK(vkCreatePipelineLayout(dev, &pli, nullptr, &pl));
+
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = barrier ? make_shader(spv_idsb_comp, sizeof(spv_idsb_comp))
+                              : make_shader(spv_ids_comp, sizeof(spv_ids_comp));
+    ci.stage.pName = "main";
+    ci.layout = pl;
+    VkPipeline pipe;
+    CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe));
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool dp;
+    CHECK(vkCreateDescriptorPool(dev, &dpi, nullptr, &dp));
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = dp;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &dsl;
+    VkDescriptorSet ds;
+    CHECK(vkAllocateDescriptorSets(dev, &dai, &ds));
+    VkDescriptorBufferInfo dbi{b.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = ds;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &dbi;
+    vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+
+    uint32_t pc[8] = {BX * LX, BY * LY, BZ * LZ, 0, W, H, D, 0};
+    VkCommandBuffer cb = begin_cmd();
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+    vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatchBase(cb, BX, BY, BZ, GX, GY, GZ);
+    CHECK(vkEndCommandBuffer(cb));
+    submit_wait(cb);
+
+    int bad = 0;
+    for (uint32_t z = 0; z < D; z++)
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                uint32_t idx = (z * H + y) * W + x;
+                uint32_t gx = BX * LX + x, gy = BY * LY + y, gz = BZ * LZ + z;
+                uint32_t wx = gx / LX, wy = gy / LY, wz = gz / LZ;
+                uint32_t lx = gx % LX, ly = gy % LY, lz = gz % LZ;
+                uint32_t lidx = (lz * LY + ly) * LX + lx;
+                uint32_t want0;
+                if (barrier) {
+                    uint32_t m = LX * LY * LZ - 1 - lidx;  // mirror invocation
+                    uint32_t mx = wx * LX + m % LX, my = wy * LY + (m / LX) % LY, mz = wz * LZ + m / (LX * LY);
+                    want0 = mx | (my << 10) | (mz << 20);
+                } else {
+                    want0 = gx | (gy << 10) | (gz << 20);
+                }
+                uint32_t want1 = lidx | (wx << 8) | (wy << 16) | (wz << 24);
+                if (v[2 * idx] != want0 || v[2 * idx + 1] != want1) bad++;
+            }
+    printf("VKDEMO ids 3D dispatch with base%s: %u invocations, wrong %d\n",
+           barrier ? " (barrier, shared memory)" : "", N, bad);
     return bad;
 }
 
@@ -431,6 +533,8 @@ int main() {
     printf("VKDEMO device ready in %llu us\n", (unsigned long long)((now_ns() - t0) / 1000));
 
     int bad = compute_test();
+    bad += ids_test(false);
+    bad += ids_test(true);
     bad += graphics_test(20);
     vkDeviceWaitIdle(dev);
     printf("VKDEMO done, failures %d\n", bad);

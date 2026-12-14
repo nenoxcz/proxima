@@ -28,13 +28,15 @@ if [ ! -d "$SRC/.git" ]; then
         /third_party/SPIRV-Tools /third_party/SPIRV-Headers
     git -C "$SRC" checkout -q "$SS_COMMIT"
 fi
-# Our changes, applied once, in order
-if [ ! -f "$SRC/.proxima-patched" ]; then
+# Our changes, in order. The marker lists the patches applied; when the list
+# here changes (a new patch), the tree is reset and all of them applied again.
+WANT=$(cd "$HERE/patches" && ls *.patch 2>/dev/null)
+if [ "$(cat "$SRC/.proxima-patched" 2>/dev/null)" != "$WANT" ]; then
     git -C "$SRC" checkout -q "$SS_COMMIT" -- .
     for p in "$HERE"/patches/*.patch; do
         [ -f "$p" ] && git -C "$SRC" apply "$p"
     done
-    touch "$SRC/.proxima-patched"
+    printf '%s\n' "$WANT" > "$SRC/.proxima-patched"
 fi
 
 FLAGS="--target=x86_64-unknown-none-elf --sysroot=$SYSROOT -D_GNU_SOURCE -fno-stack-protector -D__proxima__=1 -D__unix__=1 -D__unix=1"
