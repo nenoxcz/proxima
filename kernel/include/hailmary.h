@@ -18,6 +18,8 @@
 #define HM_HEAVY_ON   60   // demand % at which a program earns its own core
 #define HM_HEAVY_OFF  40   // demand % below which it loses it again
 #define HM_NEW_DEMAND 100  // a new program starts out assumed CPU-bound
+#define HM_NEW_THREAD 50   // a new thread of a running program: shares until measured
+#define HM_KEEP_CORE  10   // a program with its own core keeps it unless a rival wants this much more
 
 typedef struct {
     uint32_t demand;    // in: smoothed demand, 0..100 (% of one core it wants)

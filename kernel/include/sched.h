@@ -152,6 +152,7 @@ int sched_owner(int pid, uint32_t* uid);          // 0 if there is no such progr
 uint64_t sched_now_ms(void);
 int sched_snapshot(sched_info_t* out, int max);
 int sched_task_count(void);
+int sched_program_cores(void);
 void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask);
 uint64_t create_process_pml4(void);
 

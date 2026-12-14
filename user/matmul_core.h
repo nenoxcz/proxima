@@ -130,7 +130,7 @@ static void mm_main(const char* os) {
         int reps = one > 0 ? (int)(400 / one) : 400;
         if (reps < 1) reps = 1;
         unsigned long ppm = mm_check();
-        for (int nt = 1; nt <= ncpu; nt *= 2) {
+        for (int nt = 1; nt <= ncpu; nt = (nt < ncpu && nt * 2 > ncpu) ? ncpu : nt * 2) {
             long best = 0x7FFFFFFF;
             for (int k = 0; k < 3; k++) { long ms = mm_run(kind, nt, reps * nt); if (ms < best) best = ms; }
             if (best < 1) best = 1;
@@ -141,7 +141,6 @@ static void mm_main(const char* os) {
             mm_num(b, &n, (unsigned long)best); mm_fmt(b, &n, " ms, "); mm_num(b, &n, (unsigned long)(reps * nt));
             mm_fmt(b, &n, " runs) diff "); mm_num(b, &n, ppm); mm_fmt(b, &n, " ppm\n"); b[n] = 0;
             MM_LINE(b);
-            if (nt * 2 > ncpu && nt != ncpu) nt = ncpu / 2;   // also try the full count
         }
     }
     MM_LINE("MM done\n");

@@ -31,17 +31,20 @@ int hailmary_plan(uint64_t pool, hm_task_t* t, int n, hm_state_t* st) {
         if (t[i].heavy) heavy++;
     }
 
-    // 2. Rank heavy programs: most demand first, then those that already
-    //    have their own core (keeps things stable), then lower index.
+    // 2. Rank heavy programs: most demand first, then lower index. A program
+    //    that already has its own core counts HM_KEEP_CORE more, so threads
+    //    that all want about 100% (a thread pool) don't swap cores at every
+    //    plan as their demand wobbles by a point or two.
     int order[SCHED_MAX_CPUS];
     int h = 0;
     for (int i = 0; i < n; i++) if (t[i].heavy) order[h++] = i;
     for (int a = 1; a < h; a++) {
         int x = order[a], b = a - 1;
+        uint32_t sx = t[x].demand + (t[x].dedicated ? HM_KEEP_CORE : 0);
         while (b >= 0) {
             int y = order[b];
-            int better = t[x].demand > t[y].demand ||
-                         (t[x].demand == t[y].demand && t[x].dedicated > t[y].dedicated);
+            uint32_t sy = t[y].demand + (t[y].dedicated ? HM_KEEP_CORE : 0);
+            int better = sx > sy;
             if (!better) break;
             order[b + 1] = y;
             b--;

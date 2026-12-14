@@ -270,7 +270,11 @@ static int least_loaded(uint64_t mask) {
 void sched_add(process_t* p) {
     uint64_t now = rdtsc();
     uint64_t fl = spin_lock_irqsave(&proc_lock);
-    p->demand = HM_NEW_DEMAND;   // Hail Mary: assume it wants a whole core
+    // Hail Mary: a new program is assumed to want a whole core. A new thread
+    // is not: thread pools start many that mostly wait, and giving each of
+    // them a core of its own before they are measured crowds the real
+    // workers onto one shared core for the first plan period.
+    p->demand = (p->group && p->group != p) ? HM_NEW_THREAD : HM_NEW_DEMAND;
     p->pl_win_start = now;
     p->mask = hm_state.spawn_mask ? hm_state.spawn_mask : program_pool();
     int home = least_loaded(p->mask);
@@ -929,6 +933,14 @@ int sched_task_count(void) {
     for (process_t* p = all_procs; p; p = p->all_next) if (p->state != TASK_DEAD) n++;
     spin_unlock_irqrestore(&proc_lock, fl);
     return n;
+}
+
+// Cores a program's threads can run on: the APs, as core 0 keeps the books.
+// This is what a program is told when it asks how many cores there are, so
+// a thread pool (marl, OpenMP, std::thread::hardware_concurrency) makes one
+// worker per core it can really use, and no two of them share one core.
+int sched_program_cores(void) {
+    return __builtin_popcountll(program_pool());
 }
 
 void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask) {

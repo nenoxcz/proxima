@@ -101,6 +101,26 @@ int main(void) {
         CHECK(t[0].dedicated && !t[1].dedicated);
     }
 
+    // A thread pool: three threads near 100% on three cores, so two get a
+    // core each and one shares. Demand wobbling by a few points must not
+    // move the cores around (each move costs the thread its warm cache).
+    {
+        hm_task_t t[4]; hm_state_t st = {0, 0};
+        task(&t[0], 96); task(&t[1], 97); task(&t[2], 98); task(&t[3], 5);
+        CHECK(hailmary_plan(pool3, t, 4, &st) == 2);
+        CHECK(t[1].dedicated && t[2].dedicated && !t[0].dedicated);
+        uint64_t m1 = t[1].mask, m2 = t[2].mask;
+        t[0].demand = 99; t[1].demand = 95; t[2].demand = 96;
+        hailmary_plan(pool3, t, 4, &st);
+        CHECK(t[1].dedicated && t[2].dedicated && !t[0].dedicated);
+        CHECK(t[1].mask == m1 && t[2].mask == m2);
+        // A real gap still wins the core
+        t[0].demand = 100; t[1].demand = 70;
+        hailmary_plan(pool3, t, 4, &st);
+        CHECK(t[0].dedicated && t[2].dedicated && !t[1].dedicated);
+        CHECK(t[2].mask == m2);
+    }
+
     if (failures) { printf("hailmary: %d failure(s)\n", failures); return 1; }
     printf("hailmary: all tests passed\n");
     return 0;
