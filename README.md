@@ -55,7 +55,7 @@ C 라이브러리로 만든 프로그램(`chello`)까지 넣으려면 먼저 mli
 
 ```
 third_party/mlibc-proxima/build.sh   # build/sysroot에 헤더, libc.a, crt 파일
-make                                  # sysroot가 있으면 chello.elf, cthread.elf도 이미지에 들어감
+make                                  # sysroot가 있으면 chello, cthread, cbig도 이미지에 들어감
 ```
 
 서브모듈 없이 받았다면 `git submodule update --init`. 코어 수는 `make run SMP=2`처럼 바꾼다.
@@ -111,6 +111,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `matmul` | 256×256 행렬 곱셈을 스칼라·SSE2·AVX2+FMA로, 스레드 1·2·4개로 재고 답을 서로 맞춰 봄 (리눅스판은 `tools/linux-compare/lmatmul.c`, 같은 `matmul_core.h` 사용) |
 | `pages` | 같은 64MB를 4KB 페이지와 2MB 페이지로 받아 받는 시간, 첫 쓰기, 무작위 읽기를 비교 |
 | `cthread` (`user/libc/`) | mlibc pthread 시험 10개: 스레드 4개 잠금 덧셈, join 값, 스레드별 TLS, 조건 변수 왕복, pthread_once, 동시 malloc, 200번 연달아 만들기 |
+| `cbig` (`user/libc/`) | 4MB 넘는 프로그램 시험: 초기값 데이터 6MB와 0 데이터 64MB를 읽고 써서 확인 |
 | `vmtest` | 메모리 받기·돌려주기·읽기 전용, 2MB 페이지 가운데 돌려주기, 스레드별 TLS, seek, 파일 정보, 시계, 긴 출력 시험 29개. 마지막에 다른 코어가 쓰던 메모리를 돌려준 뒤 그 코어가 읽으면 프로그램이 끝나는지 확인 (TLB 비우기 확인) |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
@@ -119,7 +120,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 `px_vm_map` / `px_vm_unmap` / `px_vm_protect`.
 
 프로그램은 시작할 때 스택에서 argc, argv, envp, aux 벡터 (AT_PHDR, AT_ENTRY, AT_RANDOM 등)를 받는다.
-메인 스레드 스택은 사용자 주소 공간 맨 위에 128KB, 프로그램은 0x400000부터 시간 페이지(0x800000) 아래까지 올라간다.
+메인 스레드 스택은 사용자 주소 공간 맨 위에 128KB, 프로그램은 0x400000부터 4GB 아래까지 올라가고, 시간 페이지는 0x7FFF00000000에 있다.
 
 ## 숫자 (QEMU TCG, 하드웨어 가속 없음)
 
@@ -162,4 +163,4 @@ docs/        설계와 측정 기록
 
 하위 디렉터리 만들기와 긴 파일 이름 쓰기, TCP의 SACK·창 크기 확장·타임스탬프, 디스크 완료 인터럽트 (지금은 폴링, 이유는 설계 문서에),
 PCID (에뮬레이터에서 시험할 수 없어 보류), 스레드별 TCP 연결 정리, 파일을 메모리에 매핑하는 mmap,
-끝난 스레드의 스택 돌려주기, 4MB가 넘는 프로그램 (시간 페이지를 옮겨야 함).
+끝난 스레드의 스택 돌려주기.

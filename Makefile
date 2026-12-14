@@ -70,7 +70,7 @@ $(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h
 # Skipped when the sysroot is not there.
 SYSROOT ?= build/sysroot
 LIBC_DIR := $(SYSROOT)/usr
-LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf)
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf)
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \

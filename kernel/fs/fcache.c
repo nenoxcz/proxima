@@ -13,7 +13,7 @@
 #include "kstring.h"
 
 #define FC_SLOTS     64
-#define FC_MAX_PAGES 4096           // 16 MB
+#define FC_MAX_PAGES 16384          // 64 MB
 #define FC_FAILED    ((fcache_file_t*)1)
 
 static uint64_t fc_key[FC_SLOTS];

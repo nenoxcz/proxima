@@ -47,7 +47,7 @@ typedef struct {
 // above it), so programs can load up to the shared time page
 #define USER_STACK_TOP   0x00007FFFFFFFF000ULL   // stack grows down from here
 #define USER_STACK_PAGES 32                       // 128 KB
-#define ELF_LOAD_TOP     TIME_PAGE_VIRT
+#define ELF_LOAD_TOP     0x100000000ULL           // programs live below 4 GB (UVM_BASE)
 
 // Aux vector keys a C library reads at startup (same numbers as Linux)
 #define AT_NULL   0

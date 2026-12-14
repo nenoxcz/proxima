@@ -134,7 +134,7 @@ extern uint64_t tsc_per_ms;    // TSC ticks per millisecond, 0 if unknown
 extern uint64_t tsc_boot, tsc_ms_mult;
 // Read-only page every program sees at TIME_PAGE_VIRT:
 // [0] tsc_boot, [1] tsc_ms_mult, [2] tsc_per_ms (0 until calibrated)
-#define TIME_PAGE_VIRT 0x800000ULL
+#define TIME_PAGE_VIRT 0x00007FFF00000000ULL   // high, out of the way of program images
 extern uint64_t time_page_phys;
 
 #endif

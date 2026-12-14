@@ -21,7 +21,7 @@ static inline long px_getcpu(void) { return px_syscall1(7, 0); }
 static inline long px_uptime_ms(void) { return px_syscall1(8, 0); }
 // Uptime in ms straight from the shared time page, with no system call
 static inline long px_uptime_fast(void) {
-    const volatile unsigned long* t = (const volatile unsigned long*)0x800000UL;
+    const volatile unsigned long* t = (const volatile unsigned long*)0x7FFF00000000UL;
     unsigned long mult = t[1];
     if (!mult) return px_uptime_ms();
     unsigned int lo, hi;
