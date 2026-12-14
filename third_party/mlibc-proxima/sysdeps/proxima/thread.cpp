@@ -19,7 +19,9 @@
 namespace {
 
 enum : long { PX_GETPID = 9, PX_THREAD_CREATE = 30, PX_THREAD_EXIT = 31,
-              PX_VM_MAP = 36, PX_VM_WRITE = 1 };
+              PX_VM_MAP = 36, PX_VM_UNMAP = 37, PX_VM_WRITE = 1, PX_VM_SMALL = 4 };
+
+constexpr size_t GUARD = 4096;
 
 inline long sc(long n, long a = 0, long b = 0, long c = 0) {
 	long ret;
@@ -50,15 +52,20 @@ namespace mlibc {
 
 int Sysdeps<PrepareStack>::operator()(void **stack, void *entry, void *arg, void *tp,
 		size_t *stack_size, size_t *guard_size, void **stack_base) {
-	*guard_size = 0;   // no guard page yet: the stack sits in fresh mapped memory
 	if (!*stack_size) *stack_size = DEFAULT_STACK;
 	*stack_size = (*stack_size + 4095) & ~size_t(4095);
 	if (!*stack) {
-		long r = sc(PX_VM_MAP, 0, (long)*stack_size, PX_VM_WRITE);
+		// Our own stack: 4 KB pages only (a stack touches only its top, so a
+		// 2 MB page would be mostly waste), with an unmapped guard page below
+		// it. guard_size != 0 marks it as ours: ThreadExit gives it back.
+		long r = sc(PX_VM_MAP, 0, (long)(*stack_size + GUARD), PX_VM_WRITE | PX_VM_SMALL);
 		if (r < 0) return (int)-r;
 		if (r == 0) return ENOMEM;
-		*stack_base = (void *)r;
+		sc(PX_VM_UNMAP, r, GUARD);
+		*guard_size = GUARD;
+		*stack_base = (void *)(r + GUARD);
 	} else {
+		*guard_size = 0;   // the caller's stack stays the caller's
 		*stack_base = *stack;
 	}
 	uintptr_t top = ((uintptr_t)*stack_base + *stack_size) & ~uintptr_t(15);
@@ -79,7 +86,12 @@ int Sysdeps<Clone>::operator()(void *tp, pid_t *pid_out, void *stack) {
 	return 0;
 }
 
+// The kernel gives back the stack PrepareStack made once the thread is off it.
+// Nothing reads it after this: pthread_join reads the result from the TCB.
 [[noreturn]] void Sysdeps<ThreadExit>::operator()() {
+	auto tcb = mlibc::get_current_tcb();
+	if (tcb && tcb->guardSize && tcb->stackAddr)
+		sc(PX_THREAD_EXIT, (long)tcb->stackAddr, (long)tcb->stackSize);
 	sc(PX_THREAD_EXIT);
 	__builtin_unreachable();
 }

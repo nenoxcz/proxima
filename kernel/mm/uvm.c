@@ -22,6 +22,7 @@
 #include "smp.h"
 #include "syscall.h"
 #include "uvm.h"
+#include "serial.h"
 
 #define HUGE_SIZE   (512ULL * PAGE_SIZE)
 #define PHYS_MASK   0x000FFFFFFFFFF000ULL
@@ -191,7 +192,7 @@ long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot) {
         if (at + len + PAGE_SIZE > g->anon_next) g->anon_next = at + len + PAGE_SIZE;
     } else {
         at = g->anon_next;
-        if (len >= HUGE_SIZE) at = (at + HUGE_SIZE - 1) & ~(HUGE_SIZE - 1);
+        if (len >= HUGE_SIZE && !(prot & UVM_SMALL)) at = (at + HUGE_SIZE - 1) & ~(HUGE_SIZE - 1);
         if (!in_window(at, len + PAGE_SIZE)) return -PX_ENOMEM;
         g->anon_next = at + len + PAGE_SIZE;   // one unmapped page after each block
     }
@@ -202,7 +203,8 @@ long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot) {
         uint64_t va = at + off;
         uint64_t* pde = pd_entry_alloc(g, va);
         if (!pde) goto nomem;
-        if ((va & (HUGE_SIZE - 1)) == 0 && len - off >= HUGE_SIZE && slot_free_for_huge(pde)) {
+        if (!(prot & UVM_SMALL) && (va & (HUGE_SIZE - 1)) == 0 && len - off >= HUGE_SIZE &&
+            slot_free_for_huge(pde)) {
             *pde = flags | PTE_HUGE;
             g->anon_bytes += HUGE_SIZE;
             off += HUGE_SIZE;
@@ -270,5 +272,12 @@ int uvm_fault(uint64_t va, int write) {
     ok = 1;
 out:
     if (!mine) uvm_unlock(g);
+    if (!ok && va >= UVM_BASE) {   // the program is about to be stopped: say why
+        write_serial("[UVM] fault not filled at "); write_serial_hex(va);
+        write_serial(pde ? " pde " : " no pd"); if (pde) write_serial_hex(*pde);
+        write_serial(" free pages "); write_serial_hex(pmm_free_page_count());
+        write_serial(" 2MB "); write_serial_hex(anon_huge_pages); write_serial(" 4KB "); write_serial_hex(anon_small_pages);
+        write_serial("\n");
+    }
     return ok;
 }

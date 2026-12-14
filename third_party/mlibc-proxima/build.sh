@@ -17,6 +17,11 @@ fi
 git -C "$SRC" fetch -q origin "$MLIBC_COMMIT" 2>/dev/null || true
 git -C "$SRC" checkout -q -f "$MLIBC_COMMIT"
 
+# Small fixes to mlibc itself, kept as patches (see patches/README in README.md)
+for p in "$HERE"/patches/*.patch; do
+    [ -f "$p" ] && git -C "$SRC" apply "$p"
+done
+
 # Our sysdeps, plus the Linux ABI headers through the same links mlibc's demo port uses
 mkdir -p "$SRC/sysdeps/proxima"
 cp -r "$HERE/sysdeps/proxima/." "$SRC/sysdeps/proxima/"

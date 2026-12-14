@@ -11,7 +11,7 @@ mlibc downloads its own helper libraries (frigg, freestanding headers) the same 
 
 ```
 third_party/mlibc-proxima/build.sh   # needs git, clang 19+, lld, meson, ninja
-make                                  # then builds chello.elf and cthread.elf and puts them in the image
+make                                  # then builds the C programs (chello, cthread, cbig, cbench) into the image
 ```
 
 ## What is ours and what is mlibc's
@@ -24,7 +24,21 @@ make                                  # then builds chello.elf and cthread.elf a
 | `sysdeps/proxima/entry.cpp` | mlibc's `sysdeps/astral/generic/entry.cpp` (MIT) |
 | `sysdeps/proxima/crt-x86_64/crti.S`, `crtn.S` | mlibc's `sysdeps/astral/crt-x86_64` (MIT) |
 | `sysdeps/proxima/crt-x86_64/crt1.S` | mlibc's astral `crt1.S`, plus stack alignment |
+| `sysdeps/proxima/string-x86_64.c` | written for Proxima: SSE2 memcpy, memmove, memset, memcmp, memchr, strlen, strchr, strcmp |
+| `patches/*.patch` | written for Proxima: small changes to mlibc itself, applied by `build.sh` in order |
 | `proxima.cross-file`, `build.sh` | written for Proxima |
+
+## Patches to mlibc
+
+| Patch | What it changes |
+|---|---|
+| `0001-mutex-uncontended-unlock.patch` | A mutex taken with nobody waiting is marked that way, so unlocking it needs no futex wake (system call). |
+| `0002-thread-exit-skip-unset-keys.patch` | At thread exit, only keys the thread set are looked at (was 1024 keys × 8 rounds, each under a lock: ~0.4 ms per thread), and the rounds stop once no destructor ran. A key's value is cleared before its destructor runs, as POSIX says. |
+| `0003-use-proxima-string-functions.patch` | Leaves mlibc's generic memcpy, memmove, memset, strlen, memcmp, strcmp, memchr and strchr out when `MLIBC_PROXIMA_STRING` is defined (our `meson.build` defines it). |
+
+`string-x86_64.c` can be checked on Linux: build it with `-DPX_HOST_TEST` (every name gets a
+`px_` prefix) and compare against the host's C library; it was run 300,000 random times that way,
+with strings placed right before an unreadable page.
 
 ## How the port maps things
 
@@ -34,9 +48,12 @@ make                                  # then builds chello.elf and cthread.elf a
 - `mmap` of anonymous memory, `munmap` and `mprotect` use `SYS_VM_MAP` / `SYS_VM_UNMAP` / `SYS_VM_PROTECT`.
   Mapping files is not there yet.
 - Thread-local storage: `SYS_SET_FS` sets the FS base of the calling thread.
-- Clocks: `SYS_CLOCK` (real time from the CMOS clock at boot plus the TSC; time since boot from the TSC).
+- Clocks: `clock_gettime` reads the kernel's shared time page (TSC at boot, ns per TSC tick, boot time
+  in ns since 1970) and the TSC, with no system call; `SYS_CLOCK` is the fallback.
 - `sysconf(_SC_NPROCESSORS_ONLN)` asks the kernel for the number of online cores (call 34).
 - Not yet: sockets, `dup2`, signals, `fork`/`exec`.
-- Threads: `pthread_create` maps a 1 MB stack (reserved, filled on first touch), puts a small
-  frame at its top and starts a kernel thread (`SYS_THREAD_CREATE`) at `proxima_thread_start`.
-  Like mlibc itself, finished threads' stacks are not given back yet.
+- Threads: `pthread_create` maps a 1 MB stack of 4 KB pages (`PX_VM_SMALL`: reserved, filled on
+  first touch) with an unmapped guard page below it, puts a small frame at its top and starts a
+  kernel thread (`SYS_THREAD_CREATE`) at `proxima_thread_start`. When the thread ends, the kernel
+  gives its stack back (`SYS_THREAD_EXIT` with the stack's address and length). The thread
+  control block itself is still kept, as in mlibc.

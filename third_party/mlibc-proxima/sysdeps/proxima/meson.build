@@ -4,10 +4,15 @@ sysdep_supported_options = {
 	'glibc': true,
 }
 
-rtld_sources += files('sysdeps.cpp')
+rtld_sources += files('sysdeps.cpp', 'string-x86_64.c')
 rtld_include_dirs += include_directories('include')
 
-libc_sources += files('entry.cpp', 'sysdeps.cpp', 'thread.cpp')
+libc_sources += files('entry.cpp', 'sysdeps.cpp', 'thread.cpp', 'string-x86_64.c')
+
+# SSE2 memcpy, memset, strlen and friends (string-x86_64.c) stand in for
+# mlibc's generic ones, which patch 0003 leaves out under this define
+# (mlibc_c_args reaches every C++ file of both rtld and libc)
+mlibc_c_args += ['-DMLIBC_PROXIMA_STRING=1']
 libc_include_dirs += include_directories('include')
 
 if not no_headers

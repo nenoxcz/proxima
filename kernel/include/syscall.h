@@ -51,6 +51,7 @@
 // prot bits for SYS_VM_MAP and SYS_VM_PROTECT (memory is always readable)
 #define PX_VM_WRITE   0x1
 #define PX_VM_FIXED   0x2
+#define PX_VM_SMALL   0x4   // 4 KB pages only: a thread stack touches only its top
 
 typedef struct {
     uint64_t size;

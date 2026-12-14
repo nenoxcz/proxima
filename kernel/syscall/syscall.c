@@ -220,8 +220,17 @@ static void sys_exit(struct regs* r) {
 // --- Threads, memory, futex ---
 
 // A thread ends; the first thread ending ends the whole process
+// A thread ends. rdi/rsi may name its own stack (base, length): it is given
+// back here, on the kernel stack, once nothing in the program runs on it.
 static void sys_thread_exit(struct regs* r) {
     if (!current_process->group) { sys_exit(r); return; }
+    uint64_t base = r->rdi, len = r->rsi;
+    if (base && len) {
+        process_t* g = proc_group(current_process);
+        uvm_lock(g);
+        uvm_unmap(g, base, len);    // a bad range is refused; the thread ends anyway
+        uvm_unlock(g);
+    }
     sched_exit();
 }
 
@@ -240,7 +249,8 @@ static void sys_mem_map(struct regs* r) {
     r->rax = (uint64_t)uvm_map(proc_group(current_process), 0, r->rdi, UVM_WRITE);
 }
 static void sys_vm_map(struct regs* r) {
-    int prot = (r->rdx & PX_VM_WRITE ? UVM_WRITE : 0) | (r->rdx & PX_VM_FIXED ? UVM_FIXED : 0);
+    int prot = (r->rdx & PX_VM_WRITE ? UVM_WRITE : 0) | (r->rdx & PX_VM_FIXED ? UVM_FIXED : 0) |
+               (r->rdx & PX_VM_SMALL ? UVM_SMALL : 0);
     r->rax = (uint64_t)uvm_map(proc_group(current_process), r->rdi, r->rsi, prot);
 }
 static void sys_vm_unmap(struct regs* r) {
@@ -295,8 +305,8 @@ static uint64_t ns_since_boot(void) {
     if (!tsc_per_ms) return sched_now_ms() * 1000000ULL;
     uint64_t t;
     __asm__ volatile("rdtsc; shl $32, %%rdx; or %%rdx, %%rax" : "=a"(t) : : "rdx");
-    uint64_t d = t - tsc_boot;     // whole ms, then the part of a ms
-    return d / tsc_per_ms * 1000000ULL + d % tsc_per_ms * 1000000ULL / tsc_per_ms;
+    uint64_t d = t - tsc_boot;     // same sum programs do from the time page
+    return (uint64_t)(((unsigned __int128)d * tsc_ns_mult) >> 32);
 }
 static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
     y -= m <= 2;
@@ -315,6 +325,8 @@ static void sys_clock(struct regs* r) {
         rtc_read(&t);
         int64_t secs = days_from_civil(t.year, t.month, t.day) * 86400 + t.hour * 3600 + t.min * 60 + t.sec;
         boot_epoch_ns = (uint64_t)secs * 1000000000ULL - up;
+        uint64_t tpp = __atomic_load_n(&time_page_phys, __ATOMIC_ACQUIRE);
+        if (tpp) __atomic_store_n((uint64_t*)(tpp + HHDM_OFFSET) + 4, boot_epoch_ns, __ATOMIC_RELEASE);
     }
     r->rax = boot_epoch_ns + up;
 }

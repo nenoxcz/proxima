@@ -1,0 +1,32 @@
+--- a/options/internal/generic/threads.cpp
++++ b/options/internal/generic/threads.cpp
+@@ -211,19 +211,28 @@
+ 		frg::destruct(getAllocator(), hand);
+ 	}
+ 
++	// A key this thread never set holds nullptr here, so it is skipped without
++	// taking key_mutex_ (1024 keys x 8 rounds of lock+unlock made every thread
++	// exit cost ~0.4 ms). Like glibc, stop once a round runs no destructor.
+ 	for (size_t j = 0; j < __MLIBC_THREAD_DESTRUCTOR_ITERATIONS; j++) {
++		bool ran = false;
+ 		for (size_t i = 0; i < PTHREAD_KEYS_MAX; i++) {
++			if (!(*self->localKeys)[i].value)
++				continue;
+ 			if (auto v = thread_key_get(i)) {
+ 				key_mutex_.lock();
+ 				auto dtor = key_globals_[i].dtor;
+ 				key_mutex_.unlock();
+ 
+ 				if (dtor) {
+-					dtor(v);
+ 					(*self->localKeys)[i].value = nullptr;
++					dtor(v);
++					ran = true;
+ 				}
+ 			}
+ 		}
++		if (!ran)
++			break;
+ 	}
+ 
+ 	self->returnValue = ret_val;

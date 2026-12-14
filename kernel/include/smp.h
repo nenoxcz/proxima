@@ -10,7 +10,7 @@ struct process;
 #define SMP_PAGE_MAG     32   // free pages a core keeps for itself
 #define SMP_ZERO_MAG     32   // pages an idle core has already zeroed
 #define SMP_PAGE_BATCH   16   // pages moved to or from the shared pool at once
-#define SMP_HEAP_CLASSES 7    // small blocks of 32, 64, ... 2048 bytes
+#define SMP_HEAP_CLASSES 10   // blocks of 32, 64, ... 16384 bytes (a kernel stack)
 #define SMP_HEAP_KEEP    32   // freed blocks a core keeps per size class
 
 // Per-CPU data. GS points at this CPU's entry while in the kernel (swapgs on
@@ -131,9 +131,11 @@ void smp_tlb_service(void);
 extern uint64_t tsc_per_ms;    // TSC ticks per millisecond, 0 if unknown
 // Uptime from the TSC: ms = high 64 bits of (rdtsc - tsc_boot) * tsc_ms_mult.
 // Both stay 0 until the TSC is calibrated (the PIT count is used until then).
-extern uint64_t tsc_boot, tsc_ms_mult;
+extern uint64_t tsc_boot, tsc_ms_mult, tsc_ns_mult;
 // Read-only page every program sees at TIME_PAGE_VIRT:
-// [0] tsc_boot, [1] tsc_ms_mult, [2] tsc_per_ms (0 until calibrated)
+// [0] tsc_boot, [1] tsc_ms_mult, [2] tsc_per_ms (0 until calibrated),
+// [3] tsc_ns_mult: ns since boot = (rdtsc - tsc_boot) * [3] >> 32 (128-bit),
+// [4] real time at boot in ns since 1970 (0 until first asked for)
 #define TIME_PAGE_VIRT 0x00007FFF00000000ULL   // high, out of the way of program images
 extern uint64_t time_page_phys;
 

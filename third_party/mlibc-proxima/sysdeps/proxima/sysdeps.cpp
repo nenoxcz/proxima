@@ -144,8 +144,24 @@ int Sysdeps<FutexWake>::operator()(int *pointer, bool all) {
 	return r < 0 ? (int)-r : 0;
 }
 
+// The kernel's read-only time page (like Linux's vDSO): TSC at boot, the
+// TSC-to-ns multiplier and the real time at boot. Reading the clock is then
+// rdtsc and one multiply, with no system call.
+static inline long fast_ns(int real) {
+	const volatile unsigned long *t = (const volatile unsigned long *)0x7FFF00000000UL;
+	unsigned long mult = t[3];
+	unsigned long epoch = real ? t[4] : 0;
+	if (!mult || (real && !epoch)) return -1;
+	unsigned int lo, hi;
+	asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+	unsigned long d = (((unsigned long)hi << 32) | lo) - t[0];
+	return (long)(epoch + (unsigned long)(((unsigned __int128)d * mult) >> 32));
+}
+
 int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
-	long ns = sc(PX_CLOCK, clock == CLOCK_REALTIME ? 0 : 1);
+	int real = clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE;
+	long ns = fast_ns(real);
+	if (ns < 0) ns = sc(PX_CLOCK, real ? 0 : 1);   // first real-time read sets the page
 	*secs = ns / 1000000000L;
 	*nanos = ns % 1000000000L;
 	return 0;

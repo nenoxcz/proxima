@@ -152,7 +152,7 @@ void smp_timer_tick(void) {
 }
 
 uint64_t tsc_per_ms = 0;
-uint64_t tsc_boot = 0, tsc_ms_mult = 0;
+uint64_t tsc_boot = 0, tsc_ms_mult = 0, tsc_ns_mult = 0;
 uint64_t time_page_phys = 0;
 extern uint64_t timer_ticks;
 
@@ -169,6 +169,7 @@ static void tsc_calibrate(void) {
     // Carry on from the PIT's count, so uptime never jumps
     uint64_t ms = timer_ticks * 54925 / 1000;
     tsc_boot = rdtsc_now() - ms * tsc_per_ms;
+    tsc_ns_mult = (1000000ULL << 32) / tsc_per_ms;
     __atomic_store_n(&tsc_ms_mult, ~0ULL / tsc_per_ms, __ATOMIC_RELEASE);
     write_serial("[SMP] TSC per ms: "); write_serial_hex(tsc_per_ms); write_serial("\n");
     // Shared time page: programs read the clock from it with no system call
@@ -176,7 +177,7 @@ static void tsc_calibrate(void) {
     if (tp) {
         volatile uint64_t* t = (volatile uint64_t*)((uint64_t)tp + HHDM_OFFSET);
         memset((void*)t, 0, 4096);
-        t[0] = tsc_boot; t[1] = tsc_ms_mult; t[2] = tsc_per_ms;
+        t[0] = tsc_boot; t[1] = tsc_ms_mult; t[2] = tsc_per_ms; t[3] = tsc_ns_mult;
         __atomic_store_n(&time_page_phys, (uint64_t)tp, __ATOMIC_RELEASE);
     }
 }
@@ -206,8 +207,11 @@ uint32_t smp_timer_period_ms(struct cpu* c) {
 
 void smp_kick(int cpu) {
     struct cpu* c = &cpus[cpu];
-    if (cpu == 0 || !c->online || c->kicked || c == this_cpu()) return;
-    c->kicked = 1;
+    if (cpu == 0 || !c->online || c == this_cpu()) return;
+    // A locked exchange, so that what the caller stored before (an inbox
+    // entry, a wake flag) is seen by the target before it can clear `kicked`
+    // and miss both the store and this IPI
+    if (__atomic_exchange_n(&c->kicked, 1, __ATOMIC_SEQ_CST)) return;
     lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
 }
 

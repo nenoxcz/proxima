@@ -11,6 +11,7 @@
 
 #define UVM_WRITE 0x1                      // prot bits for map and protect
 #define UVM_FIXED 0x2                      // map: exactly at this address
+#define UVM_SMALL 0x4                      // map: 4 KB pages only (thread stacks)
 
 long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot);   // address or -error
 long uvm_unmap(process_t* g, uint64_t a, uint64_t len);

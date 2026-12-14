@@ -1,0 +1,118 @@
+diff --git a/options/ansi/generic/string.cpp b/options/ansi/generic/string.cpp
+index d33ffd3..674b975 100644
+--- a/options/ansi/generic/string.cpp
++++ b/options/ansi/generic/string.cpp
+@@ -58,6 +58,7 @@ char *strncat(char *__restrict dest, const char *__restrict src, size_t max_size
+ 	return dest;
+ }
+ 
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ int memcmp(const void *a, const void *b, size_t size) {
+ 	for(size_t i = 0; i < size; i++) {
+ 		auto a_byte = static_cast<const unsigned char *>(a)[i];
+@@ -69,6 +70,8 @@ int memcmp(const void *a, const void *b, size_t size) {
+ 	}
+ 	return 0;
+ }
++#endif
++
+ 
+ extern "C" [[gnu::visibility("protected")]]
+ int __mlibc_strcmp_default(const char *a, const char *b) {
+@@ -87,9 +90,12 @@ int __mlibc_strcmp_default(const char *a, const char *b) {
+ 	}
+ }
+ 
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ #if !defined(MLIBC_ARCH_HAS_STRCMP) || !MLIBC_IFUNCS_SUPPORTED
+ int strcmp(const char *a, const char *b) __attribute__((alias("__mlibc_strcmp_default")));
+ #endif
++#endif
++
+ 
+ int strcoll(const char *a, const char *b) {
+ 	const auto l = mlibc::getActiveLocale();
+@@ -134,6 +140,7 @@ size_t strxfrm(char *__restrict dest, const char *__restrict src, size_t n) {
+ 	return mlibc::do_xfrm<char>(reinterpret_cast<const uint8_t *>(src), dest, n, mlibc::coll_context<char>::from_localeinfo(l));
+ }
+ 
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ const void *memchr(const void *s, int c, size_t size) {
+ 	auto s_bytes = static_cast<const unsigned char *>(s);
+ 	for(size_t i = 0; i < size; i++)
+@@ -141,6 +148,9 @@ const void *memchr(const void *s, int c, size_t size) {
+ 			return s_bytes + i;
+ 	return nullptr;
+ }
++#endif
++
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ const char *strchr(const char *s, int c) {
+ 	size_t i = 0;
+ 	char cc = static_cast<char>(c);
+@@ -154,6 +164,8 @@ const char *strchr(const char *s, int c) {
+ 		return &s[i];
+ 	return nullptr;
+ }
++#endif
++
+ size_t strcspn(const char *s, const char *chrs) {
+ 	size_t n = 0;
+ 	while(true) {
+diff --git a/options/internal/generic/essential.cpp b/options/internal/generic/essential.cpp
+index 091424f..7d3c637 100644
+--- a/options/internal/generic/essential.cpp
++++ b/options/internal/generic/essential.cpp
+@@ -94,15 +94,19 @@ namespace {
+ // --------------------------------------------------------------------------------------
+ 
+ 
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ void *memcpy(void *__restrict dest, const void *__restrict src, size_t n) {
+ 	return forward_copy(dest, src, n);
+ }
++#endif
++
+ 
+ 
+ // --------------------------------------------------------------------------------------
+ // memset() implementation.
+ // --------------------------------------------------------------------------------------
+ 
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ #ifdef __LP64__
+ 
+ void *memset(void *dest, int val, size_t n) {
+@@ -184,11 +188,14 @@ void *memset(void *dest, int byte, size_t count) {
+ }
+ 
+ #endif // __LP64__ / !__LP64__
++#endif
++
+ 
+ // --------------------------------------------------------------------------------------
+ // "Non-optimized" functions.
+ // --------------------------------------------------------------------------------------
+ 
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ void *memmove(void *dest, const void *src, size_t size) {
+ 	// Use uintptr_t for pointer comparisons because otherwise it's undefined behaviour
+ 	// when dest and src point to different objects.
+@@ -207,6 +214,8 @@ void *memmove(void *dest, const void *src, size_t size) {
+ 
+ 	return dest;
+ }
++#endif
++
+ 
+ extern "C" [[gnu::visibility("protected")]]
+ size_t __mlibc_strlen_default(const char *s) {
+@@ -216,6 +225,8 @@ size_t __mlibc_strlen_default(const char *s) {
+ 	return len;
+ }
+ 
++#ifndef MLIBC_PROXIMA_STRING  // Proxima: sysdeps/proxima/string-x86_64.c
+ #if !defined(MLIBC_ARCH_HAS_STRLEN) || !MLIBC_IFUNCS_SUPPORTED
+ size_t strlen(const char *s) __attribute__((alias("__mlibc_strlen_default")));
+ #endif
++#endif

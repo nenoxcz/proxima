@@ -93,6 +93,7 @@ typedef struct process {
     // The leader is freed last, after every thread of it.
     struct process* group;
     int threads;                // leader: live threads besides itself
+    int counted_dead;           // thread: already taken off its leader's count
     spinlock_t mm_lock;         // leader: page table edits by any of its threads
     int mm_owner;               // leader: 1 + index of the core holding mm_lock, 0 if free
     uint64_t anon_next;         // leader: where SYS_MEM_MAP puts the next block

@@ -124,6 +124,11 @@ static void sleep_insert(struct cpu* c, process_t* p) {
 }
 
 static void mark_dead(process_t* p) {
+    // A thread stops counting against its program's limit when it ends, not
+    // when the boot CPU gets round to freeing it: a program that creates and
+    // joins threads quickly would otherwise hit the limit with dead ones
+    if (p->group && __atomic_exchange_n(&p->counted_dead, 1, __ATOMIC_ACQ_REL) == 0)
+        __atomic_fetch_sub(&p->group->threads, 1, __ATOMIC_ACQ_REL);
     p->state = TASK_DEAD;
     __atomic_store_n(&dead_pending, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&plan_dirty, 1, __ATOMIC_RELEASE);
@@ -277,6 +282,18 @@ void sched_add(process_t* p) {
     plan_dirty = 1;
     spin_unlock_irqrestore(&proc_lock, fl);
     send_home(p, home);
+    // Homed on the core that is creating it (a new thread next to its
+    // creator): no IPI comes, and the creator may hold the core on a long
+    // alone-timer. Cut that to one slice so the newcomer gets a turn soon.
+    struct cpu* me = this_cpu();
+    if (home == me->index && me->index != 0 && me->current) {
+        uint64_t t = rdtsc(), want = t + SLICE_MS * tsc_ms();
+        if (!me->timer_deadline || me->timer_deadline > want) {
+            me->timer_mode = SMP_TIMER_FAST;
+            smp_timer_oneshot(want - t);
+            me->timer_deadline = want;
+        }
+    }
 }
 
 // Free the user half of a page table tree and the PML4 itself
@@ -352,13 +369,17 @@ static void reap_dead(void) {
             } else {
                 *link = p->all_next;
                 net_forget(p);          // killed while it waited for a frame
-                write_serial("[EXIT] "); write_serial(p->name);
-                write_serial(" run "); write_serial_hex(p->run_tsc);
-                write_serial(" sleep "); write_serial_hex(p->sleep_tsc);
-                write_serial("\n");
+                // Only a program's end is logged: the serial port is slow
+                // (each byte waits on the UART) and proc_lock is held here,
+                // so a line per thread held up every pthread_create
+                if (!p->group) {
+                    write_serial("[EXIT] "); write_serial(p->name);
+                    write_serial(" run "); write_serial_hex(p->run_tsc);
+                    write_serial(" sleep "); write_serial_hex(p->sleep_tsc);
+                    write_serial("\n");
+                }
                 futex_forget(p);
                 if (p->group) {         // a thread: the leader owns the rest
-                    p->group->threads--;
                     if (p->kernel_stack) kfree(p->kernel_stack);
                     kfree(p);
                     continue;
@@ -573,7 +594,10 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     struct cpu* c = this_cpu();
     uint64_t now = rdtsc();
     process_t* cur = c->current;
-    c->kicked = 0;
+    // Full barrier: `kicked` is cleared before the inbox and wake_scan are
+    // read, or a core that saw kicked still set would skip its IPI while
+    // this core missed its store (x86 lets a load pass an earlier store)
+    __atomic_exchange_n(&c->kicked, 0, __ATOMIC_SEQ_CST);
     charge(c, now);
 
     drain_inbox(c);
@@ -725,10 +749,13 @@ int sched_wait(uint32_t ms) {
 // nothing when the caller is that core (an interrupt handler there runs the
 // scheduler on its way out). Safe from any core and from interrupts.
 void sched_wake(process_t* p) {
-    __atomic_store_n(&p->wake_flag, 1, __ATOMIC_RELEASE);
+    // Both stores are full barriers: the flag must be visible before `home`
+    // is read (a core settling p reads the flag after setting home), and
+    // wake_scan before `kicked` is read
+    __atomic_store_n(&p->wake_flag, 1, __ATOMIC_SEQ_CST);
     int home = __atomic_load_n(&p->home, __ATOMIC_ACQUIRE);
     struct cpu* c = &cpus[home];
-    __atomic_store_n(&c->wake_scan, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->wake_scan, 1, __ATOMIC_SEQ_CST);
     if (c == this_cpu() || !c->online) return;
     if (home != 0) { smp_kick(home); return; }
     // Core 0 is never kicked for planning, but a wake should not wait for
@@ -815,7 +842,7 @@ void sched_quiesce_group(process_t* cur) {
     }
 }
 
-#define MAX_THREADS 64
+#define MAX_THREADS 256
 long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg) {
     process_t* cur = this_cpu()->current;
     process_t* g = proc_group(cur);
@@ -844,8 +871,8 @@ long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg) {
     r->rdi = arg;
     t->rsp = (uint64_t)r;
     uint64_t fl = spin_lock_irqsave(&proc_lock);
-    int ok = g->threads < MAX_THREADS && !g->killed;
-    if (ok) g->threads++;
+    int ok = __atomic_load_n(&g->threads, __ATOMIC_ACQUIRE) < MAX_THREADS && !g->killed;
+    if (ok) __atomic_fetch_add(&g->threads, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&proc_lock, fl);
     if (!ok) { kfree(t->kernel_stack); kfree(t); return -PX_EFULL; }
     long id = t->id;

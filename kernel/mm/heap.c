@@ -1,3 +1,20 @@
+// Kernel heap (kmalloc / kfree)
+//
+// Every block has a 32-byte header in front of it and knows its neighbour in
+// memory on both sides (boundary tags), so a free merges with the free blocks
+// next to it in constant time. Free blocks sit on segregated lists, one per
+// power of two, with a bitmap of the lists that hold anything: kmalloc looks
+// at the list for the size asked and, failing that, takes the first block of
+// the next list up that has one. Neither call walks the whole heap.
+//
+// The old allocator walked one list of every block, used or not, on each
+// kmalloc and each kfree. With a few thousand small blocks in the heap that
+// cost about 50 us per kernel stack, which made a thread take ~0.15 ms to
+// start (see RABBIT_HOP stage 13).
+//
+// On top sit per-core caches (Local Hop): blocks of a size class, freed on a
+// core, are kept there for the next kmalloc of that class on the same core,
+// with no lock. Classes run from 32 bytes to 16 KB (a kernel stack).
 #include <stdint.h>
 #include <stddef.h>
 #include "serial.h"
@@ -7,20 +24,140 @@
 
 #define KERNEL_HEAP_START 0xffff900000000000ULL
 #define KERNEL_HEAP_INITIAL_PAGES 256 // 1 MB
+#define HEAP_GROW_MIN (256 * 1024)    // grow in steps of at least this
 
 typedef struct heap_block {
-    size_t size;               // size of data portion (excluding metadata)
-    int is_free;               // status flag
-    int padding;               // alignment padding
-    struct heap_block* next;   // next block in list
-    uint64_t reserved;         // pad block struct size to 32 bytes
+    size_t size;                    // bytes after the header (a multiple of 16)
+    uint32_t is_free;
+    uint32_t magic;                 // HEAP_MAGIC: catches a kfree of a bad pointer
+    struct heap_block* prev_phys;   // the block just below in memory, NULL for the first
+    uint64_t reserved;              // header stays 32 bytes, payload 16-aligned
 } heap_block_t;
 
-static heap_block_t* heap_start = NULL;
+// A free block keeps its list links in its own payload
+typedef struct free_links {
+    heap_block_t* next;
+    heap_block_t* prev;
+} free_links_t;
+
+#define HDR          sizeof(heap_block_t)
+#define MIN_PAYLOAD  32               // room for the links and a little more
+#define HEAP_MAGIC   0x48454150u      // "HEAP"
+#define NBINS        48
+
+static heap_block_t* heap_first = NULL;
+static heap_block_t* heap_end = NULL;    // the end marker: used, size 0
+static heap_block_t* bins[NBINS];
+static uint64_t bin_map;                 // bit i: bins[i] holds a block
+static size_t heap_bytes;                // mapped so far
 spinlock_t heap_lock = SPINLOCK_INIT;
 
+static inline free_links_t* links(heap_block_t* b) {
+    return (free_links_t*)((uintptr_t)b + HDR);
+}
+static inline heap_block_t* next_phys(heap_block_t* b) {
+    return (heap_block_t*)((uintptr_t)b + HDR + b->size);
+}
+static inline int bin_of(size_t size) {        // floor(log2(size))
+    int i = 63 - __builtin_clzll(size);
+    return i < NBINS ? i : NBINS - 1;
+}
+
+static void bin_insert(heap_block_t* b) {
+    int i = bin_of(b->size);
+    free_links_t* l = links(b);
+    l->prev = NULL;
+    l->next = bins[i];
+    if (bins[i]) links(bins[i])->prev = b;
+    bins[i] = b;
+    bin_map |= 1ULL << i;
+    b->is_free = 1;
+}
+
+static void bin_remove(heap_block_t* b) {
+    int i = bin_of(b->size);
+    free_links_t* l = links(b);
+    if (l->prev) links(l->prev)->next = l->next;
+    else bins[i] = l->next;
+    if (l->next) links(l->next)->prev = l->prev;
+    if (!bins[i]) bin_map &= ~(1ULL << i);
+    b->is_free = 0;
+}
+
+// Merge b with free neighbours and put the result on its list
+static void release(heap_block_t* b) {
+    heap_block_t* n = next_phys(b);
+    if (n->is_free) {
+        bin_remove(n);
+        b->size += HDR + n->size;
+        next_phys(b)->prev_phys = b;
+    }
+    heap_block_t* p = b->prev_phys;
+    if (p && p->is_free) {
+        bin_remove(p);
+        p->size += HDR + b->size;
+        next_phys(p)->prev_phys = p;
+        b = p;
+    }
+    bin_insert(b);
+}
+
+// Cut b (already off its list) down to size; the rest goes back as free
+static void split(heap_block_t* b, size_t size) {
+    if (b->size < size + HDR + MIN_PAYLOAD) return;
+    heap_block_t* rest = (heap_block_t*)((uintptr_t)b + HDR + size);
+    rest->size = b->size - size - HDR;
+    rest->is_free = 0;
+    rest->magic = HEAP_MAGIC;
+    rest->prev_phys = b;
+    rest->reserved = 0;
+    b->size = size;
+    next_phys(rest)->prev_phys = rest;
+    release(rest);
+}
+
+static heap_block_t* find_fit(size_t size) {
+    // The list for this size may hold blocks smaller than asked: look through it
+    int i = bin_of(size);
+    for (heap_block_t* b = bins[i]; b; b = links(b)->next)
+        if (b->size >= size) return b;
+    // Any block on a higher list is big enough
+    uint64_t higher = i + 1 < 64 ? bin_map & (~0ULL << (i + 1)) : 0;
+    if (!higher) return NULL;
+    return bins[__builtin_ctzll(higher)];
+}
+
+// Map more pages after the end marker; the old marker becomes a free block
+static int grow(size_t need) {
+    size_t bytes = need + 2 * HDR;
+    if (bytes < HEAP_GROW_MIN) bytes = HEAP_GROW_MIN;
+    bytes = (bytes + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    uint64_t at = KERNEL_HEAP_START + heap_bytes;
+    for (size_t off = 0; off < bytes; off += PAGE_SIZE) {
+        void* phys = pmm_alloc_page();
+        if (!phys) {
+            write_serial("[Heap] [ERROR] Out of memory growing the kernel heap\n");
+            bytes = off;                  // keep what was mapped
+            break;
+        }
+        vmm_map_page(kernel_pml4, at + off, (uint64_t)phys, PTE_PRESENT | PTE_WRITE);
+    }
+    if (bytes < 2 * HDR + MIN_PAYLOAD) return 0;   // (a page or two stays unused)
+    heap_bytes += bytes;
+    heap_block_t* b = heap_end;           // old end marker, now a free block
+    heap_block_t* end = (heap_block_t*)(KERNEL_HEAP_START + heap_bytes - HDR);
+    b->size = (uintptr_t)end - (uintptr_t)b - HDR;
+    end->size = 0;
+    end->is_free = 0;
+    end->magic = HEAP_MAGIC;
+    end->prev_phys = b;
+    end->reserved = 0;
+    heap_end = end;
+    release(b);
+    return 1;
+}
+
 void kheap_init() {
-    // Map initial physical pages to virtual heap region
     for (uint64_t i = 0; i < KERNEL_HEAP_INITIAL_PAGES; i++) {
         void* phys = pmm_alloc_page();
         if (!phys) {
@@ -29,104 +166,54 @@ void kheap_init() {
         }
         vmm_map_page(kernel_pml4, KERNEL_HEAP_START + i * PAGE_SIZE, (uint64_t)phys, PTE_PRESENT | PTE_WRITE);
     }
-    
-    heap_start = (heap_block_t*)KERNEL_HEAP_START;
-    heap_start->size = (KERNEL_HEAP_INITIAL_PAGES * PAGE_SIZE) - sizeof(heap_block_t);
-    heap_start->is_free = 1;
-    heap_start->next = NULL;
-    
+    heap_bytes = KERNEL_HEAP_INITIAL_PAGES * PAGE_SIZE;
+    heap_first = (heap_block_t*)KERNEL_HEAP_START;
+    heap_end = (heap_block_t*)(KERNEL_HEAP_START + heap_bytes - HDR);
+    heap_first->size = (uintptr_t)heap_end - (uintptr_t)heap_first - HDR;
+    heap_first->is_free = 0;
+    heap_first->magic = HEAP_MAGIC;
+    heap_first->prev_phys = NULL;
+    heap_first->reserved = 0;
+    heap_end->size = 0;
+    heap_end->is_free = 0;
+    heap_end->magic = HEAP_MAGIC;
+    heap_end->prev_phys = heap_first;
+    heap_end->reserved = 0;
+    bin_insert(heap_first);
     write_serial("[Heap] Initialized kernel heap allocator.\n");
 }
 
 static void* kmalloc_locked(size_t size) {
     if (size == 0) return NULL;
-    
-    // Align to 16-byte boundary
-    size = (size + 15) & ~15;
-    
-    heap_block_t* curr = heap_start;
-    while (curr != NULL) {
-        if (curr->is_free && curr->size >= size) {
-            // Check if block can be split
-            if (curr->size >= size + sizeof(heap_block_t) + 16) {
-                heap_block_t* new_block = (heap_block_t*)((uintptr_t)curr + sizeof(heap_block_t) + size);
-                new_block->size = curr->size - size - sizeof(heap_block_t);
-                new_block->is_free = 1;
-                new_block->next = curr->next;
-                
-                curr->size = size;
-                curr->is_free = 0;
-                curr->next = new_block;
-            } else {
-                curr->is_free = 0;
-            }
-            return (void*)((uintptr_t)curr + sizeof(heap_block_t));
-        }
-        curr = curr->next;
+    size = (size + 15) & ~(size_t)15;
+    if (size < MIN_PAYLOAD) size = MIN_PAYLOAD;
+    heap_block_t* b = find_fit(size);
+    if (!b) {
+        if (!grow(size)) return NULL;
+        b = find_fit(size);
+        if (!b) return NULL;
     }
-    
-    write_serial("[Heap] [WARNING] Kernel heap exhausted! Growing heap...\n");
-    
-    // Calculate required memory growth
-    size_t required_space = size + sizeof(heap_block_t);
-    size_t pages_needed = (required_space + PAGE_SIZE - 1) / PAGE_SIZE;
-    
-    // Find last block in heap
-    heap_block_t* last = heap_start;
-    while (last->next != NULL) {
-        last = last->next;
-    }
-    
-    // Address for the grown heap block
-    uintptr_t grow_start_virt = (uintptr_t)last + sizeof(heap_block_t) + last->size;
-    grow_start_virt = (grow_start_virt + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    
-    for (size_t i = 0; i < pages_needed; i++) {
-        void* phys = pmm_alloc_page();
-        if (!phys) {
-            write_serial("[Heap] [ERROR] Failed to allocate physical page for heap expansion!\n");
-            return NULL;
-        }
-        vmm_map_page(kernel_pml4, grow_start_virt + i * PAGE_SIZE, (uint64_t)phys, PTE_PRESENT | PTE_WRITE);
-    }
-    
-    heap_block_t* new_block = (heap_block_t*)grow_start_virt;
-    new_block->size = (pages_needed * PAGE_SIZE) - sizeof(heap_block_t);
-    new_block->is_free = 1;
-    new_block->next = NULL;
-    
-    last->next = new_block;
-    
-    return kmalloc_locked(size);
+    bin_remove(b);
+    split(b, size);
+    return (void*)((uintptr_t)b + HDR);
 }
 
 static void kfree_locked(void* ptr) {
-    
-    heap_block_t* block = (heap_block_t*)((uintptr_t)ptr - sizeof(heap_block_t));
-    block->is_free = 1;
-    
-    // Coalesce adjacent free blocks
-    heap_block_t* curr = heap_start;
-    while (curr != NULL) {
-        while (curr->is_free && curr->next != NULL && curr->next->is_free) {
-            if ((uintptr_t)curr + sizeof(heap_block_t) + curr->size == (uintptr_t)curr->next) {
-                curr->size += sizeof(heap_block_t) + curr->next->size;
-                curr->next = curr->next->next;
-            } else {
-                break;
-            }
-        }
-        curr = curr->next;
+    heap_block_t* b = (heap_block_t*)((uintptr_t)ptr - HDR);
+    if (b->magic != HEAP_MAGIC || b->is_free) {
+        write_serial("[Heap] [ERROR] kfree of a bad or freed pointer\n");
+        return;
     }
+    release(b);
 }
 
-
-// Small blocks come from per-core caches first (Local Hop). Requests up
-// to 2048 bytes are rounded up to a size class; a freed block of exactly a
-// class size goes back to the freeing core's cache, up to SMP_HEAP_KEEP per
-// class, and stays marked used in the shared list. Everything else, and
-// every miss, goes through heap_lock as before.
-static const uint32_t class_size[SMP_HEAP_CLASSES] = { 32, 64, 128, 256, 512, 1024, 2048 };
+// Size classes: a request up to 16 KB is rounded up to one, and a freed
+// block of exactly a class size goes back to the freeing core's cache (up to
+// a limit per class) instead of the shared heap.
+static const uint32_t class_size[SMP_HEAP_CLASSES] =
+    { 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384 };
+static const uint16_t class_keep[SMP_HEAP_CLASSES] =
+    { 32, 32, 32, 32, 32, 32, 32, 16, 8, 8 };
 
 static int size_class(size_t size) {
     for (int i = 0; i < SMP_HEAP_CLASSES; i++) if (size <= class_size[i]) return i;
@@ -168,13 +255,13 @@ void* kmalloc(size_t size) {
 
 void kfree(void* ptr) {
     if (!ptr) return;
-    heap_block_t* block = (heap_block_t*)((uintptr_t)ptr - sizeof(heap_block_t));
+    heap_block_t* block = (heap_block_t*)((uintptr_t)ptr - HDR);
     if (smp_percpu_ready) {
         int cls = size_class(block->size);
         if (cls >= 0 && class_size[cls] == block->size) {
             uint64_t fl = heap_irq_off();
             struct cpu* c = this_cpu();
-            if (c->heap_cache_n[cls] < SMP_HEAP_KEEP) {
+            if (c->heap_cache_n[cls] < class_keep[cls]) {
                 *(void**)ptr = c->heap_cache[cls];
                 c->heap_cache[cls] = ptr;
                 c->heap_cache_n[cls]++;
