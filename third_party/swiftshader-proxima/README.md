@@ -63,3 +63,9 @@ make                                       # then builds vkdemo.elf and puts it 
   keeps them in registers. Phis that only feed each other are removed. 1M-element dispatch on a
   real CPU, one thread: 2.6-2.9 to 2.2-2.5 ms. Under QEMU on Proxima: 60 to 46 ms on one core,
   34 to 24 ms on four. Shader compile is 10-20% slower on a real CPU.
+- `0005-reactor-constants-once.patch`: each vector constant is loaded once per function, in the
+  entry block, and reused (the shader loop used to reload the same constant with movabs + movups
+  for every use). While a function is built, x+0, x|0, x^0, x-0, shifts by or of 0, integer
+  multiplies by 0 or 1, x&x and lane reads of a constant vector fold away. 1M-element dispatch on
+  a real CPU, one thread: 1.73 to 1.33 ms. Under QEMU on Proxima: 39.7 to 16.2 ms on one core,
+  14.9 to 6.8 ms on four.

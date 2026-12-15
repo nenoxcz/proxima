@@ -1,0 +1,281 @@
+diff --git a/src/Reactor/SubzeroReactor.cpp b/src/Reactor/SubzeroReactor.cpp
+index c0c6b1d..24e94e6 100644
+--- a/src/Reactor/SubzeroReactor.cpp
++++ b/src/Reactor/SubzeroReactor.cpp
+@@ -211,6 +211,41 @@ Ice::GlobalContext *context = nullptr;
+ Ice::Cfg *function = nullptr;
+ Ice::CfgNode *entryBlock = nullptr;
+ Ice::CfgNode *basicBlockTop = nullptr;
++
++// Proxima: each vector constant is loaded once per function, in the entry block, and the
++// variable is reused (the shader loop used to do a movabs + movups for every use). Values
++// known to be constant are remembered so that x+0, x|0, x^0, x<<0 and lane reads of a
++// constant vector fold away while the function is built.
++struct ConstantVectorKey
++{
++	Ice::Type type;
++	std::array<uint8_t, 16> bytes;
++	bool operator<(const ConstantVectorKey &o) const
++	{
++		return type != o.type ? type < o.type : bytes < o.bytes;
++	}
++};
++std::map<ConstantVectorKey, Ice::Variable *> constantVectors;
++std::map<const Ice::Operand *, ConstantVectorKey> constantVectorValues;
++
++void resetConstantVectors()
++{
++	constantVectors.clear();
++	constantVectorValues.clear();
++}
++
++bool isZeroConstant(const Ice::Operand *v)
++{
++	if(auto *c = llvm::dyn_cast<Ice::ConstantInteger32>(v)) return c->getValue() == 0;
++	if(auto *c = llvm::dyn_cast<Ice::ConstantInteger64>(v)) return c->getValue() == 0;
++	auto it = constantVectorValues.find(v);
++	if(it == constantVectorValues.end()) return false;
++	for(uint8_t b : it->second.bytes)
++	{
++		if(b != 0) return false;
++	}
++	return true;
++}
+ Ice::CfgNode *basicBlock = nullptr;
+ Ice::CfgLocalAllocatorScope *allocator = nullptr;
+ rr::ELFMemoryStreamer *routine = nullptr;
+@@ -967,6 +1002,7 @@ Nucleus::~Nucleus()
+ 	::entryBlock = nullptr;
+ 	::basicBlock = nullptr;
+ 	::basicBlockTop = nullptr;
++	resetConstantVectors();
+ 
+ 	::codegenMutex.unlock();
+ }
+@@ -1130,6 +1166,7 @@ void Nucleus::createFunction(Type *returnType, const std::vector<Type *> &paramT
+ 	// TODO: Get rid of this as a global, and create scoped allocs in every Nucleus function instead.
+ 	::allocator = new Ice::CfgLocalAllocatorScope(::function);
+ 
++	resetConstantVectors();
+ 	::entryBlock = ::function->getEntryNode();
+ 	::basicBlock = ::function->makeNode();
+ 	::basicBlockTop = ::basicBlock;
+@@ -1205,6 +1242,42 @@ static Value *createArithmetic(Ice::InstArithmetic::OpKind op, Value *lhs, Value
+ {
+ 	ASSERT(lhs->getType() == rhs->getType() || llvm::isa<Ice::Constant>(rhs));
+ 
++	switch(op)
++	{
++	case Ice::InstArithmetic::Add:
++	case Ice::InstArithmetic::Or:
++	case Ice::InstArithmetic::Xor:
++		if(isZeroConstant(V(rhs))) return lhs;
++		if(isZeroConstant(V(lhs)) && lhs->getType() == rhs->getType()) return rhs;
++		break;
++	case Ice::InstArithmetic::Sub:
++		if(isZeroConstant(V(rhs))) return lhs;
++		break;
++	case Ice::InstArithmetic::Shl:
++	case Ice::InstArithmetic::Lshr:
++	case Ice::InstArithmetic::Ashr:
++		if(isZeroConstant(V(rhs)) || isZeroConstant(V(lhs))) return lhs;
++		break;
++	case Ice::InstArithmetic::Mul:
++		// Scalar integers only: x*0 = 0, x*1 = x
++		if(auto *c = llvm::dyn_cast<Ice::ConstantInteger32>(V(rhs)))
++		{
++			if(c->getValue() == 0) return rhs;
++			if(c->getValue() == 1) return lhs;
++		}
++		if(auto *c = llvm::dyn_cast<Ice::ConstantInteger32>(V(lhs)))
++		{
++			if(c->getValue() == 0) return lhs;
++			if(c->getValue() == 1) return rhs;
++		}
++		break;
++	case Ice::InstArithmetic::And:
++		if(lhs == rhs) return lhs;
++		break;
++	default:
++		break;
++	}
++
+ 	bool swapOperands = llvm::isa<Ice::Constant>(lhs) && isCommutative(op);
+ 
+ 	Ice::Variable *result = ::function->makeVariable(lhs->getType());
+@@ -1875,6 +1948,24 @@ Value *Nucleus::createFCmpUNE(Value *lhs, Value *rhs)
+ Value *Nucleus::createExtractElement(Value *vector, Type *type, int index)
+ {
+ 	RR_DEBUG_INFO_UPDATE_LOC();
++	auto known = constantVectorValues.find(V(vector));
++	if(known != constantVectorValues.end() && index >= 0 && index < 4 &&
++	   (known->second.type == Ice::IceType_v4i32 || known->second.type == Ice::IceType_v4f32))
++	{
++		const uint8_t *lane = known->second.bytes.data() + 4 * index;
++		if(T(type) == Ice::IceType_i32)
++		{
++			int32_t v;
++			memcpy(&v, lane, 4);
++			return V(::context->getConstantInt32(v));
++		}
++		if(T(type) == Ice::IceType_f32)
++		{
++			float v;
++			memcpy(&v, lane, 4);
++			return V(::context->getConstantFloat(v));
++		}
++	}
+ 	auto result = ::function->makeVariable(T(type));
+ 	auto extract = Ice::InstExtractElement::create(::function, result, V(vector), ::context->getConstantInt32(index));
+ 	::basicBlock->appendInst(extract);
+@@ -2078,18 +2169,36 @@ static Ice::Constant *IceConstantData(const void *data, size_t size, size_t alig
+ 	return sz::getConstantPointer(::context, ::routine->addConstantData(data, size, alignment));
+ }
+ 
++// Proxima: one constant data block and one entry-block load per distinct vector constant
++// and type in the function being built
++static Value *constantVector(const void *data, Ice::Type type)
++{
++	ConstantVectorKey key = {};
++	key.type = type;
++	memcpy(key.bytes.data(), data, 16);
++	auto it = constantVectors.find(key);
++	if(it != constantVectors.end()) return V(it->second);
++
++	Ice::Constant *ptr = IceConstantData(data, 16, 16);
++	Ice::Variable *result = sz::createLoad(::function, ::entryBlock ? ::entryBlock : ::basicBlock, ptr, type, 16);
++	if(::entryBlock)
++	{
++		constantVectors[key] = result;
++		constantVectorValues[result] = key;
++	}
++	return V(result);
++}
++
+ Value *Nucleus::createConstantVector(std::vector<int64_t> constants, Type *type)
+ {
+ 	RR_DEBUG_INFO_UPDATE_LOC();
+ 	const int vectorSize = 16;
+ 	ASSERT(Ice::typeWidthInBytes(T(type)) == vectorSize);
+-	const int alignment = vectorSize;
+ 
+ 	const auto &i = constants;
+ 	const size_t s = constants.size();
+ 
+ 	// TODO(b/148082873): Fix global variable constants when generating multiple functions
+-	Ice::Constant *ptr = nullptr;
+ 
+ 	switch((int)reinterpret_cast<intptr_t>(type))
+ 	{
+@@ -2098,7 +2207,7 @@ Value *Nucleus::createConstantVector(std::vector<int64_t> constants, Type *type)
+ 		{
+ 			const int initializer[4] = { (int)i[0 % s], (int)i[1 % s], (int)i[2 % s], (int)i[3 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	case Ice::IceType_v8i16:
+@@ -2106,7 +2215,7 @@ Value *Nucleus::createConstantVector(std::vector<int64_t> constants, Type *type)
+ 		{
+ 			const short initializer[8] = { (short)i[0 % s], (short)i[1 % s], (short)i[2 % s], (short)i[3 % s], (short)i[4 % s], (short)i[5 % s], (short)i[6 % s], (short)i[7 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	case Ice::IceType_v16i8:
+@@ -2115,45 +2224,42 @@ Value *Nucleus::createConstantVector(std::vector<int64_t> constants, Type *type)
+ 			const char initializer[16] = { (char)i[0 % s], (char)i[1 % s], (char)i[2 % s], (char)i[3 % s], (char)i[4 % s], (char)i[5 % s], (char)i[6 % s], (char)i[7 % s],
+ 				                           (char)i[8 % s], (char)i[9 % s], (char)i[10 % s], (char)i[11 % s], (char)i[12 % s], (char)i[13 % s], (char)i[14 % s], (char)i[15 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	case Type_v2i32:
+ 		{
+ 			const int initializer[4] = { (int)i[0 % s], (int)i[1 % s], (int)i[0 % s], (int)i[1 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	case Type_v4i16:
+ 		{
+ 			const short initializer[8] = { (short)i[0 % s], (short)i[1 % s], (short)i[2 % s], (short)i[3 % s], (short)i[0 % s], (short)i[1 % s], (short)i[2 % s], (short)i[3 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	case Type_v8i8:
+ 		{
+ 			const char initializer[16] = { (char)i[0 % s], (char)i[1 % s], (char)i[2 % s], (char)i[3 % s], (char)i[4 % s], (char)i[5 % s], (char)i[6 % s], (char)i[7 % s], (char)i[0 % s], (char)i[1 % s], (char)i[2 % s], (char)i[3 % s], (char)i[4 % s], (char)i[5 % s], (char)i[6 % s], (char)i[7 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	case Type_v4i8:
+ 		{
+ 			const char initializer[16] = { (char)i[0 % s], (char)i[1 % s], (char)i[2 % s], (char)i[3 % s], (char)i[0 % s], (char)i[1 % s], (char)i[2 % s], (char)i[3 % s], (char)i[0 % s], (char)i[1 % s], (char)i[2 % s], (char)i[3 % s], (char)i[0 % s], (char)i[1 % s], (char)i[2 % s], (char)i[3 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	default:
+ 		UNREACHABLE("Unknown constant vector type: %d", (int)reinterpret_cast<intptr_t>(type));
+ 	}
+ 
+-	ASSERT(ptr);
+-
+-	Ice::Variable *result = sz::createLoad(::function, ::basicBlock, ptr, T(type), alignment);
+-	return V(result);
++	return nullptr;
+ }
+ 
+ Value *Nucleus::createConstantVector(std::vector<double> constants, Type *type)
+@@ -2161,13 +2267,11 @@ Value *Nucleus::createConstantVector(std::vector<double> constants, Type *type)
+ 	RR_DEBUG_INFO_UPDATE_LOC();
+ 	const int vectorSize = 16;
+ 	ASSERT(Ice::typeWidthInBytes(T(type)) == vectorSize);
+-	const int alignment = vectorSize;
+ 
+ 	const auto &f = constants;
+ 	const size_t s = constants.size();
+ 
+ 	// TODO(b/148082873): Fix global variable constants when generating multiple functions
+-	Ice::Constant *ptr = nullptr;
+ 
+ 	switch((int)reinterpret_cast<intptr_t>(type))
+ 	{
+@@ -2175,24 +2279,21 @@ Value *Nucleus::createConstantVector(std::vector<double> constants, Type *type)
+ 		{
+ 			const float initializer[4] = { (float)f[0 % s], (float)f[1 % s], (float)f[2 % s], (float)f[3 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	case Type_v2f32:
+ 		{
+ 			const float initializer[4] = { (float)f[0 % s], (float)f[1 % s], (float)f[0 % s], (float)f[1 % s] };
+ 			static_assert(sizeof(initializer) == vectorSize);
+-			ptr = IceConstantData(initializer, vectorSize, alignment);
++			return constantVector(initializer, T(type));
+ 		}
+ 		break;
+ 	default:
+ 		UNREACHABLE("Unknown constant vector type: %d", (int)reinterpret_cast<intptr_t>(type));
+ 	}
+ 
+-	ASSERT(ptr);
+-
+-	Ice::Variable *result = sz::createLoad(::function, ::basicBlock, ptr, T(type), alignment);
+-	return V(result);
++	return nullptr;
+ }
+ 
+ Value *Nucleus::createConstantString(const char *v)
