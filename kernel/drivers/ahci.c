@@ -213,9 +213,9 @@ static uint32_t slot_busy;
 
 // Disk Hop: completion interrupts. The port raises one when a command ends
 // (or fails). A big file read for a program (the file cache filling for
-// read or map_file) sleeps on its slot instead of spinning, so the core runs
-// read or map_file) sleeps on its slot instead of spinning when another program
-// wants this core, so the core runs that one meanwhile; the handler (core 0) wakes it. Each sleep is
+// read or map_file) sleeps on its slot instead of spinning when another
+// program wants this core, so the core runs that one meanwhile; the handler
+// (core 0) wakes it. Each sleep is
 // capped at DISK_WAIT_CAP_MS, so a lost interrupt costs a short delay, never
 // a hang. Everything else (sector cache fills, writes under the file system
 // lock, the kernel's own reads) still polls, because something may spin on
