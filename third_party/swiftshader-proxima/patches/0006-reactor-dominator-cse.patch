@@ -1,0 +1,316 @@
+--- a/src/Reactor/Optimizer.cpp
++++ b/src/Reactor/Optimizer.cpp
+@@ -18,6 +18,7 @@
+ #include "src/IceCfgNode.h"
+ 
+ #include <algorithm>
++#include <map>
+ #include <unordered_set>
+ #include <unordered_map>
+ #include <vector>
+@@ -43,6 +44,7 @@
+ 	void performScalarReplacementOfAggregates();
+ 	void optimizeSingleBasicBlockLoadsStores();
+ 	void promoteAllocasToRegisters();
++	void eliminateCommonSubexpressions();
+ 
+ 	void replace(Ice::Inst *instruction, Ice::Operand *newValue);
+ 	void deleteInstruction(Ice::Inst *instruction);
+@@ -123,6 +125,11 @@
+ 	// values set in one branch and read after it) in registers, with phis.
+ 	promoteAllocasToRegisters();
+ 
++	// Proxima: compute each pure value once where an earlier copy dominates
++	// (the run-time sequential-offset check of a buffer load and of the
++	// following store to the same element, repeated lane extracts, ...).
++	eliminateCommonSubexpressions();
++
+ 	for(auto operand : operandsWithUses)
+ 	{
+ 		// Deletes the Uses instance on the operand
+@@ -921,6 +928,285 @@
+ 	eliminateDeadCode();
+ }
+ 
++// Proxima: dominator-scoped common subexpression elimination. Reactor emits a
++// fresh Ice variable for every instruction, and after promoteAllocasToRegisters()
++// every variable has one definition, so an instruction with no side effects
++// whose operands and opcode equal those of an instruction in a dominating
++// position computes the same value and can be replaced by it.
++void Optimizer::eliminateCommonSubexpressions()
++{
++	auto &nodes = function->getNodes();
++	const Ice::SizeT numNodes = nodes.size();
++	Ice::CfgNode *entry = function->getEntryNode();
++	if(!entry || numNodes == 0)
++	{
++		return;
++	}
++
++	// Definition counts: only single-definition variables take part.
++	std::unordered_map<const Ice::Variable *, int> defs;
++	for(Ice::CfgNode *node : nodes)
++	{
++		for(Ice::Inst &inst : node->getPhis())
++		{
++			if(!inst.isDeleted() && inst.getDest()) defs[inst.getDest()]++;
++		}
++		for(Ice::Inst &inst : node->getInsts())
++		{
++			if(!inst.isDeleted() && inst.getDest()) defs[inst.getDest()]++;
++		}
++	}
++
++	// Successors from each block's terminator, predecessors, reverse post-order.
++	std::vector<std::vector<Ice::CfgNode *>> preds(numNodes), succs(numNodes);
++	for(Ice::CfgNode *node : nodes)
++	{
++		Ice::Inst *term = nullptr;
++		for(Ice::Inst &inst : Ice::reverse_range(node->getInsts()))
++		{
++			if(!inst.isDeleted())
++			{
++				term = &inst;
++				break;
++			}
++		}
++		if(!term)
++		{
++			continue;
++		}
++		for(Ice::CfgNode *succ : term->getTerminatorEdges())
++		{
++			auto &s = succs[node->getIndex()];
++			if(std::find(s.begin(), s.end(), succ) == s.end())
++			{
++				s.push_back(succ);
++				preds[succ->getIndex()].push_back(node);
++			}
++		}
++	}
++
++	std::vector<Ice::CfgNode *> rpo;
++	std::vector<int> order(numNodes, -1);
++	{
++		std::vector<char> seen(numNodes, 0);
++		std::vector<std::pair<Ice::CfgNode *, size_t>> stack;
++		stack.push_back({ entry, 0 });
++		seen[entry->getIndex()] = 1;
++		while(!stack.empty())
++		{
++			auto &top = stack.back();
++			auto &s = succs[top.first->getIndex()];
++			if(top.second < s.size())
++			{
++				Ice::CfgNode *next = s[top.second++];
++				if(!seen[next->getIndex()])
++				{
++					seen[next->getIndex()] = 1;
++					stack.push_back({ next, 0 });
++				}
++			}
++			else
++			{
++				rpo.push_back(top.first);
++				stack.pop_back();
++			}
++		}
++		std::reverse(rpo.begin(), rpo.end());
++		for(size_t i = 0; i < rpo.size(); i++)
++		{
++			order[rpo[i]->getIndex()] = (int)i;
++		}
++	}
++
++	// Immediate dominators (Cooper, Harvey and Kennedy), as RPO numbers.
++	std::vector<int> idom(rpo.size(), -1);
++	idom[0] = 0;
++	bool changed = true;
++	while(changed)
++	{
++		changed = false;
++		for(size_t i = 1; i < rpo.size(); i++)
++		{
++			int newIdom = -1;
++			for(Ice::CfgNode *p : preds[rpo[i]->getIndex()])
++			{
++				int pi = order[p->getIndex()];
++				if(pi < 0 || idom[pi] < 0)
++				{
++					continue;  // Unreachable or not yet processed.
++				}
++				if(newIdom < 0)
++				{
++					newIdom = pi;
++					continue;
++				}
++				int a = pi, b = newIdom;
++				while(a != b)
++				{
++					while(a > b) a = idom[a];
++					while(b > a) b = idom[b];
++				}
++				newIdom = a;
++			}
++			if(newIdom >= 0 && idom[i] != newIdom)
++			{
++				idom[i] = newIdom;
++				changed = true;
++			}
++		}
++	}
++
++	std::vector<std::vector<int>> children(rpo.size());
++	for(size_t i = 1; i < rpo.size(); i++)
++	{
++		if(idom[i] >= 0) children[idom[i]].push_back((int)i);
++	}
++
++	auto singleDef = [&](const Ice::Operand *op) {
++		auto *var = llvm::dyn_cast<Ice::Variable>(op);
++		if(!var) return llvm::isa<Ice::Constant>(op);
++		auto it = defs.find(var);
++		return it != defs.end() && it->second == 1;
++	};
++
++	auto pureIntrinsic = [](Ice::Intrinsics::IntrinsicID id) {
++		switch(id)
++		{
++		case Ice::Intrinsics::SignMask:
++		case Ice::Intrinsics::MultiplyHighSigned:
++		case Ice::Intrinsics::MultiplyHighUnsigned:
++		case Ice::Intrinsics::MultiplyAddPairs:
++		case Ice::Intrinsics::VectorPackSigned:
++		case Ice::Intrinsics::VectorPackUnsigned:
++		case Ice::Intrinsics::AddSaturateSigned:
++		case Ice::Intrinsics::AddSaturateUnsigned:
++		case Ice::Intrinsics::SubtractSaturateSigned:
++		case Ice::Intrinsics::SubtractSaturateUnsigned:
++			return true;
++		default:
++			return false;
++		}
++	};
++
++	// The key of a pure instruction, or an empty key if it does not qualify.
++	auto keyOf = [&](Ice::Inst &inst, std::vector<uintptr_t> &key) {
++		key.clear();
++		Ice::Variable *dest = inst.getDest();
++		if(!dest || !singleDef(dest))
++		{
++			return false;
++		}
++		uintptr_t sub = 0;
++		if(auto *a = llvm::dyn_cast<Ice::InstArithmetic>(&inst))
++		{
++			sub = a->getOp();
++		}
++		else if(auto *c = llvm::dyn_cast<Ice::InstCast>(&inst))
++		{
++			sub = c->getCastKind();
++		}
++		else if(auto *c = llvm::dyn_cast<Ice::InstIcmp>(&inst))
++		{
++			sub = c->getCondition();
++		}
++		else if(auto *c = llvm::dyn_cast<Ice::InstFcmp>(&inst))
++		{
++			sub = c->getCondition();
++		}
++		else if(llvm::isa<Ice::InstExtractElement>(&inst) || llvm::isa<Ice::InstInsertElement>(&inst) ||
++		        llvm::isa<Ice::InstSelect>(&inst) || llvm::isa<Ice::InstShuffleVector>(&inst))
++		{
++			sub = 0;
++		}
++		else if(auto *c = llvm::dyn_cast<Ice::InstIntrinsic>(&inst))
++		{
++			if(!pureIntrinsic(c->getIntrinsicID())) return false;
++			sub = c->getIntrinsicID();
++		}
++		else
++		{
++			return false;
++		}
++		key.push_back(inst.getKind());
++		key.push_back(sub);
++		key.push_back(dest->getType());
++		for(Ice::SizeT i = 0; i < inst.getSrcSize(); i++)
++		{
++			Ice::Operand *src = inst.getSrc(i);
++			if(!singleDef(src) || llvm::isa<Ice::ConstantUndef>(src))
++			{
++				key.clear();
++				return false;
++			}
++			key.push_back(reinterpret_cast<uintptr_t>(src));
++		}
++		if(auto *sv = llvm::dyn_cast<Ice::InstShuffleVector>(&inst))
++		{
++			for(Ice::SizeT i = 0; i < sv->getNumIndexes(); i++)
++			{
++				key.push_back((uintptr_t)(uint32_t)sv->getIndexValue(i));
++			}
++		}
++		return true;
++	};
++
++	std::map<std::vector<uintptr_t>, Ice::Variable *> available;
++	std::vector<std::vector<uintptr_t>> added;
++	std::vector<uintptr_t> key;
++
++	// Depth-first walk of the dominator tree, undoing each block's entries
++	// when leaving it.
++	std::vector<std::pair<int, size_t>> stack;  // (block, next child)
++	std::vector<size_t> mark;
++	auto enter = [&](int b) {
++		mark.push_back(added.size());
++		for(Ice::Inst &inst : rpo[b]->getInsts())
++		{
++			if(inst.isDeleted() || !keyOf(inst, key))
++			{
++				continue;
++			}
++			auto it = available.find(key);
++			if(it != available.end() && it->second->getType() == inst.getDest()->getType())
++			{
++				replace(&inst, it->second);
++			}
++			else if(it == available.end())
++			{
++				available.emplace(key, inst.getDest());
++				added.push_back(key);
++			}
++		}
++	};
++	auto leave = [&]() {
++		size_t m = mark.back();
++		mark.pop_back();
++		while(added.size() > m)
++		{
++			available.erase(added.back());
++			added.pop_back();
++		}
++	};
++
++	enter(0);
++	stack.push_back({ 0, 0 });
++	while(!stack.empty())
++	{
++		auto &top = stack.back();
++		if(top.second < children[top.first].size())
++		{
++			int child = children[top.first][top.second++];
++			enter(child);
++			stack.push_back({ child, 0 });
++		}
++		else
++		{
++			leave();
++			stack.pop_back();
++		}
++	}
++}
++
+ void Optimizer::analyzeUses(Ice::Cfg *function)
+ {
+ 	for(Ice::CfgNode *basicBlock : function->getNodes())

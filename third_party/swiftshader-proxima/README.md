@@ -69,3 +69,10 @@ make                                       # then builds vkdemo.elf and puts it 
   multiplies by 0 or 1, x&x and lane reads of a constant vector fold away. 1M-element dispatch on
   a real CPU, one thread: 1.73 to 1.33 ms. Under QEMU on Proxima: 39.7 to 16.2 ms on one core,
   14.9 to 6.8 ms on four.
+- `0006-reactor-dominator-cse.patch`: Reactor's optimizer computes each pure value (arithmetic,
+  compares, casts, lane extracts and inserts, shuffles, selects, SignMask and other side-effect-free
+  intrinsics) once where an identical earlier copy dominates it, walking the dominator tree. The
+  run-time sequential-offset check of a buffer store now reuses the check of the load of the same
+  element before it, and repeated lane extracts go away. Only single-definition variables take part.
+  1M-element dispatch on a real CPU, one thread, same session: 1.68-1.77 to 1.18-1.48 ms. Under QEMU
+  on Proxima: 15.7-16.0 to 14.8-15.2 ms on one core.
