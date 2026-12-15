@@ -20,6 +20,10 @@ int main(void) {
     CHECK(hailmary_sample(100, 500) == 0);
     CHECK(hailmary_smooth(100, 10) == 55);
     CHECK(hailmary_smooth(0, 200) == 50);
+    CHECK(hailmary_rise(50, 100) == 100);   // got busy: believed at once
+    CHECK(hailmary_rise(50, 200) == 100);
+    CHECK(hailmary_rise(100, 10) == 55);    // napping: halfway down
+    CHECK(hailmary_rise(60, 60) == 60);
 
     // No tasks: new programs may go anywhere
     { hm_state_t st = {0, 0, 0}; CHECK(hailmary_plan(pool3, NULL, 0, &st) == 0); CHECK(st.spawn_mask == pool3); }

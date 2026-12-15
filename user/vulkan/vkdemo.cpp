@@ -186,6 +186,8 @@ static int compute_test() {
         if (d < again) again = d;
 #ifdef VKDEMO_PROFILE
         if (k < 12) printf("VKDEMO run %d: %llu us\n", k, (unsigned long long)(d / 1000));
+        static uint64_t acc; acc += d;
+        if (k % 100 == 99) { printf("VKDEMO runs %d-%d: %llu us each\n", k - 99, k, (unsigned long long)(acc / 100000)); acc = 0; }
 #endif
     }
     memcpy(v, keep, N * sizeof(float));

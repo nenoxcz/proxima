@@ -49,10 +49,12 @@ static hm_state_t hm_state = { 0, 0, 1 };  // core 0 is handed out last
 static volatile int plan_dirty = 0;     // a program started or ended
 static volatile int dead_pending = 0;   // programs waiting to be freed
 static uint64_t last_plan_tsc = 0;
+static uint64_t last_crowd_tsc = 0;
 static uint32_t home_count[SMP_MAX_CPUS]; // shared programs homed on each core (planner)
 
 #define PLAN_PERIOD_MS 1000
 #define MIN_WINDOW_MS  250
+#define CROWD_MS       250    // a quick plan when work queues next to an idle core, at most this often
 #define SLICE_MS       10
 #define ALONE_MS       250
 
@@ -463,7 +465,7 @@ static void replan(uint64_t now) {
             uint64_t dr = run > p->pl_run_mark ? run - p->pl_run_mark : 0;
             uint64_t ds = slept > p->pl_sleep_mark ? slept - p->pl_sleep_mark : 0;
             if (ds > alive) ds = alive;
-            p->demand = hailmary_smooth(p->demand, hailmary_sample(alive / per_ms, ds / per_ms));
+            p->demand = hailmary_rise(p->demand, hailmary_sample(alive / per_ms, ds / per_ms));
             uint64_t used = dr * 100 / alive;
             p->usage = hailmary_smooth(p->usage, used > 100 ? 100 : (uint32_t)used);
             p->pl_win_start = now;
@@ -596,6 +598,30 @@ void sched_fpu_trap(void) {
     }
 }
 
+// Work waits on one core while another core of the pool has nothing at all
+// (a thread pool that just started, its threads all on the shared core and
+// the core of a thread that went to sleep left empty). The periodic plan
+// would see it within a second or two; this asks for a plan at the next
+// measuring window instead. Lock-free peeks at other cores: a stale answer
+// only moves the plan by one window.
+static int crowded(uint64_t now) {
+    if (now - last_crowd_tsc < CROWD_MS * tsc_ms()) return 0;
+    uint64_t pool = program_pool();
+    int waiting = 0, idle = 0;
+    for (int i = 0; i < cpu_count && i < 64; i++) {
+        if (!((pool >> i) & 1)) continue;
+        struct cpu* c = &cpus[i];
+        int busy = __atomic_load_n(&c->current_pid, __ATOMIC_RELAXED) != 0;
+        int queued = __atomic_load_n(&c->rq_head, __ATOMIC_RELAXED) != NULL ||
+                     __atomic_load_n(&c->inbox, __ATOMIC_RELAXED) != NULL;
+        if (busy && queued) waiting = 1;
+        if (!busy && !queued) idle = 1;
+    }
+    if (!waiting || !idle) return 0;
+    last_crowd_tsc = now;
+    return 1;
+}
+
 uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     (void)tick_ms;
     struct cpu* c = this_cpu();
@@ -611,12 +637,15 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     if (c->scan) { c->scan = 0; rescan(c); }
 
     // The boot CPU keeps the books: frees ended programs and replans
-    if (c->index == 0 && (plan_dirty || dead_pending ||
-                          now - last_plan_tsc >= PLAN_PERIOD_MS * tsc_ms())) {
-        spin_lock(&proc_lock);
-        if (dead_pending) reap_dead();
-        if (plan_dirty || now - last_plan_tsc >= PLAN_PERIOD_MS * tsc_ms()) replan(now);
-        spin_unlock(&proc_lock);
+    if (c->index == 0) {
+        int quick = crowded(now);
+        if (quick || plan_dirty || dead_pending ||
+            now - last_plan_tsc >= PLAN_PERIOD_MS * tsc_ms()) {
+            spin_lock(&proc_lock);
+            if (dead_pending) reap_dead();
+            if (quick || plan_dirty || now - last_plan_tsc >= PLAN_PERIOD_MS * tsc_ms()) replan(now);
+            spin_unlock(&proc_lock);
+        }
     }
 
     if (cur) {

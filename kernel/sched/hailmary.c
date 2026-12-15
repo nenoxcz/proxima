@@ -7,6 +7,11 @@ uint32_t hailmary_smooth(uint32_t old_demand, uint32_t sample) {
     return (old_demand + sample + 1) / 2;
 }
 
+uint32_t hailmary_rise(uint32_t old_demand, uint32_t sample) {
+    if (sample > 100) sample = 100;
+    return sample > old_demand ? sample : hailmary_smooth(old_demand, sample);
+}
+
 uint32_t hailmary_sample(uint64_t alive_ms, uint64_t slept_ms) {
     if (alive_ms == 0) return 0;
     if (slept_ms > alive_ms) slept_ms = alive_ms;

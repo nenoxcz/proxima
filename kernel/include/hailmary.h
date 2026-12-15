@@ -37,6 +37,11 @@ typedef struct {
 // Smooth a new sample into the running demand (half old, half new)
 uint32_t hailmary_smooth(uint32_t old_demand, uint32_t sample);
 
+// Fast up, slow down: a sample above the running demand is taken in full
+// (a thread that just got busy is believed at once and gets a core within
+// one window), a lower one is smoothed (so a short nap doesn't cost it)
+uint32_t hailmary_rise(uint32_t old_demand, uint32_t sample);
+
 // Demand in % from one measuring window: time alive and time spent asleep
 uint32_t hailmary_sample(uint64_t alive_ms, uint64_t slept_ms);
 
