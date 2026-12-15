@@ -94,6 +94,7 @@ void blit_rect(int x, int y, int w, int h) {
         }
         if (copy_pixels > 0) {
             memcpy(&phys_lfb[py * pitch_pixels + px], &backbuffer[py * pitch_pixels + px], copy_pixels * 4);
+            if (fb_shadow) memcpy(&fb_shadow[py * pitch_pixels + px], &backbuffer[py * pitch_pixels + px], copy_pixels * 4);
         }
     }
 }

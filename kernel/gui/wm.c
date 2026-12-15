@@ -84,27 +84,150 @@ void draw_dock() {
 void draw_window_recursive(struct window* win) {
     if (!win) return;
     draw_window_recursive(win->next);
+    fb_clip(win->x, win->y, win->width, win->height);
     draw_window(win, (win == window_list));
+    fb_clip_none();
+}
+
+// The desktop gradient never changes, so it is drawn once into bg_cache.
+// fb_shadow holds what the screen shows now; a compose writes to the screen
+// only the part of each row that changed (screen memory is slow to write).
+static uint32_t* bg_cache;
+uint32_t* fb_shadow;
+static int shadow_valid;
+
+static void fill_background(uint32_t* dst) {
+    uint32_t w = fb_w, h = fb_h, wh = fb_w + fb_h;
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t g = 0x18 + (y * 0x10) / h;
+        uint32_t* row = dst + (size_t)y * fb_stride;
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t r = 0x11 + (x * 0x15) / w;
+            uint32_t b = 0x33 + ((x + y) * 0x20) / wh;
+            row[x] = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+        }
+    }
+}
+
+struct rect { int x, y, w, h; };
+#define MAX_RECTS 16
+static struct rect prev_rects[MAX_RECTS];
+static int prev_count = -1;   // -1: nothing drawn yet, redo the whole screen
+
+// Clip r to the screen; 0 when nothing is left
+static int clip_rect(struct rect* r) {
+    int64_t x0 = r->x, y0 = r->y, x1 = (int64_t)r->x + r->w, y1 = (int64_t)r->y + r->h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)fb_w) x1 = fb_w;
+    if (y1 > (int64_t)fb_h) y1 = fb_h;
+    if (x0 >= x1 || y0 >= y1) return 0;
+    r->x = x0; r->y = y0; r->w = x1 - x0; r->h = y1 - y0;
+    return 1;
+}
+
+// Send rows [y0, y1) x [x0, x1) of the back buffer to the screen, only the
+// part of each row that differs from what the screen shows
+static void present_rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    uint32_t* screen = (uint32_t*)fb->address;
+    for (uint32_t y = y0; y < y1; y++) {
+        size_t off = (size_t)y * fb_stride;
+        const uint32_t* a = backbuffer + off;
+        const uint32_t* b = fb_shadow + off;
+        uint32_t s = x0;
+        if ((s & 1) && s < x1 && a[s] == b[s]) s++;
+        if (!(s & 1))   // rows start 8-byte aligned (pitch is a multiple of 8)
+            while (s + 2 <= x1 && *(const uint64_t*)(a + s) == *(const uint64_t*)(b + s)) s += 2;
+        while (s < x1 && a[s] == b[s]) s++;
+        if (s == x1) continue;
+        uint32_t e = x1;
+        while (e > s && a[e - 1] == b[e - 1]) e--;
+        memcpy(screen + off + s, a + s, (size_t)(e - s) * 4);
+        memcpy(fb_shadow + off + s, a + s, (size_t)(e - s) * 4);
+    }
+}
+
+static int collect_rects(struct window* win, struct rect* out, int n) {
+    if (!win || n >= MAX_RECTS - 2) return n;
+    n = collect_rects(win->next, out, n);
+    if (n >= MAX_RECTS - 2) return n;
+    out[n++] = (struct rect){ win->x, win->y, win->width, win->height };
+    return n;
 }
 
 void graphics_compose() {
     if (!fb || !backbuffer) return;
     
-    uint32_t pitch_div_4 = fb->pitch / 4;
-    for (uint32_t y = 0; y < fb->height; y++) {
-        for (uint32_t x = 0; x < fb->width; x++) {
-            uint8_t r = 0x11 + (x * 0x15) / fb->width;
-            uint8_t g = 0x18 + (y * 0x10) / fb->height;
-            uint8_t b = 0x33 + ((x + y) * 0x20) / (fb->width + fb->height);
-            backbuffer[y * pitch_div_4 + x] = (r << 16) | (g << 8) | b;
+    // What this frame draws: windows, the dock, the mouse cursor
+    int dock_w = 400, dock_h = 45;
+    int dock_x = ((int)fb_w - dock_w) / 2, dock_y = (int)fb_h - dock_h - 10;
+    struct rect cur[MAX_RECTS];
+    int n = collect_rects(window_list, cur, 0);
+    cur[n++] = (struct rect){ dock_x, dock_y, dock_w, dock_h };
+    cur[n++] = (struct rect){ mouse_x, mouse_y, 16, 16 };
+    int k = 0;
+    for (int i = 0; i < n; i++) if (clip_rect(&cur[i])) cur[k++] = cur[i];
+    n = k;
+    
+    // Areas to repaint: where something is now or was last frame. The rest
+    // of the back buffer and the screen already show the background.
+    int partial = bg_cache && fb_shadow && shadow_valid && prev_count >= 0;
+    struct rect dmg[2 * MAX_RECTS];
+    int nd = 0;
+    if (partial) {
+        for (int i = 0; i < n; i++) dmg[nd++] = cur[i];
+        for (int i = 0; i < prev_count; i++) {
+            int dup = 0;
+            for (int j = 0; j < n; j++)
+                if (cur[j].x == prev_rects[i].x && cur[j].y == prev_rects[i].y &&
+                    cur[j].w == prev_rects[i].w && cur[j].h == prev_rects[i].h) { dup = 1; break; }
+            if (!dup) dmg[nd++] = prev_rects[i];
         }
+        for (int i = 0; i < nd; i++)
+            for (int y = dmg[i].y; y < dmg[i].y + dmg[i].h; y++) {
+                size_t off = (size_t)y * fb_stride + dmg[i].x;
+                memcpy(backbuffer + off, bg_cache + off, (size_t)dmg[i].w * 4);
+            }
+    } else if (bg_cache) {
+        memcpy(backbuffer, bg_cache, (size_t)fb_stride * 4 * fb_h);
+    } else {
+        fill_background(backbuffer);
     }
     
+    // Each part draws only inside its own rect, so nothing lands outside
+    // the areas that get repainted
+    fb_clip(dock_x, dock_y, dock_w, dock_h);
     draw_dock();
     draw_window_recursive(window_list);
+    fb_clip(mouse_x, mouse_y, 16, 16);
     draw_cursor(mouse_x, mouse_y);
+    fb_clip_none();
     
-    memcpy((uint32_t*)fb->address, backbuffer, fb->pitch * fb->height);
+    if (partial) {
+        for (int i = 0; i < nd; i++)
+            present_rect(dmg[i].x, dmg[i].y, dmg[i].x + dmg[i].w, dmg[i].y + dmg[i].h);
+    } else {
+        uint32_t* screen = (uint32_t*)fb->address;
+        for (uint32_t y = 0; y < fb_h; y++) {
+            size_t off = (size_t)y * fb_stride;
+            memcpy(screen + off, backbuffer + off, (size_t)fb_w * 4);
+            if (fb_shadow) memcpy(fb_shadow + off, backbuffer + off, (size_t)fb_w * 4);
+        }
+        shadow_valid = fb_shadow != NULL;
+    }
+    for (int i = 0; i < n; i++) prev_rects[i] = cur[i];
+    prev_count = n;
+}
+
+// Map fresh pages at virt for size bytes; NULL when out of memory
+static uint32_t* map_buffer(uint64_t virt, size_t size) {
+    size_t num_pages = (size + 4095) / 4096;
+    for (size_t i = 0; i < num_pages; i++) {
+        void* phys = pmm_alloc_page();
+        if (!phys) return NULL;
+        vmm_map_page(kernel_pml4, virt + i * 4096, (uint64_t)phys, PTE_PRESENT | PTE_WRITE);
+    }
+    return (uint32_t*)virt;
 }
 
 void init_backbuffer() {
@@ -141,6 +264,17 @@ void init_backbuffer() {
     write_serial("[GUI] CR3 reloaded. filling backbuffer...\n");
     
     backbuffer = (uint32_t*)virt_start;
+    fb_cache_dims();
+    
+    // Background cache and screen shadow after the back buffer, 2 MB aligned,
+    // below the LAPIC window at virt_start + 256 MB
+    uint64_t slot = (size + 0x1FFFFF) & ~0x1FFFFFULL;
+    if (3 * slot <= 0x10000000ULL) {
+        bg_cache = map_buffer(virt_start + slot, size);
+        if (bg_cache) fb_shadow = map_buffer(virt_start + 2 * slot, size);
+        __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" : : : "rax", "memory");
+        if (bg_cache) fill_background(bg_cache);
+    }
     
     // Initialize demo windows
     win_file_manager.x = 80;
