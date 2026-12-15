@@ -153,6 +153,7 @@ uint64_t sched_now_ms(void);
 int sched_snapshot(sched_info_t* out, int max);
 int sched_task_count(void);
 int sched_program_cores(void);
+uint64_t sched_lend_count(void);  // ready programs handed to an idle core (Lend Hop)
 void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask);
 uint64_t create_process_pml4(void);
 

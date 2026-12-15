@@ -819,6 +819,8 @@ static void cmd_locks(const char* arg) {
     for (int i = 0; i < cpu_count; i++) fl += cpus[i].tlb_flushes;
     locks_out("TLB flushes asked by other cores: ");
     locks_num(fl, 1); locks_out("\n");
+    locks_out("ready programs lent to idle cores: ");
+    locks_num(sched_lend_count(), 1); locks_out("\n");
 }
 
 // --- Shell: short commands that chain like a line of thought ---------------

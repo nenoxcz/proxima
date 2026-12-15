@@ -622,6 +622,52 @@ static int crowded(uint64_t now) {
     return 1;
 }
 
+// Lend Hop: this core has more ready work than it can run right now and
+// another core of the pool has nothing at all (a thread pool that just
+// started, or the core of a program that went to sleep). Hand the one
+// waiting longest over at once instead of waiting for the next plan. Only
+// the home core takes a program off its own queue, so the run queues stay
+// lock-free; the planner may move it back at its next plan, when it has
+// measured who needs a core. A program with its own core is never lent.
+#define LEND_GAP_US 1000
+static uint64_t lend_tsc[SMP_MAX_CPUS];
+static uint64_t lends;
+
+static int idle_core(int self) {
+    uint64_t pool = program_pool();
+    int found = -1;
+    for (int k = 1; k <= cpu_count && k <= 64; k++) {
+        int i = k % cpu_count;            // cores 1, 2, ..., then 0 (handed out last)
+        if (i == self || !((pool >> i) & 1)) continue;
+        struct cpu* o = &cpus[i];
+        if (!o->online) continue;
+        if (__atomic_load_n(&o->current_pid, __ATOMIC_RELAXED) != 0) continue;
+        if (__atomic_load_n(&o->rq_head, __ATOMIC_RELAXED) != NULL) continue;
+        if (__atomic_load_n(&o->inbox, __ATOMIC_RELAXED) != NULL) continue;
+        found = i;
+        break;
+    }
+    return found;
+}
+
+static void lend_waiting(struct cpu* c, uint64_t now) {
+    process_t* p = c->rq_head;
+    if (!p || p->dedicated || p->killed) return;
+    if (now - lend_tsc[c->index] < LEND_GAP_US * tsc_ms() / 1000) return;
+    int to = idle_core(c->index);
+    if (to < 0) return;
+    lend_tsc[c->index] = now;
+    // The planner may be moving it right now: only lend if it still lives here
+    int here = c->index;
+    if (!__atomic_compare_exchange_n(&p->want_home, &here, to, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    rq_pop(c);
+    lends++;
+    send_home(p, to);
+}
+
+uint64_t sched_lend_count(void) { return lends; }
+
 uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     (void)tick_ms;
     struct cpu* c = this_cpu();
@@ -677,6 +723,9 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
         if (want != c->index) { send_home(next, want); continue; }
         break;
     }
+
+    // More waits here than this core can run: lend one to an idle core
+    if (next && c->rq_head) lend_waiting(c, now);
 
     if (next && next == cur) {
         cur->state = TASK_RUNNING;
