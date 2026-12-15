@@ -718,7 +718,8 @@ storm + kill, `make test` 통과 (커널은 바뀌지 않음).
   한 번에 약 14.3 ms로 Proxima (약 17.6 ms, 표본을 뜨는 동안 잰 평균)보다 빠르다. 같은 기계어가 Proxima에서
   코어당 더 느리게 도는 셈이라, 원인은 OS의 PIT 일이 아니라 셰이더 코드가 닿는 메모리 쪽으로 보인다 (다음에 잼).
 
-회귀: `make test`, 코어 1·2·4개 storm + kill, 창 끌기 화면 확인, vkdemo 4코어 정확성 (틀린 값 0, 해시 그대로).
+회귀: `make test`, 코어 1·2·4개 storm + kill, `cthread`·`chello`·`cbig`·`cxxtest`·`vmtest` 1·4코어, UDP, TCP 1·4코어,
+`kb` 4코어, 창 끌기 화면 확인, vkdemo 4코어 정확성 (틀린 값 0, 해시 그대로) 모두 통과.
 
 ## 다음 단계
 
