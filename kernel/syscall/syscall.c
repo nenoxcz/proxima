@@ -478,7 +478,7 @@ static void sys_read(struct regs* r) {
     // Zero-copy Hop: the file comes from the shared page cache, read from
     // the disk once for the life of the system. Only when the cache is full
     // does the program get its own copy (read once per open).
-    if (!f->fc && !f->data) f->fc = fcache_get(f->start_cluster, f->size);
+    if (!f->fc && !f->data) f->fc = fcache_get_wait(f->start_cluster, f->size, 1);
     if (f->fc) {
         to_read = fcache_copy(f->fc, f->offset, (void*)buf, to_read);
     } else {
@@ -643,7 +643,7 @@ static void sys_map_file(struct regs* r) {
         return;
     }
     file_t* f = &p->fds[fd];
-    if (!f->fc) f->fc = fcache_get(f->start_cluster, f->size);
+    if (!f->fc) f->fc = fcache_get_wait(f->start_cluster, f->size, 1);
     if (!f->fc || f->fc->npages == 0) {
         r->rax = 0;
         return;

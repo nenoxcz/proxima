@@ -821,6 +821,9 @@ static void cmd_locks(const char* arg) {
     locks_num(fl, 1); locks_out("\n");
     locks_out("ready programs lent to idle cores: ");
     locks_num(sched_lend_count(), 1); locks_out("\n");
+    locks_out("disk interrupts: ");
+    locks_num(ahci_irqs, 1); locks_out(", program waits slept: ");
+    locks_num(ahci_sleeps, 1); locks_out("\n");
 }
 
 // --- Shell: short commands that chain like a line of thought ---------------

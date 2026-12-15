@@ -108,6 +108,14 @@ static void rq_push(struct cpu* c, process_t* p) {
     c->rq_tail = p;
 }
 
+// Disk Hop: a program whose disk read just finished goes first, so the next
+// read starts at once and the disk is not left idle until the next tick
+static void rq_push_front(struct cpu* c, process_t* p) {
+    p->next = c->rq_head;
+    c->rq_head = p;
+    if (!c->rq_tail) c->rq_tail = p;
+}
+
 static process_t* rq_pop(struct cpu* c) {
     process_t* p = c->rq_head;
     if (p) {
@@ -140,7 +148,7 @@ static void mark_dead(process_t* p) {
 // Take a program that arrived here (new, moved, or forwarded): drop it if
 // it was killed, pass it on if the planner wants it elsewhere, else file it.
 static void settle(struct cpu* c, process_t* p) {
-    if (p->killed) { mark_dead(p); return; }
+    if (p->killed && !p->kill_hold) { mark_dead(p); return; }
     int want = __atomic_load_n(&p->want_home, __ATOMIC_ACQUIRE);
     if (want != c->index) { send_home(p, want); return; }
     p->home = c->index;
@@ -165,7 +173,7 @@ static void wake_due(struct cpu* c, uint64_t now) {
         c->sleepers = p->next;
         p->sleep_tsc += now - p->sleep_start_tsc;
         p->state = TASK_READY;
-        rq_push(c, p);
+        if (p->disk_sleep) rq_push_front(c, p); else rq_push(c, p);
     }
 }
 
@@ -178,7 +186,7 @@ static void wake_flagged(struct cpu* c, uint64_t now) {
         *link = p->next;
         p->sleep_tsc += now - p->sleep_start_tsc;
         p->state = TASK_READY;
-        rq_push(c, p);
+        if (p->disk_sleep) rq_push_front(c, p); else rq_push(c, p);
     }
 }
 
@@ -695,7 +703,7 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     }
 
     if (cur) {
-        if (cur->killed && cur->state != TASK_DEAD) mark_dead(cur);
+        if (cur->killed && !cur->kill_hold && cur->state != TASK_DEAD) mark_dead(cur);
         if (cur->state == TASK_RUNNING || cur->state == TASK_SLEEPING) {
             if (cur->state == TASK_RUNNING) cur->state = TASK_READY;
             int want = __atomic_load_n(&cur->want_home, __ATOMIC_ACQUIRE);
@@ -718,7 +726,7 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
     for (;;) {
         next = rq_pop(c);
         if (!next) break;
-        if (next->killed) { mark_dead(next); continue; }
+        if (next->killed && !next->kill_hold) { mark_dead(next); continue; }
         int want = __atomic_load_n(&next->want_home, __ATOMIC_ACQUIRE);
         if (want != c->index) { send_home(next, want); continue; }
         break;
@@ -796,6 +804,13 @@ uint64_t sched_exit_current(uint64_t current_rsp) {
     return schedule(current_rsp, 0);
 }
 
+void sched_die_if_killed(void) {
+    process_t* p = this_cpu()->current;
+    if (!p || p->kill_hold || !__atomic_load_n(&p->killed, __ATOMIC_ACQUIRE)) return;
+    irq_off();
+    for (;;) __asm__ volatile("int %0" : : "i"(SCHED_YIELD_VECTOR));
+}
+
 void sched_exit(void) {
     process_t* p = this_cpu()->current;
     irq_off();
@@ -846,6 +861,15 @@ void sched_wake(process_t* p) {
     __atomic_store_n(&c->wake_scan, 1, __ATOMIC_SEQ_CST);
     if (c == this_cpu() || !c->online) return;
     smp_kick(home);
+}
+
+// Something else could run on this core now (a ready program, one moving
+// in, or a sleeper woken). A lock-free peek: a wrong answer only costs a
+// wait that spins when it could have slept, or the other way round.
+int sched_core_wanted(void) {
+    struct cpu* c = this_cpu();
+    return c->rq_head || __atomic_load_n(&c->inbox, __ATOMIC_RELAXED) ||
+           __atomic_load_n(&c->wake_scan, __ATOMIC_RELAXED);
 }
 
 // Direct Hop for yield: when nothing else could run here and nothing is

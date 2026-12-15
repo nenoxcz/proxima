@@ -17,6 +17,8 @@ typedef struct fcache_file {
 // The cached file, read from disk on first use. NULL if the cache is full
 // or the read failed; the caller then reads the file itself.
 const fcache_file_t* fcache_get(uint32_t cluster, uint32_t size);
+// The same, for a program in a system call holding no lock: may sleep
+const fcache_file_t* fcache_get_wait(uint32_t cluster, uint32_t size, int may_sleep);
 
 // Copy len bytes from offset off. Returns the bytes copied.
 uint32_t fcache_copy(const fcache_file_t* f, uint32_t off, void* dst, uint32_t len);

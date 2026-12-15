@@ -106,6 +106,12 @@ typedef struct process {
     uint64_t fx_mm, fx_addr;
     volatile int fx_bucket;     // 1 + bucket while it is linked, 0 otherwise
     int fx_counted;             // 1 + bucket while it counts in that bucket's waiters
+
+    // Disk Hop (fcache.c, ahci.c): while it fills the file cache for a
+    // program, a disk read may sleep, and a kill waits until the cache entry
+    // is published (others wait on it)
+    int disk_sleep;
+    int kill_hold;
 } process_t;
 
 // The process that owns p's memory and files
@@ -153,7 +159,10 @@ uint64_t sched_now_ms(void);
 int sched_snapshot(sched_info_t* out, int max);
 int sched_task_count(void);
 int sched_program_cores(void);
-uint64_t sched_lend_count(void);  // ready programs handed to an idle core (Lend Hop)
+uint64_t sched_lend_count(void);
+// Leaves for good if the current program was killed while kill_hold was set
+void sched_die_if_killed(void);
+int sched_core_wanted(void);  // ready programs handed to an idle core (Lend Hop)
 void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask);
 uint64_t create_process_pml4(void);
 

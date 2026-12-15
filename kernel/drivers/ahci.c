@@ -7,6 +7,8 @@
 #include "ahci.h"
 #include "spinlock.h"
 #include "smp.h"
+#include "sched.h"
+#include "idt.h"
 
 typedef volatile struct {
     uint32_t clb;
@@ -202,25 +204,98 @@ void ahci_init() {
     write_serial("[AHCI] Port 0 initialized.\n");
 }
 
-// Each core issues on its own command slot (core index modulo the slot
-// count). The HBA runs queued slots one after another, so cores never wait
-// on each other in software; the per-slot lock only matters when there are
-// more cores than slots. ahci_lock is kept for `locks`: it counts commands.
+// Every command takes a free command slot from slot_busy (one bit a slot),
+// so no core waits on another in software, and a program that sleeps while
+// its command runs holds only its slot bit, no lock. ahci_lock is kept for
+// `locks`: it counts commands.
 spinlock_t ahci_lock = SPINLOCK_INIT;
-static spinlock_t slot_lock[32];
+static uint32_t slot_busy;
 
-// One command on this core's slot: READ DMA EXT or WRITE DMA EXT of count
-// sectors, gathered from (or scattered to) nprd physical pieces, each an
-// even number of bytes. Every slot's command table has room for
-// AHCI_MAX_PRD pieces (256 bytes: 128 of header, 16 per piece).
+// Disk Hop: completion interrupts. The port raises one when a command ends
+// (or fails). A big file read for a program (the file cache filling for
+// read or map_file) sleeps on its slot instead of spinning, so the core runs
+// read or map_file) sleeps on its slot instead of spinning when another program
+// wants this core, so the core runs that one meanwhile; the handler (core 0) wakes it. Each sleep is
+// capped at DISK_WAIT_CAP_MS, so a lost interrupt costs a short delay, never
+// a hang. Everything else (sector cache fills, writes under the file system
+// lock, the kernel's own reads) still polls, because something may spin on
+// it with interrupts off.
+#define DISK_WAIT_CAP_MS 2
+static process_t* volatile slot_waiter[32];
+static volatile int ahci_irq_ok;     // an interrupt has been seen working
+static volatile int ahci_failed;     // task file error: the port stopped
+int ahci_irq_line;
+uint64_t ahci_irqs, ahci_sleeps;     // for `locks`
+
+static int take_slot(void) {
+    uint32_t all = ahci_slots >= 32 ? 0xFFFFFFFFu : (1u << ahci_slots) - 1;
+    for (;;) {
+        uint32_t busy = __atomic_load_n(&slot_busy, __ATOMIC_RELAXED);
+        uint32_t free = ~busy & all;
+        if (!free) { __asm__ volatile("pause"); continue; }
+        int s = __builtin_ctz(free);
+        if (__atomic_compare_exchange_n(&slot_busy, &busy, busy | (1u << s), 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return s;
+    }
+}
+
+static void give_slot(int s) {
+    __atomic_fetch_and(&slot_busy, ~(1u << s), __ATOMIC_RELEASE);
+}
+
+static int ahci_irq(void) {
+    if (!hba || !(hba->is & 1)) return 0;     // not port 0 (the line may be shared)
+    HBA_port_t* port = &hba->ports[0];
+    uint32_t is = port->is;
+    port->is = is;                            // write 1 to clear
+    hba->is = 1;
+    __atomic_add_fetch(&ahci_irqs, 1, __ATOMIC_RELAXED);
+    if (is & (1U << 30)) ahci_failed = 1;
+    ahci_irq_ok = 1;
+    uint32_t ci = port->ci;
+    int woke = 0;
+    for (int s = 0; s < ahci_slots; s++) {
+        process_t* w = slot_waiter[s];
+        if (!w || ((ci & (1U << s)) && !ahci_failed)) continue;
+        if (__atomic_compare_exchange_n(&slot_waiter[s], &w, NULL, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            sched_wake(w);
+            woke = 1;
+        }
+    }
+    return woke;
+}
+
+// The interrupt line the firmware routed the controller to, then the port's
+// end-of-command and error interrupts. Called once the PIC is set up.
+void ahci_irq_enable(void) {
+    if (!hba) return;
+    uint32_t line = pci_read_config(ahci_dev.bus, ahci_dev.slot, ahci_dev.func, 0x3C) & 0xFF;
+    if (line < 3 || line > 15 || line == 8 || line == 12) return;
+    if (!idt_route_pic((int)line, ahci_irq)) return;
+    ahci_irq_line = (int)line;
+    HBA_port_t* port = &hba->ports[0];
+    port->is = 0xFFFFFFFFu;
+    hba->is = 0xFFFFFFFFu;
+    port->ie = (1U << 0) | (1U << 30);        // D2H register FIS, task file error
+    hba->ghc |= 2;                            // interrupts on
+    write_serial("[AHCI] Completion interrupts on line ");
+    write_serial_hex(line);
+    write_serial("\n");
+}
+
+// One command: READ DMA EXT or WRITE DMA EXT of count sectors, gathered
+// from (or scattered to) nprd physical pieces, each an even number of
+// bytes. Every slot's command table has room for AHCI_MAX_PRD pieces (256
+// bytes: 128 of header, 16 per piece). may_sleep: the caller holds no lock
+// and nothing spins waiting on it (see Disk Hop above).
 static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
-                    const uint32_t* prd_bytes, int nprd, int write) {
+                    const uint32_t* prd_bytes, int nprd, int write, int may_sleep) {
     if (hba == NULL || count == 0 || count > 8192 || nprd < 1 || nprd > AHCI_MAX_PRD) return 0;
-    int slot = smp_percpu_ready ? this_cpu()->index % ahci_slots : 0;
-    uint64_t fl = spin_lock_irqsave(&slot_lock[slot]);
+    int slot = take_slot();
     __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
     HBA_port_t* port = &hba->ports[0];
-
     uint64_t cl_phys = ((uint64_t)port->clbu << 32) | port->clb;
     HBA_cmd_header_t* cmd_hdr = &((HBA_cmd_header_t*)(cl_phys + HHDM_OFFSET))[slot];
     cmd_hdr->cfl = sizeof(FIS_REG_H2D_t) / sizeof(uint32_t);
@@ -254,20 +329,44 @@ static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
     fis->countl = (uint8_t)count;
     fis->counth = (uint8_t)(count >> 8);
 
+    process_t* me = NULL;
+    if (may_sleep && ahci_irq_ok && smp_percpu_ready) {
+        me = current_process;
+        if (me) {
+            __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&slot_waiter[slot], me, __ATOMIC_SEQ_CST);
+        }
+    }
+
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     port->ci = 1U << slot;        // write-1-to-set: other slots are untouched
 
     int ok = 1;
     while (port->ci & (1U << slot)) {
-        if (port->is & (1U << 30)) {   // task file error
+        if (ahci_failed || (port->is & (1U << 30))) {   // task file error
             write_serial(write ? "[AHCI] Disk write error!\n" : "[AHCI] Disk read error!\n");
             port->is = 1U << 30;
+            ahci_failed = 1;
             ok = 0;
             break;
         }
-        __asm__ volatile("pause");
+        // Sleep only when another program wants this core; alone, polling
+        // sees the end sooner than a wake from the idle loop
+        if (me && sched_core_wanted()) {
+            __atomic_add_fetch(&ahci_sleeps, 1, __ATOMIC_RELAXED);
+            sched_wait(DISK_WAIT_CAP_MS);
+            __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
+            // A wake that came early (or none): wait again only while the
+            // handler can still find us
+            if (!__atomic_load_n(&slot_waiter[slot], __ATOMIC_ACQUIRE) &&
+                (port->ci & (1U << slot)))
+                __atomic_store_n(&slot_waiter[slot], me, __ATOMIC_SEQ_CST);
+        } else {
+            __asm__ volatile("pause");
+        }
     }
-    spin_unlock_irqrestore(&slot_lock[slot], fl);
+    if (me) __atomic_store_n(&slot_waiter[slot], NULL, __ATOMIC_RELEASE);
+    give_slot(slot);
     return ok;
 }
 
@@ -277,7 +376,7 @@ uint64_t ahci_cmds;     // commands sent, reads and writes
 static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
     uint64_t phys = (uint64_t)buf - HHDM_OFFSET;
     uint32_t bytes = count * 512;
-    int ok = ahci_cmd(lba, count, &phys, &bytes, 1, write);
+    int ok = ahci_cmd(lba, count, &phys, &bytes, 1, write, 0);
     __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
     if (ok && write) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
     return ok;
@@ -293,7 +392,8 @@ int ahci_write(uint64_t lba, uint32_t count, const uint16_t* buf) {
 
 int ahci_rw_pieces(uint64_t lba, uint32_t count, const uint64_t* phys,
                    const uint32_t* bytes, int n, int write) {
-    int ok = ahci_cmd(lba, count, phys, bytes, n, write);
+    int ok = ahci_cmd(lba, count, phys, bytes, n, write, !write && smp_percpu_ready && current_process &&
+                                                       current_process->disk_sleep);
     __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
     if (ok && write) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
     return ok;

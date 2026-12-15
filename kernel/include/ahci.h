@@ -13,5 +13,11 @@ int ahci_write(uint64_t lba, uint32_t count, const uint16_t* buf);
 int ahci_rw_pieces(uint64_t lba, uint32_t count, const uint64_t* phys,
                    const uint32_t* bytes, int n, int write);
 extern uint64_t ahci_writes, ahci_cmds;
+// Completion interrupts (after the PIC is set up). A read through
+// ahci_rw_pieces sleeps instead of spinning when the calling program has
+// disk_sleep set (see Disk Hop in ahci.c).
+void ahci_irq_enable(void);
+extern int ahci_irq_line;
+extern uint64_t ahci_irqs, ahci_sleeps;
 
 #endif

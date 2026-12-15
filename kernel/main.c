@@ -219,6 +219,7 @@ void kmain(void) {
     // Network card and the network stack (DHCP starts here, answers come
     // in on core 0's timer)
     if (e1000_init()) net_init();
+    ahci_irq_enable();
 
     // Initialize PS/2 Mouse auxiliary device
     mouse_init();

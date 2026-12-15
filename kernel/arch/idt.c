@@ -44,6 +44,7 @@ void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
 
 uint64_t timer_ticks = 0;
 static int (*pic_handler[16])(void);   // device lines, see idt_route_pic
+static int (*pic_handler2[16])(void);  // a second device on the same line
 
 uint64_t interrupt_handler(struct regs* r) {
     if (r->int_no == 44) {
@@ -103,6 +104,7 @@ uint64_t interrupt_handler(struct regs* r) {
     
     if (r->int_no > 32 && r->int_no < 48 && pic_handler[r->int_no - 32]) {
         int woke = pic_handler[r->int_no - 32]();
+        if (pic_handler2[r->int_no - 32]) woke |= pic_handler2[r->int_no - 32]();
         if (r->int_no >= 40) outb(0xA0, 0x20);   // slave PIC EOI
         outb(0x20, 0x20);                          // master PIC EOI
         return woke ? schedule((uint64_t)r, 0) : (uint64_t)r;
@@ -379,6 +381,11 @@ static void (*const pic_stub[16])(void) = {
 
 int idt_route_pic(int line, int (*handler)(void)) {
     if (line < 0 || line > 15 || !pic_stub[line]) return 0;
+    if (pic_handler[line] && pic_handler[line] != handler) {
+        if (pic_handler2[line] && pic_handler2[line] != handler) return 0;
+        pic_handler2[line] = handler;          // shared line: both look
+        return 1;
+    }
     pic_handler[line] = handler;
     idt_set_gate((uint8_t)(32 + line), (uint64_t)pic_stub[line], 0x08, 0x8E);
     if (line < 8) outb(0x21, inb(0x21) & (uint8_t)~(1u << line));
