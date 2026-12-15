@@ -118,7 +118,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `perm` | 권한 검사 시험 (관리자 13개, 일반 사용자 15개) |
 | `udp` | 호스트와 UDP 주고받기, ping 10번 |
 | `netwait` | 오지 않는 UDP를 3초 기다림 (기다리는 동안 CPU를 쓰지 않는지 확인) |
-| `tcp` | 호스트 10.0.2.2:7778에 TCP로 256KB 보내고 되돌아온 바이트 비교 |
+| `tcp` | 호스트 10.0.2.2:7778에 TCP로 256KB 보내고 되돌아온 바이트 비교 (속도를 잴 때는 호스트 에코 서버에 TCP_NODELAY를 켬, 안 켜면 40 ms씩 멈춤) |
 | `matmul` | 256×256 행렬 곱셈을 스칼라·SSE2·AVX2+FMA로, 스레드 1·2·4…개 (프로그램이 쓸 수 있는 코어 수까지)로 재고 답을 서로 맞춰 봄 (리눅스판은 `tools/linux-compare/lmatmul.c`, 같은 `matmul_core.h` 사용) |
 | `pages` | 같은 64MB를 4KB 페이지와 2MB 페이지로 받아 받는 시간, 첫 쓰기, 무작위 읽기를 비교 |
 | `cthread` (`user/libc/`) | mlibc pthread 시험 10개: 스레드 4개 잠금 덧셈, join 값, 스레드별 TLS, 조건 변수 왕복, pthread_once, 동시 malloc, 200번 연달아 만들기 |

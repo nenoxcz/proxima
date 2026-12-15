@@ -457,6 +457,17 @@ static int c_net(const char* a) {
     write_serial("[NETIRQ] irqs "); write_serial_hex(e1000_irqs);
     write_serial(" sleeps "); write_serial_hex(net_sleeps);
     write_serial(" wakeups "); write_serial_hex(net_wakeups); write_serial("\n");
+    { extern uint64_t tcp_seg_in, tcp_seg_out, tcp_retrans, tcp_dropped_ooo;
+      terminal_puts("TCP segments in "); terminal_putnum(tcp_seg_in);
+      terminal_puts(", out "); terminal_putnum(tcp_seg_out);
+      terminal_puts(", resent "); terminal_putnum(tcp_retrans);
+      terminal_puts(", past a hole "); terminal_putnum(tcp_dropped_ooo); terminal_putc('\n');
+      write_serial("[TCPSTAT] in "); write_serial_hex(tcp_seg_in);
+      write_serial(" out "); write_serial_hex(tcp_seg_out);
+      write_serial(" resent "); write_serial_hex(tcp_retrans);
+      write_serial(" ooo "); write_serial_hex(tcp_dropped_ooo);
+      write_serial(" rx "); write_serial_hex(e1000_rx_count);
+      write_serial(" rxdrop "); write_serial_hex(e1000_rx_drop); write_serial("\n"); }
     return 1;
 }
 
