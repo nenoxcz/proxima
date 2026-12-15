@@ -25,7 +25,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | FPU·벡터 | XSAVE로 AVX/AVX2 상태까지 저장 (CPU가 되면 AVX-512도), 프로그램이 벡터 레지스터를 처음 쓸 때만 상태를 불러옴 |
 | 스레드 | 한 프로세스 안에 스레드 256개까지 (주소 공간, 파일, 권한 공유), futex로 기다리기·깨우기 (해시 버킷, 기다리는 스레드가 없으면 잠금 없이 끝남), 스레드마다 TLS 포인터 (FS). 일이 떨어진 코어는 50 µs 동안 깨어 있어서, 그 사이 넘어온 스레드는 IPI 없이 바로 돎 |
 | 프로그램 메모리 | 원하는 주소에 받기, 돌려주기, 읽기 전용으로 바꾸기 (mmap·munmap·mprotect에 해당). 프로세스당 1GB, 2MB 넘는 블록은 2MB 페이지로, 2MB 페이지 한가운데를 돌려줘도 나머지는 그대로. 다른 코어의 TLB는 IPI로 비움. 받을 때는 자리만 잡고 처음 쓸 때 채움 |
-| C 라이브러리 | [mlibc](https://github.com/managarm/mlibc) (MIT)를 Proxima용으로 옮김: printf, malloc, stdio 파일, 시각, TLS, pthread(뮤텍스, 조건 변수)가 돎. 시계는 시스템 콜 없이 읽고, memcpy·strlen 등 8개는 SSE2로 바꿈. malloc/free 앞에 스레드별 캐시를 둠 (작은 블록은 함수 호출 없이, 큰 블록은 매핑 없이 재사용) ([third_party/mlibc-proxima](third_party/mlibc-proxima)) |
+| C 라이브러리 | [mlibc](https://github.com/managarm/mlibc) (MIT)를 Proxima용으로 옮김: printf, malloc, stdio 파일, 시각, TLS, pthread(뮤텍스, 조건 변수)가 돎. 시계는 시스템 콜 없이 읽고, memcpy·strlen 등 8개는 SSE2로 바꿈. malloc/free 앞에 스레드별 캐시를 둠 (작은 블록은 함수 호출 없이, 큰 블록은 매핑 없이 재사용). 다투는 뮤텍스는 잠들기 전 잠깐 돌아서 4스레드 잠금 덧셈이 거의 2배 빠름 ([third_party/mlibc-proxima](third_party/mlibc-proxima)) |
 | C++ 라이브러리 | LLVM [libc++](https://libcxx.llvm.org/), libc++abi, libunwind (Apache 2.0 + LLVM 예외): 컨테이너, 문자열, 스트림, 예외, std::thread가 돎 ([third_party/libcxx-proxima](third_party/libcxx-proxima)) |
 | Vulkan | Google [SwiftShader](https://github.com/google/swiftshader) (Apache 2.0): Vulkan 1.3을 CPU에서 돌림. 셰이더는 Subzero JIT가 x86-64 기계어로 바꿈. 연산 셰이더와 삼각형 렌더링이 리눅스 위 같은 코드와 같은 결과를 냄 ([third_party/swiftshader-proxima](third_party/swiftshader-proxima)) |
 

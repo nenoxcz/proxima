@@ -1,0 +1,27 @@
+--- a/options/internal/generic/threads.cpp
++++ b/options/internal/generic/threads.cpp
+@@ -289,6 +289,10 @@
+ 	// unlock needs no futex wake. Once this thread has waited, others may be
+ 	// waiting too, so it takes the mutex with the bit set from then on.
+ 	unsigned int take = this_tid;
++	// Spin a little before sleeping: a lock held by a thread running on
++	// another core is usually free again within a few hundred cycles, and a
++	// futex sleep and wake costs two system calls and a context switch.
++	int spins = 0;
+ 	while(true) {
+ 		if(!expected) {
+ 			// Try to take the mutex here.
+@@ -309,6 +313,13 @@
+ 				}
+ 			}
+ 
++			if(spins < 200) {
++				spins++;
++				__builtin_ia32_pause();
++				expected = __atomic_load_n(&mutex->__mlibc_state, __ATOMIC_RELAXED);
++				continue;
++			}
++
+ 			// Wait on the futex if the waiters flag is set.
+ 			if(expected & __mlibc_mutex::mutex_waiters_bit) {
+ 				int e;

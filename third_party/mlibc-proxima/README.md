@@ -38,6 +38,7 @@ make                                  # then builds the C programs (chello, cthr
 | `0003-use-proxima-string-functions.patch` | Leaves mlibc's generic memcpy, memmove, memset, strlen, memcmp, strcmp, memchr and strchr out when `MLIBC_PROXIMA_STRING` is defined (our `meson.build` defines it). |
 | `0004-use-proxima-malloc-front-cache.patch` | Leaves mlibc's own malloc and free out when `MLIBC_PROXIMA_MALLOC` is defined, so `malloc.cpp` provides them. realloc, calloc and the rest stay mlibc's. |
 | `0005-fgetc-buffer-fast-path.patch` | With `MLIBC_PROXIMA_STDIO`, fgetc and fgetc_unlocked return a byte straight from the read buffer when the last operation was a read and nothing was pushed back with ungetc. |
+| `0006-mutex-spin-before-sleep.patch` | When the mutex is held by another thread, re-reads it with `pause` up to 200 times before setting the waiters bit and sleeping on the futex, so a lock held briefly on another core is taken without two system calls. |
 
 `string-x86_64.c` can be checked on Linux: build it with `-DPX_HOST_TEST` (every name gets a
 `px_` prefix) and compare against the host's C library; it was run 300,000 random times that way,
