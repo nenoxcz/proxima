@@ -76,3 +76,13 @@ make                                       # then builds vkdemo.elf and puts it 
   element before it, and repeated lane extracts go away. Only single-definition variables take part.
   1M-element dispatch on a real CPU, one thread, same session: 1.68-1.77 to 1.18-1.48 ms. Under QEMU
   on Proxima: 15.7-16.0 to 14.8-15.2 ms on one core.
+- `0007-reactor-straight-fast-path.patch`: the fast path of a buffer load, math and store runs as
+  straight-line code. Subzero lays blocks out by following each block's not-yet-placed successor,
+  the true side of a two-way branch first, instead of keeping creation order. Reactor's optimizer
+  threads a branch on a condition that an earlier branch already decided: the block is copied for
+  the predecessors where the condition is false, so the store's sequential check no longer branches
+  again after the load's. It also hoists pure, non-trapping loop-invariant instructions (broadcast
+  workgroup size and base) to the loop's preheader, and the check broadcasts lane 0 with one
+  shuffle. 1M-element dispatch on a real CPU, same session: one thread 1.56-1.68 to 1.28-1.45 ms,
+  four threads 0.74-0.97 to 0.60-0.95 ms. Under QEMU on Proxima: 18.1-18.4 to 16.3-17.1 ms on one
+  core; four cores unchanged within noise.

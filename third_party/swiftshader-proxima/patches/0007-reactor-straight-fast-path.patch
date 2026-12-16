@@ -1,0 +1,816 @@
+--- a/third_party/subzero/src/IceCfg.h
++++ b/third_party/subzero/src/IceCfg.h
+@@ -197,6 +197,7 @@
+   void deletePhis();
+   void advancedPhiLowering();
+   void reorderNodes();
++  void layoutHotPath(); // Proxima
+   void localCSE(bool AssumeSSA);
+   void floatConstantCSE();
+   void shortCircuitJumps();
+--- a/third_party/subzero/src/IceCfg.cpp
++++ b/third_party/subzero/src/IceCfg.cpp
+@@ -435,6 +435,70 @@
+   swapNodes(Reordered);
+ }
+ 
++// Proxima: lay blocks out so that the hot path falls through. Starting at the
++// entry node, keep following a successor that is not placed yet, preferring a
++// two-way branch's true target (Reactor's If and While put the body there),
++// and leave the other successors for later. A fast path such as "the four
++// lanes are side by side, so one vector load" then runs as straight-line code
++// with no taken jump, and the slow path sits further down and jumps back.
++void Cfg::layoutHotPath() {
++  const SizeT NumNodes = getNumNodes();
++  CfgVector<bool> Done(NumNodes, false);
++  NodeList Order;
++  Order.reserve(NumNodes);
++  NodeList Unreachable;
++  for (CfgNode *Node : Nodes) {
++    Node->setNeedsPlacement(false);
++    if (Node != getEntryNode() && Node->getInEdges().empty()) {
++      Done[Node->getIndex()] = true;
++      Unreachable.push_back(Node);
++    }
++  }
++  CfgVector<CfgNode *> Pending;
++  Pending.push_back(getEntryNode());
++  SizeT Scan = 0;
++  for (;;) {
++    CfgNode *Cur = nullptr;
++    while (!Pending.empty()) {
++      CfgNode *C = Pending.back();
++      Pending.pop_back();
++      if (!Done[C->getIndex()]) {
++        Cur = C;
++        break;
++      }
++    }
++    if (Cur == nullptr) {
++      while (Scan < NumNodes && Done[Nodes[Scan]->getIndex()])
++        ++Scan;
++      if (Scan == NumNodes)
++        break;
++      Cur = Nodes[Scan];
++    }
++    while (Cur != nullptr) {
++      Done[Cur->getIndex()] = true;
++      Order.push_back(Cur);
++      const NodeList &Out = Cur->getOutEdges();
++      CfgNode *Next = nullptr;
++      // Out edges of a two-way branch are {false, true}: walk them from the
++      // back so the true target is followed and the rest wait.
++      for (SizeT I = Out.size(); I-- > 0;) {
++        CfgNode *S = Out[I];
++        if (Done[S->getIndex()])
++          continue;
++        if (Next == nullptr)
++          Next = S;
++        else
++          Pending.push_back(S);
++      }
++      Cur = Next;
++    }
++  }
++  for (CfgNode *Node : Unreachable)
++    Order.push_back(Node);
++  assert(Order.size() == NumNodes);
++  swapNodes(Order);
++}
++
+ void Cfg::localCSE(bool AssumeSSA) {
+   // Performs basic-block local common-subexpression elimination
+   // If we have
+--- a/third_party/subzero/src/IceTargetLoweringX8664.cpp
++++ b/third_party/subzero/src/IceTargetLoweringX8664.cpp
+@@ -456,7 +456,7 @@
+   Func->dump("After stack frame mapping");
+ 
+   Func->contractEmptyNodes();
+-  Func->reorderNodes();
++  Func->layoutHotPath(); // Proxima: was reorderNodes()
+ 
+   // Branch optimization.  This needs to be done just before code emission. In
+   // particular, no transformations that insert or reorder CfgNodes should be
+--- a/src/Reactor/SIMD.hpp
++++ b/src/Reactor/SIMD.hpp
+@@ -581,7 +581,7 @@
+ 			// lane is active and in bounds and the lanes sit side by side, one
+ 			// vector load does what four branchy scalar loads would.
+ 			T out;
+-			auto rel = offs - SIMD::Int(Extract(offs, 0));
++			auto rel = offs - Swizzle(offs, 0x0000);  // lane 0 everywhere, one shuffle
+ 			auto ok = CmpEQ(rel, SIMD::Int(0, 4, 8, 12)) & mask;
+ 			If(SignMask(ok) == 0xF)
+ 			{
+@@ -710,7 +710,7 @@
+ 		{
+ 			// Proxima: run-time sequential offsets with every lane active and
+ 			// in bounds -> one vector store (see Load above).
+-			auto rel = offs - SIMD::Int(Extract(offs, 0));
++			auto rel = offs - Swizzle(offs, 0x0000);  // lane 0 everywhere, one shuffle
+ 			auto ok = CmpEQ(rel, SIMD::Int(0, 4, 8, 12)) & mask;
+ 			If(SignMask(ok) == 0xF)
+ 			{
+--- a/src/Reactor/Optimizer.cpp
++++ b/src/Reactor/Optimizer.cpp
+@@ -45,6 +45,10 @@
+ 	void optimizeSingleBasicBlockLoadsStores();
+ 	void promoteAllocasToRegisters();
+ 	void eliminateCommonSubexpressions();
++	void threadRepeatedBranches();
++	void hoistLoopInvariants();
++	bool hoistOneRound();
++	bool threadOneBranch();
+ 
+ 	void replace(Ice::Inst *instruction, Ice::Operand *newValue);
+ 	void deleteInstruction(Ice::Inst *instruction);
+@@ -130,6 +134,16 @@
+ 	// following store to the same element, repeated lane extracts, ...).
+ 	eliminateCommonSubexpressions();
+ 
++	// Proxima: when a block ends by branching again on a condition that an
++	// earlier branch already decided (the store after a buffer load asks the
++	// same "are the lanes side by side?" question), give each way in its own
++	// copy of the block, so the fast path goes straight on to the fast store.
++	threadRepeatedBranches();
++
++	// Proxima: move pure values that do not change inside a loop (broadcast
++	// workgroup sizes and bases, ...) to just before the loop.
++	hoistLoopInvariants();
++
+ 	for(auto operand : operandsWithUses)
+ 	{
+ 		// Deletes the Uses instance on the operand
+@@ -1207,6 +1221,671 @@
+ 	}
+ }
+ 
++// Proxima: jump threading for a repeated condition.
++//
++//   P1 (reached only when c is true)  --\
++//                                        M: ...; br c, T2, E2
++//   P2 (reached only when c is false) --/
++//
++// M is copied into MB for the predecessors where c is false. M keeps the
++// others and branches straight to T2, MB straight to E2. Values defined in M
++// may only be used in M or in blocks dominated by T2 or E2, so each use has
++// exactly one copy to read and no new phis are needed.
++void Optimizer::threadRepeatedBranches()
++{
++	for(int round = 0; round < 32; round++)
++	{
++		if(!threadOneBranch())
++		{
++			break;
++		}
++	}
++}
++
++bool Optimizer::threadOneBranch()
++{
++	auto &nodes = function->getNodes();
++	const Ice::SizeT numNodes = nodes.size();
++	Ice::CfgNode *entry = function->getEntryNode();
++	if(!entry || numNodes < 4)
++	{
++		return false;
++	}
++
++	std::vector<Ice::Inst *> terms(numNodes, nullptr);
++	std::vector<std::vector<Ice::CfgNode *>> preds(numNodes), succs(numNodes);
++	for(Ice::CfgNode *node : nodes)
++	{
++		for(Ice::Inst &inst : Ice::reverse_range(node->getInsts()))
++		{
++			if(!inst.isDeleted())
++			{
++				terms[node->getIndex()] = &inst;
++				break;
++			}
++		}
++		Ice::Inst *term = terms[node->getIndex()];
++		if(!term || !(llvm::isa<Ice::InstBr>(term) || llvm::isa<Ice::InstSwitch>(term)))
++		{
++			continue;  // Return, unreachable: no successors.
++		}
++		for(Ice::CfgNode *succ : term->getTerminatorEdges())
++		{
++			auto &sv = succs[node->getIndex()];
++			if(std::find(sv.begin(), sv.end(), succ) == sv.end())
++			{
++				sv.push_back(succ);
++				preds[succ->getIndex()].push_back(node);
++			}
++		}
++	}
++
++	std::vector<Ice::CfgNode *> rpo;
++	std::vector<int> order(numNodes, -1);
++	{
++		std::vector<char> seen(numNodes, 0);
++		std::vector<std::pair<Ice::CfgNode *, size_t>> stack;
++		stack.push_back({ entry, 0 });
++		seen[entry->getIndex()] = 1;
++		while(!stack.empty())
++		{
++			auto &top = stack.back();
++			auto &sv = succs[top.first->getIndex()];
++			if(top.second < sv.size())
++			{
++				Ice::CfgNode *next = sv[top.second++];
++				if(!seen[next->getIndex()])
++				{
++					seen[next->getIndex()] = 1;
++					stack.push_back({ next, 0 });
++				}
++			}
++			else
++			{
++				rpo.push_back(top.first);
++				stack.pop_back();
++			}
++		}
++		std::reverse(rpo.begin(), rpo.end());
++		for(size_t i = 0; i < rpo.size(); i++)
++		{
++			order[rpo[i]->getIndex()] = (int)i;
++		}
++	}
++
++	std::vector<int> idom(rpo.size(), -1);
++	idom[0] = 0;
++	for(bool changed = true; changed;)
++	{
++		changed = false;
++		for(size_t i = 1; i < rpo.size(); i++)
++		{
++			int newIdom = -1;
++			for(Ice::CfgNode *p : preds[rpo[i]->getIndex()])
++			{
++				int pi = order[p->getIndex()];
++				if(pi < 0 || idom[pi] < 0) continue;
++				if(newIdom < 0)
++				{
++					newIdom = pi;
++					continue;
++				}
++				int a = pi, b = newIdom;
++				while(a != b)
++				{
++					while(a > b) a = idom[a];
++					while(b > a) b = idom[b];
++				}
++				newIdom = a;
++			}
++			if(newIdom >= 0 && idom[i] != newIdom)
++			{
++				idom[i] = newIdom;
++				changed = true;
++			}
++		}
++	}
++
++	auto dominates = [&](Ice::CfgNode *a, Ice::CfgNode *b) {
++		int ia = order[a->getIndex()], ib = order[b->getIndex()];
++		if(ia < 0 || ib < 0) return false;
++		while(ib > ia) ib = idom[ib];
++		return ib == ia;
++	};
++
++	auto condBranch = [&](Ice::CfgNode *node) -> Ice::InstBr * {
++		auto *br = llvm::dyn_cast_or_null<Ice::InstBr>(terms[node->getIndex()]);
++		if(!br || br->isUnconditional() || br->getTargetTrue() == br->getTargetFalse()) return nullptr;
++		return br;
++	};
++
++	// 1 or 0 when every way into p passes a branch on c that went that way.
++	auto known = [&](Ice::CfgNode *p, Ice::Operand *c) -> int {
++		int s = order[p->getIndex()];
++		while(s > 0)
++		{
++			Ice::CfgNode *sn = rpo[s];
++			auto &ps = preds[sn->getIndex()];
++			if(ps.size() == 1)
++			{
++				Ice::InstBr *br = condBranch(ps[0]);
++				if(br && br->getCondition() == c)
++				{
++					if(br->getTargetTrue() == sn) return 1;
++					if(br->getTargetFalse() == sn) return 0;
++				}
++			}
++			s = idom[s];
++		}
++		return -1;
++	};
++
++	auto copyable = [](const Ice::Inst &inst) {
++		switch(inst.getKind())
++		{
++		case Ice::Inst::Arithmetic:
++		case Ice::Inst::Assign:
++		case Ice::Inst::Cast:
++		case Ice::Inst::ExtractElement:
++		case Ice::Inst::InsertElement:
++		case Ice::Inst::Icmp:
++		case Ice::Inst::Fcmp:
++		case Ice::Inst::Select:
++		case Ice::Inst::Load:
++		case Ice::Inst::Store:
++		case Ice::Inst::Intrinsic:
++			return true;
++		default:
++			return false;
++		}
++	};
++
++	for(size_t mi = 1; mi < rpo.size(); mi++)
++	{
++		Ice::CfgNode *m = rpo[mi];
++		Ice::InstBr *br = condBranch(m);
++		if(!br) continue;
++		auto *c = llvm::dyn_cast<Ice::Variable>(br->getCondition());
++		Ice::CfgNode *t2 = br->getTargetTrue();
++		Ice::CfgNode *e2 = br->getTargetFalse();
++		if(!c || t2 == m || e2 == m) continue;
++		if(preds[t2->getIndex()].size() != 1 || preds[e2->getIndex()].size() != 1) continue;
++		auto &mp = preds[m->getIndex()];
++		if(mp.size() < 2) continue;
++
++		bool ok = true;
++		std::vector<Ice::CfgNode *> truePreds, falsePreds;
++		for(Ice::CfgNode *p : mp)
++		{
++			if(dominates(m, p))
++			{
++				ok = false;  // Loop back edge.
++				break;
++			}
++			int k = known(p, c);
++			if(k < 0)
++			{
++				ok = false;
++				break;
++			}
++			(k ? truePreds : falsePreds).push_back(p);
++		}
++		if(!ok || truePreds.empty() || falsePreds.empty()) continue;
++
++		// The predecessors must reach m by plain jumps or branches we can repoint.
++		for(Ice::CfgNode *p : falsePreds)
++		{
++			if(!terms[p->getIndex()] || !llvm::isa<Ice::InstBr>(terms[p->getIndex()])) ok = false;
++		}
++		if(!ok) continue;
++
++		std::unordered_set<const Ice::Variable *> defined;
++		int count = 0;
++		for(Ice::Inst &inst : m->getPhis())
++		{
++			if(!inst.isDeleted()) defined.insert(inst.getDest());
++		}
++		for(Ice::Inst &inst : m->getInsts())
++		{
++			if(inst.isDeleted() || &inst == br) continue;
++			if(!copyable(inst) || ++count > 24)
++			{
++				ok = false;
++				break;
++			}
++			if(inst.getDest()) defined.insert(inst.getDest());
++		}
++		if(!ok || defined.count(c)) continue;
++
++		// Every outside use of a value defined in m must sit under t2 or e2.
++		struct Use
++		{
++			Ice::Inst *inst;
++			Ice::SizeT src;
++		};
++		std::vector<Use> falseUses;
++		auto side = [&](Ice::CfgNode *where) -> int {
++			if(where == m) return -1;
++			if(dominates(t2, where)) return 1;
++			if(dominates(e2, where)) return 0;
++			return -1;
++		};
++		for(Ice::CfgNode *x : nodes)
++		{
++			if(x == m) continue;
++			for(Ice::Inst &inst : x->getPhis())
++			{
++				if(inst.isDeleted()) continue;
++				auto *phi = llvm::cast<Ice::InstPhi>(&inst);
++				for(Ice::SizeT i = 0; i < phi->getSrcSize(); i++)
++				{
++					auto *v = llvm::dyn_cast<Ice::Variable>(phi->getSrc(i));
++					if(!v || !defined.count(v)) continue;
++					int sd = side(phi->getLabel(i));
++					if(sd < 0) ok = false;
++					else if(sd == 0) falseUses.push_back({ phi, i });
++				}
++			}
++			for(Ice::Inst &inst : x->getInsts())
++			{
++				if(inst.isDeleted()) continue;
++				for(Ice::SizeT i = 0; i < inst.getSrcSize(); i++)
++				{
++					auto *v = llvm::dyn_cast<Ice::Variable>(inst.getSrc(i));
++					if(!v || !defined.count(v)) continue;
++					int sd = side(x);
++					if(sd < 0) ok = false;
++					else if(sd == 0) falseUses.push_back({ &inst, i });
++				}
++			}
++			if(!ok) break;
++		}
++		if(!ok) continue;
++
++		// Build the copy for the false predecessors.
++		Ice::CfgNode *mb = function->makeNode();
++		std::unordered_map<const Ice::Variable *, Ice::Operand *> map;
++		auto mapped = [&](Ice::Operand *op) -> Ice::Operand * {
++			if(auto *v = llvm::dyn_cast<Ice::Variable>(op))
++			{
++				auto it = map.find(v);
++				if(it != map.end()) return it->second;
++			}
++			return op;
++		};
++
++		// Subzero checks every phi in the list, deleted or not, against the
++		// block's predecessors, so old phis leave the list, not just die.
++		std::vector<Ice::Inst *> oldPhis, deadPhis;
++		for(Ice::Inst &inst : m->getPhis())
++		{
++			(inst.isDeleted() ? deadPhis : oldPhis).push_back(&inst);
++		}
++		for(Ice::Inst *inst : deadPhis)
++		{
++			m->getPhis().remove(inst);
++		}
++		for(Ice::Inst *inst : oldPhis)
++		{
++			auto *phi = llvm::cast<Ice::InstPhi>(inst);
++			Ice::Variable *dest = phi->getDest();
++			if(falsePreds.size() == 1)
++			{
++				map[dest] = phi->getOperandForTarget(falsePreds[0]);
++			}
++			else
++			{
++				Ice::Variable *nd = function->makeVariable(dest->getType());
++				auto *np = Ice::InstPhi::create(function, Ice::SizeT(falsePreds.size()), nd);
++				for(Ice::CfgNode *p : falsePreds)
++				{
++					np->addArgument(phi->getOperandForTarget(p), p);
++				}
++				mb->getPhis().push_back(np);
++				map[dest] = nd;
++			}
++			auto *tp = Ice::InstPhi::create(function, Ice::SizeT(truePreds.size()), dest);
++			for(Ice::CfgNode *p : truePreds)
++			{
++				tp->addArgument(phi->getOperandForTarget(p), p);
++			}
++			phi->setDeleted();
++			m->getPhis().remove(phi);
++			m->getPhis().push_back(tp);
++		}
++
++		for(Ice::Inst &inst : m->getInsts())
++		{
++			if(inst.isDeleted() || &inst == br) continue;
++			Ice::Variable *dest = inst.getDest();
++			Ice::Variable *nd = dest ? function->makeVariable(dest->getType()) : nullptr;
++			Ice::Inst *copy = nullptr;
++			switch(inst.getKind())
++			{
++			case Ice::Inst::Arithmetic:
++				copy = Ice::InstArithmetic::create(function, llvm::cast<Ice::InstArithmetic>(inst).getOp(), nd, mapped(inst.getSrc(0)), mapped(inst.getSrc(1)));
++				break;
++			case Ice::Inst::Assign:
++				copy = Ice::InstAssign::create(function, nd, mapped(inst.getSrc(0)));
++				break;
++			case Ice::Inst::Cast:
++				copy = Ice::InstCast::create(function, llvm::cast<Ice::InstCast>(inst).getCastKind(), nd, mapped(inst.getSrc(0)));
++				break;
++			case Ice::Inst::ExtractElement:
++				copy = Ice::InstExtractElement::create(function, nd, mapped(inst.getSrc(0)), mapped(inst.getSrc(1)));
++				break;
++			case Ice::Inst::InsertElement:
++				copy = Ice::InstInsertElement::create(function, nd, mapped(inst.getSrc(0)), mapped(inst.getSrc(1)), mapped(inst.getSrc(2)));
++				break;
++			case Ice::Inst::Icmp:
++				copy = Ice::InstIcmp::create(function, llvm::cast<Ice::InstIcmp>(inst).getCondition(), nd, mapped(inst.getSrc(0)), mapped(inst.getSrc(1)));
++				break;
++			case Ice::Inst::Fcmp:
++				copy = Ice::InstFcmp::create(function, llvm::cast<Ice::InstFcmp>(inst).getCondition(), nd, mapped(inst.getSrc(0)), mapped(inst.getSrc(1)));
++				break;
++			case Ice::Inst::Select:
++				copy = Ice::InstSelect::create(function, nd, mapped(inst.getSrc(0)), mapped(inst.getSrc(1)), mapped(inst.getSrc(2)));
++				break;
++			case Ice::Inst::Load:
++				copy = Ice::InstLoad::create(function, nd, mapped(inst.getSrc(0)));
++				break;
++			case Ice::Inst::Store:
++				copy = Ice::InstStore::create(function, mapped(inst.getSrc(0)), mapped(inst.getSrc(1)));
++				break;
++			case Ice::Inst::Intrinsic:
++			{
++				auto &in = llvm::cast<Ice::InstIntrinsic>(inst);
++				auto *ci = Ice::InstIntrinsic::create(function, in.getNumArgs(), nd, in.getIntrinsicInfo());
++				for(Ice::SizeT i = 0; i < in.getNumArgs(); i++)
++				{
++					ci->addArg(mapped(in.getArg(i)));
++				}
++				copy = ci;
++				break;
++			}
++			default:
++				assert(false && "threadOneBranch: uncopyable instruction");
++				break;
++			}
++			mb->appendInst(copy);
++			if(dest) map[dest] = nd;
++		}
++
++		br->setDeleted();
++		m->appendInst(Ice::InstBr::create(function, t2));
++		mb->appendInst(Ice::InstBr::create(function, e2));
++
++		for(Ice::CfgNode *p : falsePreds)
++		{
++			terms[p->getIndex()]->repointEdges(m, mb);
++		}
++		for(Ice::Inst &inst : e2->getPhis())
++		{
++			if(inst.isDeleted()) continue;
++			auto *phi = llvm::cast<Ice::InstPhi>(&inst);
++			for(Ice::SizeT i = 0; i < phi->getSrcSize(); i++)
++			{
++				if(phi->getLabel(i) == m) phi->setLabel(i, mb);
++			}
++		}
++		for(const Use &u : falseUses)
++		{
++			u.inst->replaceSource(u.src, mapped(u.inst->getSrc(u.src)));
++		}
++		return true;
++	}
++
++	return false;
++}
++
++// Proxima: loop-invariant code motion for pure instructions.
++void Optimizer::hoistLoopInvariants()
++{
++	for(int round = 0; round < 8; round++)
++	{
++		if(!hoistOneRound())
++		{
++			break;
++		}
++	}
++}
++
++bool Optimizer::hoistOneRound()
++{
++	auto &nodes = function->getNodes();
++	const Ice::SizeT numNodes = nodes.size();
++	Ice::CfgNode *entry = function->getEntryNode();
++	if(!entry || numNodes < 2)
++	{
++		return false;
++	}
++
++	std::vector<Ice::Inst *> terms(numNodes, nullptr);
++	std::vector<std::vector<Ice::CfgNode *>> preds(numNodes), succs(numNodes);
++	std::unordered_map<const Ice::Variable *, int> defs;
++	for(Ice::CfgNode *node : nodes)
++	{
++		for(Ice::Inst &inst : node->getPhis())
++		{
++			if(!inst.isDeleted() && inst.getDest()) defs[inst.getDest()]++;
++		}
++		for(Ice::Inst &inst : node->getInsts())
++		{
++			if(inst.isDeleted()) continue;
++			if(inst.getDest()) defs[inst.getDest()]++;
++			terms[node->getIndex()] = &inst;
++		}
++		Ice::Inst *term = terms[node->getIndex()];
++		if(!term || !(llvm::isa<Ice::InstBr>(term) || llvm::isa<Ice::InstSwitch>(term)))
++		{
++			continue;
++		}
++		for(Ice::CfgNode *succ : term->getTerminatorEdges())
++		{
++			auto &sv = succs[node->getIndex()];
++			if(std::find(sv.begin(), sv.end(), succ) == sv.end())
++			{
++				sv.push_back(succ);
++				preds[succ->getIndex()].push_back(node);
++			}
++		}
++	}
++
++	std::vector<Ice::CfgNode *> rpo;
++	std::vector<int> order(numNodes, -1);
++	{
++		std::vector<char> seen(numNodes, 0);
++		std::vector<std::pair<Ice::CfgNode *, size_t>> stack;
++		stack.push_back({ entry, 0 });
++		seen[entry->getIndex()] = 1;
++		while(!stack.empty())
++		{
++			auto &top = stack.back();
++			auto &sv = succs[top.first->getIndex()];
++			if(top.second < sv.size())
++			{
++				Ice::CfgNode *next = sv[top.second++];
++				if(!seen[next->getIndex()])
++				{
++					seen[next->getIndex()] = 1;
++					stack.push_back({ next, 0 });
++				}
++			}
++			else
++			{
++				rpo.push_back(top.first);
++				stack.pop_back();
++			}
++		}
++		std::reverse(rpo.begin(), rpo.end());
++		for(size_t i = 0; i < rpo.size(); i++)
++		{
++			order[rpo[i]->getIndex()] = (int)i;
++		}
++	}
++
++	std::vector<int> idom(rpo.size(), -1);
++	idom[0] = 0;
++	for(bool changed = true; changed;)
++	{
++		changed = false;
++		for(size_t i = 1; i < rpo.size(); i++)
++		{
++			int newIdom = -1;
++			for(Ice::CfgNode *p : preds[rpo[i]->getIndex()])
++			{
++				int pi = order[p->getIndex()];
++				if(pi < 0 || idom[pi] < 0) continue;
++				if(newIdom < 0)
++				{
++					newIdom = pi;
++					continue;
++				}
++				int a = pi, b = newIdom;
++				while(a != b)
++				{
++					while(a > b) a = idom[a];
++					while(b > a) b = idom[b];
++				}
++				newIdom = a;
++			}
++			if(newIdom >= 0 && idom[i] != newIdom)
++			{
++				idom[i] = newIdom;
++				changed = true;
++			}
++		}
++	}
++
++	auto dominates = [&](Ice::CfgNode *a, Ice::CfgNode *b) {
++		int ia = order[a->getIndex()], ib = order[b->getIndex()];
++		if(ia < 0 || ib < 0) return false;
++		while(ib > ia) ib = idom[ib];
++		return ib == ia;
++	};
++
++	// Pure and unable to trap, so running it once before the loop, even when
++	// the loop body would not have reached it, changes nothing but speed.
++	auto hoistable = [&](const Ice::Inst &inst) {
++		if(!inst.getDest() || defs[inst.getDest()] != 1) return false;
++		switch(inst.getKind())
++		{
++		case Ice::Inst::Arithmetic:
++			switch(llvm::cast<Ice::InstArithmetic>(inst).getOp())
++			{
++			case Ice::InstArithmetic::Udiv:
++			case Ice::InstArithmetic::Sdiv:
++			case Ice::InstArithmetic::Urem:
++			case Ice::InstArithmetic::Srem:
++				return false;
++			default:
++				return true;
++			}
++		case Ice::Inst::Assign:
++		case Ice::Inst::Cast:
++		case Ice::Inst::ExtractElement:
++		case Ice::Inst::InsertElement:
++		case Ice::Inst::Icmp:
++		case Ice::Inst::Fcmp:
++		case Ice::Inst::Select:
++		case Ice::Inst::ShuffleVector:
++			return true;
++		default:
++			return false;
++		}
++	};
++
++	bool moved = false;
++
++	// Headers from the innermost (latest in reverse post-order) outwards.
++	for(size_t hi = rpo.size(); hi-- > 1;)
++	{
++		Ice::CfgNode *h = rpo[hi];
++		std::vector<Ice::CfgNode *> latches;
++		for(Ice::CfgNode *p : preds[h->getIndex()])
++		{
++			if(dominates(h, p)) latches.push_back(p);
++		}
++		if(latches.empty()) continue;
++
++		std::vector<char> inLoop(numNodes, 0);
++		inLoop[h->getIndex()] = 1;
++		std::vector<Ice::CfgNode *> work(latches.begin(), latches.end());
++		while(!work.empty())
++		{
++			Ice::CfgNode *n = work.back();
++			work.pop_back();
++			if(inLoop[n->getIndex()]) continue;
++			inLoop[n->getIndex()] = 1;
++			for(Ice::CfgNode *p : preds[n->getIndex()]) work.push_back(p);
++		}
++
++		Ice::CfgNode *pre = nullptr;
++		int outside = 0;
++		for(Ice::CfgNode *p : preds[h->getIndex()])
++		{
++			if(!inLoop[p->getIndex()])
++			{
++				pre = p;
++				outside++;
++			}
++		}
++		if(outside != 1 || succs[pre->getIndex()].size() != 1) continue;
++		Ice::Inst *preTerm = terms[pre->getIndex()];
++		if(!preTerm || !llvm::isa<Ice::InstBr>(preTerm)) continue;
++
++		std::unordered_set<const Ice::Variable *> inside;
++		std::vector<Ice::CfgNode *> body;
++		for(Ice::CfgNode *n : rpo)
++		{
++			if(!inLoop[n->getIndex()]) continue;
++			body.push_back(n);
++			for(Ice::Inst &inst : n->getPhis())
++			{
++				if(!inst.isDeleted() && inst.getDest()) inside.insert(inst.getDest());
++			}
++			for(Ice::Inst &inst : n->getInsts())
++			{
++				if(!inst.isDeleted() && inst.getDest()) inside.insert(inst.getDest());
++			}
++		}
++
++		for(bool again = true; again;)
++		{
++			again = false;
++			for(Ice::CfgNode *n : body)
++			{
++				std::vector<Ice::Inst *> take;
++				for(Ice::Inst &inst : n->getInsts())
++				{
++					if(inst.isDeleted() || !hoistable(inst)) continue;
++					bool invariant = true;
++					for(Ice::SizeT i = 0; i < inst.getSrcSize(); i++)
++					{
++						auto *v = llvm::dyn_cast<Ice::Variable>(inst.getSrc(i));
++						if(v && inside.count(v))
++						{
++							invariant = false;
++							break;
++						}
++					}
++					if(invariant) take.push_back(&inst);
++					// Later instructions in this block may now be invariant too.
++					if(invariant) inside.erase(inst.getDest());
++				}
++				for(Ice::Inst *inst : take)
++				{
++					n->getInsts().remove(inst);
++					pre->getInsts().insert(Ice::InstList::iterator(preTerm), inst);
++					moved = again = true;
++				}
++			}
++		}
++	}
++
++	return moved;
++}
++
+ void Optimizer::analyzeUses(Ice::Cfg *function)
+ {
+ 	for(Ice::CfgNode *basicBlock : function->getNodes())
