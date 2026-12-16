@@ -1,0 +1,52 @@
+diff --git a/options/ansi/generic/file-io.cpp b/options/ansi/generic/file-io.cpp
+index 3fca367..9949cf1 100644
+--- a/options/ansi/generic/file-io.cpp
++++ b/options/ansi/generic/file-io.cpp
+@@ -153,6 +153,22 @@ int abstract_file::read(char *buffer, size_t max_size, size_t *actual_size) {
+ 		if(int e = _reset(); e)
+ 			return e;
+ 
++		// A request at least a buffer long goes straight into the caller's
++		// memory, as glibc does: one system call and one copy instead of a
++		// 4 KB read and a second copy per buffer. The buffer stays empty, so
++		// tell() and seek() see the file position as it is.
++		if(max_size >= __buffer_size) {
++			size_t io_size;
++			if(int e = io_read(buffer, max_size, &io_size); e) {
++				__status_bits |= __MLIBC_ERROR_BIT;
++				return e;
++			}
++			if(!io_size)
++				__status_bits |= __MLIBC_EOF_BIT;
++			*actual_size = io_size + unget_length;
++			return 0;
++		}
++
+ 		// Perform a read-ahead.
+ 		_ensure_allocation();
+ 		size_t io_size;
+@@ -208,6 +224,24 @@ int abstract_file::write(const char *buffer, size_t max_size, size_t *actual_siz
+ 		return 0;
+ 	}
+ 
++	// A request at least a buffer long, with nothing buffered, goes straight
++	// to the file (as glibc does): one system call and no copy into the
++	// buffer. The buffer stays empty, so the file position stays right.
++	if(_bufmode == buffer_mode::full_buffer && max_size >= __buffer_size
++			&& __dirty_begin == __dirty_end && __offset == __valid_limit
++			&& __offset == __io_offset) {
++		if(int e = _reset(); e)
++			return e;
++		__io_mode = 1;
++		size_t io_size;
++		if(int e = io_write(buffer, max_size, &io_size); e) {
++			__status_bits |= __MLIBC_ERROR_BIT;
++			return e;
++		}
++		*actual_size = io_size;
++		return 0;
++	}
++
+ 	// Flush the buffer if necessary.
+ 	if(__offset == __buffer_size) {
+ 		if(int e = _write_back(); e)
