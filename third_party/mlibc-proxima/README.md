@@ -39,6 +39,8 @@ make                                  # then builds the C programs (chello, cthr
 | `0004-use-proxima-malloc-front-cache.patch` | Leaves mlibc's own malloc and free out when `MLIBC_PROXIMA_MALLOC` is defined, so `malloc.cpp` provides them. realloc, calloc and the rest stay mlibc's. |
 | `0005-fgetc-buffer-fast-path.patch` | With `MLIBC_PROXIMA_STDIO`, fgetc and fgetc_unlocked return a byte straight from the read buffer when the last operation was a read and nothing was pushed back with ungetc. |
 | `0006-mutex-spin-before-sleep.patch` | When the mutex is held by another thread, re-reads it with `pause` up to 200 times before setting the waiters bit and sleeping on the futex, so a lock held briefly on another core is taken without two system calls. |
+| `0007-pthread-trace-check-once.patch` | pthread functions read the `MLIBC_DEBUG_PTHREAD_TRACE` setting once and keep it, instead of looking up the global config twice per call; the trace code is moved out of the fast path. |
+| `frigg/0001-large-block-colour.patch` | In frigg (mlibc's allocator, a meson subproject), large page-aligned blocks start 0 to 14 pages into their 256 KB chunk in turn, so big buffers do not all share one page offset (they did, because the kernel places big maps on 2 MB boundaries, and that made memcpy between two of them about 10x slower in QEMU). `build.sh` resets frigg and applies `patches/frigg/*.patch`. |
 
 `string-x86_64.c` can be checked on Linux: build it with `-DPX_HOST_TEST` (every name gets a
 `px_` prefix) and compare against the host's C library; it was run 300,000 random times that way,

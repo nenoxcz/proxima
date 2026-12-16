@@ -42,6 +42,15 @@ if [ ! -f "$OUT/build.ninja" ]; then
         -Duse_freestnd_hdrs=enabled -Dlibgcc_dependency=disabled \
         -Dlinux_option=disabled -Dglibc_option=enabled -Dbsd_option=disabled
 fi
+# frigg (mlibc's allocator, a meson subproject fetched by the setup above)
+# gets its own small patches, kept in patches/frigg
+FRIGG="$SRC/subprojects/frigg"
+if [ -d "$FRIGG/.git" ]; then
+    git -C "$FRIGG" checkout -q -f -- .
+    for p in "$HERE"/patches/frigg/*.patch; do
+        [ -f "$p" ] && git -C "$FRIGG" apply "$p"
+    done
+fi
 ninja -C "$OUT"
 DESTDIR="$SYSROOT" meson install -C "$OUT" --quiet
 echo "mlibc installed in $SYSROOT/usr"

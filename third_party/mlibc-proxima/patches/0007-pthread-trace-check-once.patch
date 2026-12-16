@@ -1,0 +1,63 @@
+diff --git a/options/posix/generic/pthread.cpp b/options/posix/generic/pthread.cpp
+index 97365b1..f4c4fa0 100644
+--- a/options/posix/generic/pthread.cpp
++++ b/options/posix/generic/pthread.cpp
+@@ -30,20 +30,50 @@
+ #include <mlibc/time-helpers.hpp>
+ #include <mlibc/global-config.hpp>
+ 
++// Proxima: every pthread call opens with SCOPE_TRACE(), which used to ask
++// globalConfig() twice (an out-of-line call through a lazy initializer each
++// time) to find out that tracing is off. Read the setting once and keep it
++// in a plain flag, so the common case is one load and one branch.
++namespace {
++	// 0: not read yet, 1: off, 2: MLIBC_DEBUG_PTHREAD_TRACE is set
++	int pthread_trace_state = 0;
++
++	[[gnu::noinline]] bool read_pthread_trace() {
++		bool on = mlibc::globalConfig().debugPthreadTrace;
++		__atomic_store_n(&pthread_trace_state, on ? 2 : 1, __ATOMIC_RELAXED);
++		return on;
++	}
++
++	inline bool pthread_trace() {
++		int s = __atomic_load_n(&pthread_trace_state, __ATOMIC_RELAXED);
++		if (__builtin_expect(s == 1, 1))
++			return false;
++		if (s == 2)
++			return true;
++		return read_pthread_trace();
++	}
++
++	[[gnu::noinline]] void trace_enter(const char *file, int line, const char *function) {
++		mlibc::infoLogger() << "trace: Enter scope "
++				<< file << ":" << line << " (in function "
++				<< function << ")" << frg::endlog;
++	}
++
++	[[gnu::noinline]] void trace_exit() {
++		mlibc::infoLogger() << "trace: Exit scope" << frg::endlog;
++	}
++} // namespace
++
+ struct ScopeTrace {
+ 	ScopeTrace(const char *file, int line, const char *function)
+ 	: _file(file), _line(line), _function(function) {
+-		if(!mlibc::globalConfig().debugPthreadTrace)
+-			return;
+-		mlibc::infoLogger() << "trace: Enter scope "
+-				<< _file << ":" << _line << " (in function "
+-				<< _function << ")" << frg::endlog;
++		if(__builtin_expect(pthread_trace(), 0))
++			trace_enter(_file, _line, _function);
+ 	}
+ 
+ 	~ScopeTrace() {
+-		if(!mlibc::globalConfig().debugPthreadTrace)
+-			return;
+-		mlibc::infoLogger() << "trace: Exit scope" << frg::endlog;
++		if(__builtin_expect(pthread_trace(), 0))
++			trace_exit();
+ 	}
+ 
+ private:

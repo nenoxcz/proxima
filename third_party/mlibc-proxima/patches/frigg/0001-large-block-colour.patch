@@ -1,0 +1,22 @@
+diff --git a/include/frg/sharded_slab.hpp b/include/frg/sharded_slab.hpp
+index 1c92c03..21a0be3 100644
+--- a/include/frg/sharded_slab.hpp
++++ b/include/frg/sharded_slab.hpp
+@@ -710,6 +710,17 @@ private:
+ 		// Object starts after chunk_header, aligned to at least the page boundary for large objects.
+ 		size_t object_alignment = (alignment < page_size) ? page_size : alignment;
+ 		size_t first_offset = (sizeof(chunk_header) + object_alignment - 1) & ~(object_alignment - 1);
++		// Proxima: unless the caller asked for more alignment, start each large
++		// object a rotating number of pages ("colour") after its header. The
++		// mappings all come chunk-aligned, so without this every large buffer
++		// starts at the same offset, and two buffers used together (a copy from
++		// one into the other) keep evicting each other from the same TLB and
++		// cache sets.
++		if (object_alignment == page_size) {
++			static_assert(chunk_boundary >= 16 * page_size);
++			static unsigned int colour_next;
++			first_offset += (__atomic_fetch_add(&colour_next, 1, __ATOMIC_RELAXED) % 15) * page_size;
++		}
+ 
+ 		auto mapping = FRG_TRY(map_aligned(first_offset + size, chunk_boundary));
+ 		auto chunk = reinterpret_cast<chunk_header *>(mapping.address);
