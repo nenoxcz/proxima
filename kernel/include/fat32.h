@@ -42,6 +42,8 @@ int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx)
 #define FSE_PERM   -4
 #define FSE_NOENT  -5
 #define FSE_EXISTS -6
+extern uint64_t fs_lock_sleeps, fs_lock_busy;   // for `locks`
+#define FSE_BUSY   -7   // a sleeping program holds the writer lock (shell only)
 
 // Flags for fat32_write_file
 #define FSW_ROOT     0x01   // may change read-only and system files

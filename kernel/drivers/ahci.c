@@ -288,8 +288,8 @@ void ahci_irq_enable(void) {
 // One command: READ DMA EXT or WRITE DMA EXT of count sectors, gathered
 // from (or scattered to) nprd physical pieces, each an even number of
 // bytes. Every slot's command table has room for AHCI_MAX_PRD pieces (256
-// bytes: 128 of header, 16 per piece). may_sleep: the caller holds no lock
-// and nothing spins waiting on it (see Disk Hop above).
+// bytes: 128 of header, 16 per piece). may_sleep: nothing that cannot sleep
+// spins waiting on this command (see Disk Hop above, fat32.c Writer Hop).
 static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
                     const uint32_t* prd_bytes, int nprd, int write, int may_sleep) {
     if (hba == NULL || count == 0 || count > 8192 || nprd < 1 || nprd > AHCI_MAX_PRD) return 0;
@@ -373,10 +373,19 @@ static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
 uint64_t ahci_writes;   // sectors written, for `locks`
 uint64_t ahci_cmds;     // commands sent, reads and writes
 
+// A program's disk command may sleep while it fills the file cache or saves
+// a file (disk_sleep, set inside a system call). Reads into the sector cache
+// never do: others spin on a sector being filled.
+static int may_sleep_now(void) {
+    if (!smp_percpu_ready) return 0;
+    process_t* p = current_process;
+    return p && p->in_sys && p->disk_sleep;
+}
+
 static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
     uint64_t phys = (uint64_t)buf - HHDM_OFFSET;
     uint32_t bytes = count * 512;
-    int ok = ahci_cmd(lba, count, &phys, &bytes, 1, write, 0);
+    int ok = ahci_cmd(lba, count, &phys, &bytes, 1, write, write && may_sleep_now());
     __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
     if (ok && write) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
     return ok;
@@ -392,8 +401,7 @@ int ahci_write(uint64_t lba, uint32_t count, const uint16_t* buf) {
 
 int ahci_rw_pieces(uint64_t lba, uint32_t count, const uint64_t* phys,
                    const uint32_t* bytes, int n, int write) {
-    int ok = ahci_cmd(lba, count, phys, bytes, n, write, !write && smp_percpu_ready && current_process &&
-                                                       current_process->disk_sleep);
+    int ok = ahci_cmd(lba, count, phys, bytes, n, write, may_sleep_now());
     __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
     if (ok && write) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
     return ok;

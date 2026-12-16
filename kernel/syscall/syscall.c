@@ -946,7 +946,10 @@ static void sys_ring_enter(struct regs* r) {
 void syscall_handler(struct regs* r) {
     uint64_t n = r->rax;
     if (n < SYS_COUNT && syscall_table[n]) {
+        process_t* me = current_process;
+        if (me) me->in_sys = 1;
         run_call(n, r);
+        if (me) me->in_sys = 0;
     } else {
         r->rax = (uint64_t)-1;
     }

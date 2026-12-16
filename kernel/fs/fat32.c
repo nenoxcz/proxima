@@ -9,6 +9,8 @@
 #include "bcache.h"
 #include "spinlock.h"
 #include "rtc.h"
+#include "smp.h"
+#include "sched.h"
 
 
 typedef struct {
@@ -80,11 +82,148 @@ static uint32_t fat32_num_fats = 0;
 static uint32_t fat32_clusters = 0;      // highest cluster number + 1
 static uint64_t fat32_fsinfo_lba = 0;
 
-// Writers take fs_lock and keep fs_seq odd while they change directory or
-// FAT sectors in the sector cache. Readers take no lock: a lookup that saw
-// fs_seq change under it looks again.
-static spinlock_t fs_lock = SPINLOCK_INIT;
+// Writers take the writer lock and keep fs_seq odd while they change
+// directory or FAT sectors in the sector cache. Readers take no lock: a
+// lookup that saw fs_seq change under it looks again.
+//
+// Writer Hop (26th stage): a program saving a file (inside a system call)
+// holds the lock as a sleeper: its disk commands may give the core away
+// while the disk works, and others that want the lock, or wait for fs_seq
+// to settle, sleep until it is let go. Kernel code that cannot sleep (the
+// shell runs inside the keyboard interrupt) holds it with interrupts off as
+// before, spins while another core finishes, and gives up with FSE_BUSY
+// when the holder is a sleeping program that only this core can wake.
+#define FS_FREE   0
+#define FS_SPIN   1      // held by code that cannot sleep, interrupts off
+#define FS_SLEEPY 2      // held by a program that may sleep
+#define FS_WAITERS 16
+static volatile int fs_lock_state;
+static process_t* volatile fs_holder;           // the sleepy holder
+static process_t* volatile fs_waiters[FS_WAITERS];
+static uint64_t fs_spin_flags;                  // the spinning holder's interrupt flag
+static int fs_saved_sleep;                      // the sleepy holder's disk_sleep before
 static volatile uint32_t fs_seq;
+uint64_t fs_lock_sleeps;   // waits that slept, for `locks`
+uint64_t fs_lock_busy;     // shell commands that found a sleeping holder
+
+static inline uint64_t fs_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+// The current program, when it is inside a system call and so may sleep
+static process_t* fs_sleeper(void) {
+    if (!smp_percpu_ready) return NULL;
+    process_t* p = current_process;
+    return p && p->in_sys ? p : NULL;
+}
+
+// Wake everyone waiting for the lock (any core, any context)
+static void fs_wake_waiters(void) {
+    for (int i = 0; i < FS_WAITERS; i++) {
+        if (!__atomic_load_n(&fs_waiters[i], __ATOMIC_RELAXED)) continue;
+        process_t* w = __atomic_exchange_n(&fs_waiters[i], NULL, __ATOMIC_SEQ_CST);
+        if (w) sched_wake(w);
+    }
+}
+
+// Sleep until the lock is let go. The 2 ms limit is a backstop for a full
+// waiter list; the release wakes everyone on it.
+static void fs_doze(process_t* me) {
+    __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
+    int slot = -1;
+    for (int i = 0; i < FS_WAITERS && slot < 0; i++) {
+        process_t* e = NULL;
+        if (__atomic_compare_exchange_n(&fs_waiters[i], &e, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+            slot = i;
+    }
+    // Looked at again after joining: a release before this woke nobody
+    if (__atomic_load_n(&fs_lock_state, __ATOMIC_SEQ_CST) != FS_FREE) {
+        __atomic_add_fetch(&fs_lock_sleeps, 1, __ATOMIC_RELAXED);
+        sched_wait(2);
+    }
+    if (slot >= 0) {
+        process_t* e = me;
+        __atomic_compare_exchange_n(&fs_waiters[slot], &e, NULL, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    }
+}
+
+// For code that cannot sleep and finds the lock taken: 1 when waiting any
+// longer could never end (a sleeping holder whose core is this one) or has
+// gone on for 100 ms; *until starts at 0
+static int fs_give_up(uint64_t* until) {
+    if (__atomic_load_n(&fs_lock_state, __ATOMIC_ACQUIRE) != FS_SLEEPY) return 0;
+    process_t* h = __atomic_load_n(&fs_holder, __ATOMIC_ACQUIRE);
+    if (h && smp_percpu_ready && __atomic_load_n(&h->home, __ATOMIC_ACQUIRE) == this_cpu()->index)
+        return 1;
+    uint64_t now = fs_rdtsc();
+    if (!*until) *until = now + 100ull * 3000000ull;   // about 100 ms at 3 GHz
+    return now > *until;
+}
+
+// Take the lock: FS_SLEEPY or FS_SPIN by how it was taken, 0 when it can't
+// be had here (only code that cannot sleep)
+static int fs_lock(void) {
+    process_t* me = fs_sleeper();
+    if (me) {
+        me->kill_hold++;           // a kill waits until the lock is let go
+        for (;;) {
+            int z = FS_FREE;
+            if (__atomic_compare_exchange_n(&fs_lock_state, &z, FS_SLEEPY, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+            fs_doze(me);
+        }
+        __atomic_store_n(&fs_holder, me, __ATOMIC_RELEASE);
+        fs_saved_sleep = me->disk_sleep;
+        me->disk_sleep = 1;        // its disk commands may sleep (ahci.c)
+        return FS_SLEEPY;
+    }
+    uint64_t fl = irq_save();
+    uint64_t until = 0;
+    for (;;) {
+        int z = FS_FREE;
+        if (__atomic_compare_exchange_n(&fs_lock_state, &z, FS_SPIN, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+        if (fs_give_up(&until)) {
+            irq_restore(fl);
+            __atomic_add_fetch(&fs_lock_busy, 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+        __asm__ volatile("pause");
+    }
+    fs_spin_flags = fl;
+    return FS_SPIN;
+}
+
+static void fs_unlock(int how) {
+    if (how == FS_SLEEPY) {
+        process_t* me = fs_holder;
+        me->disk_sleep = fs_saved_sleep;
+        __atomic_store_n(&fs_holder, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&fs_lock_state, FS_FREE, __ATOMIC_SEQ_CST);
+        fs_wake_waiters();
+        me->kill_hold--;
+    } else {
+        uint64_t fl = fs_spin_flags;
+        __atomic_store_n(&fs_lock_state, FS_FREE, __ATOMIC_SEQ_CST);
+        fs_wake_waiters();
+        irq_restore(fl);
+    }
+}
+
+// fs_seq is odd: a writer is busy. Sleep or spin until it may have
+// finished; 0 when code that cannot sleep has to give up.
+static int fs_wait_writer(uint64_t* until) {
+    process_t* me = fs_sleeper();
+    if (me) { fs_doze(me); return 1; }
+    if (fs_give_up(until)) {
+        __atomic_add_fetch(&fs_lock_busy, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    __asm__ volatile("pause");
+    return 1;
+}
 
 static uint64_t cluster_to_lba(uint32_t cluster) {
     return fat32_data_lba + (uint64_t)(cluster - 2) * fat32_spc;
@@ -289,9 +428,13 @@ int fat32_stat(const char* name, const char* ext,
                uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr) {
     if (!fat32_ready) return 0;
     struct find_ctx f;
+    uint64_t until = 0;
     for (;;) {
         uint32_t seq = __atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE);
-        if (seq & 1) { __asm__ volatile("pause"); continue; }
+        if (seq & 1) {
+            if (!fs_wait_writer(&until)) return 0;
+            continue;
+        }
         f = (struct find_ctx){ name, ext, 0, 0, 0, 0 };
         walk_root(find_cb, &f);
         if (__atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE) == seq) break;
@@ -482,7 +625,7 @@ static uint32_t fat_get_w(uint32_t c, uint8_t* scratch) {
 // flushes before the directory entry that points at a new chain goes out,
 // and again before it lets go of fs_lock, so the disk never shows an entry
 // pointing at a chain the FAT does not have yet.
-#define FAT_DIRTY_MAX 32
+#define FAT_DIRTY_MAX 256
 static uint64_t fat_dirty[FAT_DIRTY_MAX];
 static const uint8_t* fat_dirty_data[FAT_DIRTY_MAX];
 static int fat_dirty_n;
@@ -518,6 +661,16 @@ static int fat_flush(uint8_t* buf, uint32_t max_run) {
     return ok;
 }
 
+// Put a cached FAT sector on the dirty list (once). 0 on a disk error.
+static int fat_mark(uint64_t lba, const uint8_t* s, uint8_t* scratch) {
+    for (int i = 0; i < fat_dirty_n; i++) if (fat_dirty[i] == lba) return 1;
+    if (fat_dirty_n == FAT_DIRTY_MAX && !fat_flush(scratch, 1)) return 0;
+    fat_dirty[fat_dirty_n] = lba;
+    fat_dirty_data[fat_dirty_n] = s;
+    fat_dirty_n++;
+    return 1;
+}
+
 // Set one FAT entry. A sector in the sector cache waits in the dirty list;
 // one that only exists in scratch (cache full) goes to every FAT copy now.
 static int fat_set(uint32_t c, uint32_t v, uint8_t* scratch) {
@@ -528,18 +681,9 @@ static int fat_set(uint32_t c, uint32_t v, uint8_t* scratch) {
     uint32_t* e = &((uint32_t*)s)[(off % 512) / 4];
     __atomic_store_n(e, (*e & 0xF0000000) | (v & 0x0FFFFFFF), __ATOMIC_RELEASE);
     __atomic_add_fetch(&fat32_fat_marks, 1, __ATOMIC_RELAXED);
-    if (s != scratch) {
-        for (int i = 0; i < fat_dirty_n; i++) if (fat_dirty[i] == lba) return 1;
-        if (fat_dirty_n == FAT_DIRTY_MAX) {
-            // List full: send it now, one sector at a time (scratch is
-            // free here, the entry above is already in the cached sector)
-            if (!fat_flush(scratch, 1)) return 0;
-        }
-        fat_dirty[fat_dirty_n] = lba;
-        fat_dirty_data[fat_dirty_n] = s;
-        fat_dirty_n++;
-        return 1;
-    }
+    // A full list goes out one sector at a time (scratch is free here, the
+    // entry above is already in the cached sector)
+    if (s != scratch) return fat_mark(lba, s, scratch);
     for (uint32_t f = 0; f < fat32_num_fats; f++)
         if (!ahci_write(lba + (uint64_t)f * fat32_fat_size, 1, (const uint16_t*)s)) return 0;
     __atomic_add_fetch(&fat32_fat_sectors_out, fat32_num_fats, __ATOMIC_RELAXED);
@@ -559,17 +703,27 @@ static void count_free(uint8_t* scratch) {
         uint32_t per = 4096 / 4;                     // entries per page
         int64_t n = 0;
         int ok = 1;
+        uint32_t lowest = 0;                         // first free cluster from 3
         for (uint32_t base = 0; ok && base < fat32_clusters; base += per) {
             uint32_t entries = fat32_clusters - base < per ? fat32_clusters - base : per;
             uint32_t secs = (entries * 4 + 511) / 512;
             ok = ahci_read(fat32_fat_lba + base / 128, secs, (uint16_t*)buf);
             for (uint32_t i = 0; ok && i < entries; i++) {
                 uint32_t c = base + i;
-                if (c >= 2 && (buf[i] & 0x0FFFFFFF) == FAT_FREE) n++;
+                if (c >= 2 && (buf[i] & 0x0FFFFFFF) == FAT_FREE) {
+                    n++;
+                    if (!lowest && c >= 3) lowest = c;
+                }
             }
         }
         pmm_free_page(pg);
-        if (ok) { free_count = n; return; }
+        if (ok) {
+            free_count = n;
+            // The first search starts at the first free cluster instead of
+            // walking (and caching) every full FAT sector before it
+            if (lowest > alloc_hint) alloc_hint = lowest;
+            return;
+        }
     }
     // No page or a read failed: the old way, through the sector cache
     int64_t n = 0;
@@ -581,19 +735,55 @@ static void count_free(uint8_t* scratch) {
 // Find n free clusters, link them into a chain and end it. Returns the
 // first cluster, 0 if the disk is full. Nothing on the disk points at the
 // chain yet.
+//
+// One FAT sector (128 entries) at a time: the sector is looked up and put
+// on the dirty list once, and the entries are found and linked in place.
+// Per entry that was three sector-cache lookups and two dirty-list scans
+// (a 4 MB file on 512-byte clusters is 8192 entries). A sector only in
+// scratch (the cache is full) goes entry by entry the old way.
+#define FAT_PER_SEC 128
 static uint32_t alloc_chain(uint32_t n, uint8_t* scratch) {
     count_free(scratch);
     if (n == 0 || free_count < n) return 0;
     uint32_t first = 0, prev = 0, got = 0;
     uint32_t c = alloc_hint;
-    for (uint32_t tried = 0; got < n && tried < fat32_clusters; tried++, c++) {
+    uint32_t tried = 0;
+    while (got < n && tried < fat32_clusters) {
         if (c < 3 || c >= fat32_clusters) c = 3;
-        if (fat_get_w(c, scratch) != FAT_FREE) continue;
-        if (!fat_set(c, FAT_EOC, scratch)) return 0;
-        if (prev) { if (!fat_set(prev, c, scratch)) return 0; }
-        else first = c;
-        prev = c;
-        got++;
+        uint64_t lba = fat32_fat_lba + c / FAT_PER_SEC;
+        uint8_t* sec = sec_ref(lba, scratch);
+        if (!sec) return 0;
+        if (sec == scratch) {                  // the old way, this one entry
+            if (fat_get_w(c, scratch) == FAT_FREE) {
+                if (!fat_set(c, FAT_EOC, scratch)) return 0;
+                if (prev) { if (!fat_set(prev, c, scratch)) return 0; }
+                else first = c;
+                prev = c;
+                got++;
+            }
+            c++; tried++;
+            continue;
+        }
+        uint32_t* e = (uint32_t*)sec;
+        uint32_t end = (c / FAT_PER_SEC + 1) * FAT_PER_SEC;
+        if (end > fat32_clusters) end = fat32_clusters;
+        int changed = 0;
+        for (; c < end && got < n; c++, tried++) {
+            uint32_t* x = &e[c % FAT_PER_SEC];
+            uint32_t v = *x;
+            if ((v & 0x0FFFFFFF) != FAT_FREE) continue;
+            __atomic_store_n(x, (v & 0xF0000000) | FAT_EOC, __ATOMIC_RELEASE);
+            if (!prev) first = c;
+            else if (prev / FAT_PER_SEC == c / FAT_PER_SEC) {
+                uint32_t* y = &e[prev % FAT_PER_SEC];
+                __atomic_store_n(y, (*y & 0xF0000000) | c, __ATOMIC_RELEASE);
+            } else if (!fat_set(prev, c, scratch)) return 0;   // the sector before
+            prev = c;
+            got++;
+            changed = 1;
+            __atomic_add_fetch(&fat32_fat_marks, 1, __ATOMIC_RELAXED);
+        }
+        if (changed && !fat_mark(lba, sec, scratch)) return 0;
     }
     if (got < n) return 0;
     alloc_hint = c;
@@ -601,15 +791,39 @@ static uint32_t alloc_chain(uint32_t n, uint8_t* scratch) {
     return first;
 }
 
+// Free a chain, a FAT sector at a time while it stays in one sector
 static void free_chain(uint32_t c, uint8_t* scratch) {
     uint32_t guard = 0;
-    while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard++ < fat32_clusters) {
-        uint32_t next = fat_get_w(c, scratch);
-        fat_set(c, FAT_FREE, scratch);
-        mark_stale(c);
-        free_count++;
-        __atomic_add_fetch(&fat32_clusters_freed, 1, __ATOMIC_RELAXED);
-        c = next;
+    while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard < fat32_clusters) {
+        uint64_t lba = fat32_fat_lba + c / FAT_PER_SEC;
+        uint8_t* sec = sec_ref(lba, scratch);
+        if (!sec) return;
+        if (sec == scratch) {                  // the old way, this one entry
+            uint32_t next = fat_get_w(c, scratch);
+            fat_set(c, FAT_FREE, scratch);
+            mark_stale(c);
+            free_count++;
+            guard++;
+            __atomic_add_fetch(&fat32_clusters_freed, 1, __ATOMIC_RELAXED);
+            c = next;
+            continue;
+        }
+        uint32_t* e = (uint32_t*)sec;
+        uint32_t here = c / FAT_PER_SEC, freed = 0;
+        do {
+            uint32_t* x = &e[c % FAT_PER_SEC];
+            uint32_t v = *x;
+            __atomic_store_n(x, v & 0xF0000000, __ATOMIC_RELEASE);
+            mark_stale(c);
+            freed++;
+            guard++;
+            c = v & 0x0FFFFFFF;
+        } while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard < fat32_clusters &&
+                 c / FAT_PER_SEC == here);
+        free_count += freed;
+        __atomic_add_fetch(&fat32_clusters_freed, freed, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&fat32_fat_marks, freed, __ATOMIC_RELAXED);
+        if (!fat_mark(lba, sec, scratch)) return;
     }
 }
 
@@ -742,8 +956,10 @@ static void upcase_into(uint8_t* dst, const char* src, int n) {
     for (; i < n; i++) dst[i] = ' ';
 }
 
-static void begin_write(uint64_t* fl) {
-    *fl = spin_lock_irqsave(&fs_lock);
+// Returns how the lock was taken (for end_write), 0 when it can't be had
+static int begin_write(void) {
+    int how = fs_lock();
+    if (!how) return 0;
     if (!stale_map) {
         uint32_t bytes = (fat32_clusters + 7) / 8;
         uint8_t* m = (uint8_t*)kmalloc(bytes);
@@ -753,11 +969,12 @@ static void begin_write(uint64_t* fl) {
         }
     }
     __atomic_add_fetch(&fs_seq, 1, __ATOMIC_ACQ_REL);   // odd: changing
+    return how;
 }
 
-static void end_write(uint64_t fl) {
+static void end_write(int how) {
     __atomic_add_fetch(&fs_seq, 1, __ATOMIC_ACQ_REL);   // even again
-    spin_unlock_irqrestore(&fs_lock, fl);
+    fs_unlock(how);
 }
 
 static int entry_locked(const fat32_dirent_t* d, uint32_t flags) {
@@ -777,8 +994,8 @@ int fat32_write_file(const char* name, const char* ext,
     uint8_t* scratch = page + 7 * 512;
     uint8_t* joined = NULL;
 
-    uint64_t fl;
-    begin_write(&fl);
+    int how = begin_write();
+    if (!how) { pmm_free_page(pg); return FSE_BUSY; }
     int rc = FSE_IO;
     dir_pos_t pos;
     if (!dir_find(name, ext, &pos, scratch)) goto out;
@@ -856,7 +1073,7 @@ int fat32_write_file(const char* name, const char* ext,
     rc = FSE_OK;
 out:
     if (!fat_flush(page, 8) && rc == FSE_OK) rc = FSE_IO;
-    end_write(fl);
+    end_write(how);
     if (joined) kfree(joined);
     pmm_free_page(pg);
     return rc;
@@ -867,8 +1084,8 @@ int fat32_delete(const char* name, const char* ext, uint32_t flags) {
     void* pg = pmm_alloc_page();
     if (!pg) return FSE_SPACE;
     uint8_t* scratch = (uint8_t*)((uint64_t)pg + HHDM_OFFSET);
-    uint64_t fl;
-    begin_write(&fl);
+    int how = begin_write();
+    if (!how) { pmm_free_page(pg); return FSE_BUSY; }
     int rc = FSE_IO;
     dir_pos_t pos;
     if (!dir_find(name, ext, &pos, scratch)) goto out;
@@ -886,7 +1103,7 @@ int fat32_delete(const char* name, const char* ext, uint32_t flags) {
     rc = FSE_OK;
 out:
     if (!fat_flush(scratch, 8) && rc == FSE_OK) rc = FSE_IO;
-    end_write(fl);
+    end_write(how);
     pmm_free_page(pg);
     return rc;
 }
@@ -896,8 +1113,8 @@ int fat32_set_attr(const char* name, const char* ext, uint8_t set, uint8_t clear
     void* pg = pmm_alloc_page();
     if (!pg) return FSE_SPACE;
     uint8_t* scratch = (uint8_t*)((uint64_t)pg + HHDM_OFFSET);
-    uint64_t fl;
-    begin_write(&fl);
+    int how = begin_write();
+    if (!how) { pmm_free_page(pg); return FSE_BUSY; }
     int rc = FSE_IO;
     dir_pos_t pos;
     if (!dir_find(name, ext, &pos, scratch)) goto out;
@@ -909,7 +1126,7 @@ int fat32_set_attr(const char* name, const char* ext, uint8_t set, uint8_t clear
     d->attr = (uint8_t)((d->attr & ~(clear & keep)) | (set & keep));
     if (ahci_write(pos.lba, 1, (const uint16_t*)sec)) rc = FSE_OK;
 out:
-    end_write(fl);
+    end_write(how);
     pmm_free_page(pg);
     return rc;
 }
@@ -920,9 +1137,11 @@ void fat32_space(uint64_t* free_bytes, uint64_t* total_bytes) {
     if (free_count < 0) {
         void* pg = pmm_alloc_page();
         if (!pg) return;
-        uint64_t fl = spin_lock_irqsave(&fs_lock);
-        count_free((uint8_t*)((uint64_t)pg + HHDM_OFFSET));
-        spin_unlock_irqrestore(&fs_lock, fl);
+        int how = fs_lock();
+        if (how) {
+            count_free((uint8_t*)((uint64_t)pg + HHDM_OFFSET));
+            fs_unlock(how);
+        }
         pmm_free_page(pg);
     }
     *free_bytes = (uint64_t)free_count * fat32_cluster_bytes;

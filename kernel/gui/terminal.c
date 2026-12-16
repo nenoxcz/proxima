@@ -238,6 +238,7 @@ static int fs_report(int rc, const char* done) {
     case FSE_SPACE: terminal_puts("Disk full.\n"); return 0;
     case FSE_NAME: terminal_puts("Names are 8.3: up to 8 letters, a dot, up to 3.\n"); return 0;
     case FSE_EXISTS: return 1;
+    case FSE_BUSY: terminal_puts("A program is saving a file; try again in a moment.\n"); return 0;
     default: terminal_puts("Disk error.\n"); return 0;
     }
 }
@@ -835,6 +836,9 @@ static void cmd_locks(const char* arg) {
     locks_out("disk interrupts: ");
     locks_num(ahci_irqs, 1); locks_out(", program waits slept: ");
     locks_num(ahci_sleeps, 1); locks_out("\n");
+    locks_out("file system lock waits slept: ");
+    locks_num(fs_lock_sleeps, 1); locks_out(", shell gave up: ");
+    locks_num(fs_lock_busy, 1); locks_out("\n");
 }
 
 // --- Shell: short commands that chain like a line of thought ---------------

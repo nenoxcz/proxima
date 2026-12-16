@@ -112,6 +112,9 @@ typedef struct process {
     // is published (others wait on it)
     int disk_sleep;
     int kill_hold;
+    // Inside a system call: kernel code running for this program may sleep
+    // (an interrupt handler borrowing the core may not)
+    int in_sys;
 } process_t;
 
 // The process that owns p's memory and files
