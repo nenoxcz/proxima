@@ -1,0 +1,500 @@
+--- a/src/Reactor/SIMD.hpp
++++ b/src/Reactor/SIMD.hpp
+@@ -177,6 +177,15 @@
+ 	// (N, N, N, N)
+ 	bool hasStaticEqualOffsets() const;
+ 
++	// Proxima: true if the offsets are known at compile time to be
++	// N+0*step .. N+3*step, even when N itself is only known at run time
++	// (dynamic offsets whose lanes step by a known amount).
++	bool hasKnownSequentialOffsets(unsigned int step) const;
++
++	// Proxima: add per-lane offsets i whose lanes are known (when known is
++	// true) to step by laneStepOfI: i[n] == i[0] + n * laneStepOfI.
++	void addLinear(SIMD::Int i, bool known, int laneStepOfI);
++
+ 	template<typename T>
+ 	inline T Load(OutOfBoundsBehavior robustness, SIMD::Int mask, bool atomic = false, std::memory_order order = std::memory_order_relaxed, int alignment = sizeof(float));
+ 
+@@ -215,6 +224,15 @@
+ 	bool hasDynamicLimit = false;    // True if dynamicLimit is non-zero.
+ 	bool hasDynamicOffsets = false;  // True if any dynamicOffsets are non-zero.
+ 	bool isBasePlusOffset = false;   // True if this uses base+offset. False if this is a collection of Pointers
++
++	// Proxima: dynamicOffsets[n] == dynamicOffsets[0] + n * laneStep, when
++	// laneStepKnown. All-zero dynamic offsets step by 0.
++	bool laneStepKnown = true;
++	int laneStep = 0;
++
++	// Proxima: set by the caller of Load/Store when the mask is known at
++	// compile time to have every lane on.
++	bool staticAllLanes = false;
+ };
+ 
+ }  // namespace SIMD
+@@ -581,6 +599,27 @@
+ 			// lane is active and in bounds and the lanes sit side by side, one
+ 			// vector load does what four branchy scalar loads would.
+ 			T out;
++			if(hasKnownSequentialOffsets(sizeof(float)))
++			{
++				// Proxima: the shader says the lanes sit side by side
++				// (buffer[gl_GlobalInvocationID.x]), so no run-time check of
++				// the offsets. With every lane statically on and no bounds
++				// checks wanted, it is a plain vector load.
++				auto first = scalar::Pointer<T>(&base[Extract(dynamicOffsets, 0) + staticOffsets[0]]);
++				if(staticAllLanes && robustness == OutOfBoundsBehavior::UndefinedBehavior)
++				{
++					return rr::Load(first, alignment, false, order);
++				}
++				If(SignMask(mask) == 0xF)
++				{
++					out = rr::Load(first, alignment, false, order);
++				}
++				Else
++				{
++					out = Gather(scalar::Pointer<EL>(base), offs, mask, alignment, zeroMaskedLanes);
++				}
++				return out;
++			}
+ 			auto rel = offs - Swizzle(offs, 0x0000);  // lane 0 everywhere, one shuffle
+ 			auto ok = CmpEQ(rel, SIMD::Int(0, 4, 8, 12)) & mask;
+ 			If(SignMask(ok) == 0xF)
+@@ -710,6 +749,24 @@
+ 		{
+ 			// Proxima: run-time sequential offsets with every lane active and
+ 			// in bounds -> one vector store (see Load above).
++			if(hasKnownSequentialOffsets(sizeof(float)))
++			{
++				auto first = scalar::Pointer<T>(&base[Extract(dynamicOffsets, 0) + staticOffsets[0]]);
++				if(staticAllLanes && robustness == OutOfBoundsBehavior::UndefinedBehavior)
++				{
++					rr::Store(val, first, alignment, false, order);
++					return;
++				}
++				If(SignMask(mask) == 0xF)
++				{
++					rr::Store(val, first, alignment, false, order);
++				}
++				Else
++				{
++					Scatter(scalar::Pointer<EL>(base), val, offs, mask, alignment);
++				}
++				return;
++			}
+ 			auto rel = offs - Swizzle(offs, 0x0000);  // lane 0 everywhere, one shuffle
+ 			auto ok = CmpEQ(rel, SIMD::Int(0, 4, 8, 12)) & mask;
+ 			If(SignMask(ok) == 0xF)
+--- a/src/Reactor/SIMD.cpp
++++ b/src/Reactor/SIMD.cpp
+@@ -926,6 +926,7 @@
+     , hasDynamicLimit(true)
+     , hasDynamicOffsets(true)
+     , isBasePlusOffset(true)
++    , laneStepKnown(false)
+ {}
+ 
+ SIMD::Pointer::Pointer(scalar::Pointer<Byte> base, unsigned int limit, SIMD::Int offset)
+@@ -937,6 +938,7 @@
+     , hasDynamicLimit(false)
+     , hasDynamicOffsets(true)
+     , isBasePlusOffset(true)
++    , laneStepKnown(false)
+ {}
+ 
+ SIMD::Pointer::Pointer(std::vector<scalar::Pointer<Byte>> pointers)
+@@ -975,6 +977,7 @@
+ 	{
+ 		dynamicOffsets += i;
+ 		hasDynamicOffsets = true;
++		laneStepKnown = false;
+ 	}
+ 	else
+ 	{
+@@ -983,6 +986,38 @@
+ 	return *this;
+ }
+ 
++void SIMD::Pointer::addLinear(SIMD::Int i, bool known, int laneStepOfI)
++{
++	bool wasKnown = isBasePlusOffset && laneStepKnown;
++	*this += i;
++	if(wasKnown && known)
++	{
++		laneStepKnown = true;
++		laneStep += laneStepOfI;
++	}
++}
++
++bool SIMD::Pointer::hasKnownSequentialOffsets(unsigned int step) const
++{
++	ASSERT_MSG(isBasePlusOffset, "No offsets for this type of pointer");
++	if(!hasDynamicOffsets)
++	{
++		return hasStaticSequentialOffsets(step);
++	}
++	if(!laneStepKnown)
++	{
++		return false;
++	}
++	for(int i = 1; i < SIMD::Width; i++)
++	{
++		if(staticOffsets[i] - staticOffsets[0] + i * laneStep != i * int32_t(step))
++		{
++			return false;
++		}
++	}
++	return true;
++}
++
+ SIMD::Pointer SIMD::Pointer::operator+(SIMD::Int i)
+ {
+ 	SIMD::Pointer p = *this;
+--- a/src/Pipeline/SpirvShader.hpp
++++ b/src/Pipeline/SpirvShader.hpp
+@@ -1528,6 +1528,19 @@
+ 	void EmitInstructions(InsnIterator begin, InsnIterator end);
+ 	void EmitInstruction(InsnIterator insn);
+ 
++	// Proxima: per-lane step tracking. A value v with step s has
++	// v[n] == v[0] + n * s in every SIMD lane n (s == 0: the same in every
++	// lane). Built from the compute built-ins and carried through integer
++	// add, sub, mul and shift by constants, so buffer[gl_GlobalInvocationID.x]
++	// is known to be lane-sequential when the shader is built.
++	static constexpr int kLaneStepUnknown = INT32_MIN;
++	bool laneStepOf(Object::ID id, uint32_t component, int &step) const;
++	std::vector<int> builtinLaneSteps(spv::BuiltIn builtin) const;
++	void trackLaneSteps(InsnIterator insn);
++	// Proxima: true while the mask is still the one the program passed in
++	// and the program said every lane of it is on.
++	bool allLanesStatic() const;
++
+ 	// Helper for implementing OpStore, which doesn't take an InsnIterator so it
+ 	// can also store independent operands.
+ 	void Store(Object::ID pointerId, const Operand &value, bool atomic, std::memory_order memoryOrder) const;
+@@ -1583,6 +1596,12 @@
+ 	std::unordered_map<Object::ID, SampledImagePointer> sampledImages;
+ 
+ 	const unsigned int multiSampleCount;
++
++	// Proxima: see laneStepOf().
++	std::unordered_map<Object::ID, std::vector<int>> laneSteps;         // integer values
++	std::unordered_map<Object::ID, std::vector<int>> pointeeLaneSteps;  // pointers into built-in inputs
++	rr::Value *initialActiveLaneMaskValue = nullptr;
++	rr::Value *initialStoresAndAtomicsMaskValue = nullptr;
+ };
+ 
+ class SpirvRoutine
+@@ -1657,6 +1676,7 @@
+ 	Int invocationsPerSubgroup;
+ 	Int subgroupIndex;
+ 	SIMD::Int localInvocationIndex;
++	bool allLanesActive = false;  // Proxima: the active lane mask passed to emit() is all ones
+ 	std::array<SIMD::Int, 3> localInvocationID;   // TODO(b/236162233): SIMD::Int3
+ 	std::array<SIMD::Int, 3> globalInvocationID;  // TODO(b/236162233): SIMD::Int3
+ 
+--- a/src/Pipeline/SpirvShader.cpp
++++ b/src/Pipeline/SpirvShader.cpp
+@@ -1308,7 +1308,10 @@
+ 				}
+ 				else
+ 				{
+-					ptr += SIMD::Int(d.ArrayStride) * getIntermediate(indexIds[i]).Int(0);
++					int step = 0;
++					bool known = laneStepOf(indexIds[i], 0, step);
++					ptr.addLinear(SIMD::Int(d.ArrayStride) * getIntermediate(indexIds[i]).Int(0),
++					              known, int(uint32_t(step) * uint32_t(d.ArrayStride)));
+ 				}
+ 				typeId = type.element;
+ 			}
+@@ -1910,6 +1913,226 @@
+     , descriptorSets(descriptorSets)
+     , multiSampleCount(multiSampleCount)
+ {
++	initialActiveLaneMaskValue = activeLaneMaskValue;
++	initialStoresAndAtomicsMaskValue = storesAndAtomicsMaskValue;
++}
++
++bool SpirvEmitter::allLanesStatic() const
++{
++	return routine->allLanesActive &&
++	       activeLaneMaskValue == initialActiveLaneMaskValue &&
++	       storesAndAtomicsMaskValue == initialStoresAndAtomicsMaskValue;
++}
++
++bool SpirvEmitter::laneStepOf(Object::ID id, uint32_t component, int &step) const
++{
++	auto &obj = shader.getObject(id);
++	if(obj.kind == Object::Kind::Constant)
++	{
++		step = 0;
++		return true;
++	}
++	auto it = laneSteps.find(id);
++	if(it == laneSteps.end() || component >= it->second.size() || it->second[component] == kLaneStepUnknown)
++	{
++		return false;
++	}
++	step = it->second[component];
++	return true;
++}
++
++std::vector<int> SpirvEmitter::builtinLaneSteps(spv::BuiltIn builtin) const
++{
++	const int U = kLaneStepUnknown;
++	if(shader.executionModel != spv::ExecutionModelGLCompute)
++	{
++		return {};
++	}
++	uint32_t sx = shader.getWorkgroupSizeX();
++	uint32_t sy = shader.getWorkgroupSizeY();
++	uint32_t sz = shader.getWorkgroupSizeZ();
++	// The four lanes of a call are local indices 4k .. 4k+3 (ComputeProgram).
++	// They stay in one row of the workgroup when the row length is a
++	// multiple of four, or when there is only one row.
++	bool oneRow = (sy == 1 && sz == 1) || (sx % SIMD::Width == 0);
++	switch(builtin)
++	{
++	case spv::BuiltInGlobalInvocationId:
++	case spv::BuiltInLocalInvocationId:
++		return oneRow ? std::vector<int>{ 1, 0, 0 } : std::vector<int>{ U, U, U };
++	case spv::BuiltInLocalInvocationIndex:
++		return { 1 };
++	case spv::BuiltInWorkgroupId:
++	case spv::BuiltInNumWorkgroups:
++	case spv::BuiltInWorkgroupSize:
++		return { 0, 0, 0 };
++	case spv::BuiltInSubgroupId:
++	case spv::BuiltInNumSubgroups:
++	case spv::BuiltInSubgroupSize:
++		return { 0 };
++	default:
++		return {};
++	}
++}
++
++void SpirvEmitter::trackLaneSteps(InsnIterator insn)
++{
++	const int U = kLaneStepUnknown;
++	auto opcode = insn.opcode();
++
++	auto builtinOf = [&](Object::ID var, spv::BuiltIn &b) -> bool {
++		for(auto &it : shader.inputBuiltins)
++		{
++			if(it.second.Id == var && it.second.FirstComponent == 0)
++			{
++				b = it.first;
++				return true;
++			}
++		}
++		return false;
++	};
++
++	auto componentsOf = [&](Object::ID id) -> uint32_t {
++		return shader.getType(shader.getObject(id)).componentCount;
++	};
++
++	// Component-wise combine of two integer operands.
++	auto binary = [&](auto fn) {
++		Object::ID result = insn.resultId();
++		uint32_t n = componentsOf(result);
++		std::vector<int> steps(n, U);
++		bool any = false;
++		for(uint32_t i = 0; i < n; i++)
++		{
++			int a = 0, b = 0;
++			uint32_t ca = componentsOf(insn.word(3)) == 1 ? 0 : i;
++			uint32_t cb = componentsOf(insn.word(4)) == 1 ? 0 : i;
++			if(laneStepOf(insn.word(3), ca, a) && laneStepOf(insn.word(4), cb, b))
++			{
++				steps[i] = fn(a, b, insn.word(3), insn.word(4), ca, cb);
++				any |= steps[i] != U;
++			}
++		}
++		if(any) laneSteps[result] = steps;
++	};
++
++	auto constAt = [&](Object::ID id, uint32_t c, int64_t &v) -> bool {
++		auto &obj = shader.getObject(id);
++		if(obj.kind != Object::Kind::Constant || c >= obj.constantValue.size()) return false;
++		v = int32_t(obj.constantValue[c]);
++		return true;
++	};
++
++	switch(opcode)
++	{
++	case spv::OpAccessChain:
++	case spv::OpInBoundsAccessChain:
++		{
++			spv::BuiltIn b;
++			Object::ID base = insn.word(3);
++			if(!builtinOf(base, b)) break;
++			auto steps = builtinLaneSteps(b);
++			if(steps.empty()) break;
++			uint32_t nIdx = insn.wordCount() - 4;
++			if(nIdx == 0)
++			{
++				pointeeLaneSteps[insn.resultId()] = steps;
++			}
++			else if(nIdx == 1)
++			{
++				int64_t k;
++				if(constAt(insn.word(4), 0, k) && k >= 0 && uint64_t(k) < steps.size())
++				{
++					pointeeLaneSteps[insn.resultId()] = { steps[k] };
++				}
++			}
++		}
++		break;
++	case spv::OpLoad:
++		{
++			Object::ID ptrId = insn.word(3);
++			auto it = pointeeLaneSteps.find(ptrId);
++			if(it != pointeeLaneSteps.end())
++			{
++				laneSteps[insn.resultId()] = it->second;
++				break;
++			}
++			spv::BuiltIn b;
++			if(builtinOf(ptrId, b))
++			{
++				auto steps = builtinLaneSteps(b);
++				if(!steps.empty()) laneSteps[insn.resultId()] = steps;
++				break;
++			}
++			// A load through a pointer that is the same in every lane gives
++			// the same value in every lane (push constants, uniforms).
++			auto &ptrObj = shader.getObject(ptrId);
++			auto &ptrTy = shader.getType(ptrObj);
++			if(ptrTy.storageClass != spv::StorageClassPushConstant &&
++			   ptrTy.storageClass != spv::StorageClassUniform)
++			{
++				break;
++			}
++			auto pit = pointers.find(ptrId);
++			if(pit == pointers.end() || !pit->second.isBasePlusOffset) break;
++			auto &p = pit->second;
++			if(p.hasDynamicOffsets && !(p.laneStepKnown && p.laneStep == 0)) break;
++			for(int i = 1; i < SIMD::Width; i++)
++			{
++				if(p.staticOffsets[i] != p.staticOffsets[0]) return;
++			}
++			auto &resTy = shader.getType(insn.resultTypeId());
++			if(resTy.opcode() != spv::OpTypeInt && resTy.opcode() != spv::OpTypeVector) break;
++			laneSteps[insn.resultId()] = std::vector<int>(resTy.componentCount, 0);
++		}
++		break;
++	case spv::OpCompositeExtract:
++		{
++			if(insn.wordCount() != 5) break;
++			int s;
++			if(laneStepOf(insn.word(3), insn.word(4), s))
++			{
++				laneSteps[insn.resultId()] = { s };
++			}
++		}
++		break;
++	case spv::OpCopyObject:
++	case spv::OpBitcast:
++		{
++			auto it = laneSteps.find(insn.word(3));
++			if(it != laneSteps.end() && componentsOf(insn.resultId()) == it->second.size())
++			{
++				laneSteps[insn.resultId()] = it->second;
++			}
++		}
++		break;
++	case spv::OpIAdd:
++		binary([&](int a, int b, Object::ID, Object::ID, uint32_t, uint32_t) { return int(uint32_t(a) + uint32_t(b)); });
++		break;
++	case spv::OpISub:
++		binary([&](int a, int b, Object::ID, Object::ID, uint32_t, uint32_t) { return int(uint32_t(a) - uint32_t(b)); });
++		break;
++	case spv::OpIMul:
++		binary([&](int a, int b, Object::ID ia, Object::ID ib, uint32_t ca, uint32_t cb) {
++			int64_t k;
++			// (v + n*a) * c == v*c + n*(a*c) when c is a constant
++			if(constAt(ib, cb, k)) return int(uint32_t(a) * uint32_t(k));
++			if(constAt(ia, ca, k)) return int(uint32_t(b) * uint32_t(k));
++			if(a == 0 && b == 0) return 0;
++			return U;
++		});
++		break;
++	case spv::OpShiftLeftLogical:
++		binary([&](int a, int b, Object::ID, Object::ID ib, uint32_t, uint32_t cb) {
++			int64_t k;
++			if(constAt(ib, cb, k) && k >= 0 && k < 32) return int(uint32_t(a) << k);
++			if(a == 0 && b == 0) return 0;
++			return U;
++		});
++		break;
++	default:
++		break;
++	}
+ }
+ 
+ void SpirvEmitter::emit(const SpirvShader &shader,
+@@ -1959,6 +2182,8 @@
+ 		{
+ 			break;
+ 		}
++
++		trackLaneSteps(insn);  // Proxima
+ 	}
+ }
+ 
+--- a/src/Pipeline/SpirvShaderMemory.cpp
++++ b/src/Pipeline/SpirvShaderMemory.cpp
+@@ -68,8 +68,10 @@
+ 	else
+ 	{
+ 		auto &dst = createIntermediate(resultId, resultTy.componentCount);
++		bool allLanes = allLanesStatic();  // Proxima
+ 		shader.VisitMemoryObject(pointerId, false, [&](const Spirv::MemoryElement &el) {
+ 			auto p = GetElementPointer(ptr, el.offset, pointerTy.storageClass);
++			p.staticAllLanes = allLanes;
+ 			dst.move(el.index, p.Load<SIMD::Float>(robustness, activeLaneMask(), atomic, memoryOrder));
+ 		});
+ 
+@@ -125,8 +127,10 @@
+ 	}
+ 	else
+ 	{
++		bool allLanes = allLanesStatic();  // Proxima
+ 		shader.VisitMemoryObject(pointerId, false, [&](const Spirv::MemoryElement &el) {
+ 			auto p = GetElementPointer(ptr, el.offset, pointerTy.storageClass);
++			p.staticAllLanes = allLanes;
+ 			p.Store(value.Float(el.index), robustness, mask, atomic, memoryOrder);
+ 		});
+ 	}
+--- a/src/Pipeline/ComputeProgram.cpp
++++ b/src/Pipeline/ComputeProgram.cpp
+@@ -192,6 +192,7 @@
+ 	routine->workgroupMemory = workgroupMemory;
+ 
+ 	Int invocationsPerWorkgroup = *Pointer<Int>(data + OFFSET(Data, invocationsPerWorkgroup));
++	const uint32_t staticInvocations = shader->getWorkgroupSizeX() * shader->getWorkgroupSizeY() * shader->getWorkgroupSizeZ();
+ 
+ 	auto runSubgroups = [&](Int workgroupID[3]) {
+ 		setWorkgroupBuiltins(data, routine, workgroupID);
+@@ -204,7 +205,19 @@
+ 			auto localInvocationIndex = SIMD::Int(subgroupIndex * SIMD::Width) + SIMD::Int(0, 1, 2, 3);
+ 
+ 			// Disable lanes where (invocationIDs >= invocationsPerWorkgroup)
+-			auto activeLaneMask = CmpLT(localInvocationIndex, SIMD::Int(invocationsPerWorkgroup));
++			// Proxima: the workgroup size is fixed with the pipeline, so when
++			// it is a multiple of the SIMD width every lane is always on, and
++			// the shader can be built knowing that.
++			SIMD::Int activeLaneMask;
++			if(staticInvocations % SIMD::Width == 0)
++			{
++				activeLaneMask = SIMD::Int(-1);
++				routine->allLanesActive = true;
++			}
++			else
++			{
++				activeLaneMask = CmpLT(localInvocationIndex, SIMD::Int(invocationsPerWorkgroup));
++			}
+ 
+ 			setSubgroupBuiltins(data, routine, workgroupID, localInvocationIndex, subgroupIndex);
+ 

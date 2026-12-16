@@ -86,3 +86,13 @@ make                                       # then builds vkdemo.elf and puts it 
   shuffle. 1M-element dispatch on a real CPU, same session: one thread 1.56-1.68 to 1.28-1.45 ms,
   four threads 0.74-0.97 to 0.60-0.95 ms. Under QEMU on Proxima: 18.1-18.4 to 16.3-17.1 ms on one
   core; four cores unchanged within noise.
+- `0008-spirv-lane-steps.patch`: the shader emitter records, for each integer value, how much it
+  grows from one SIMD lane to the next when that is known at build time (compute ids, constants,
+  push constants and uniforms, through add, sub, multiply and shift by constants). A buffer index
+  such as `gl_GlobalInvocationID.x` then gives a pointer known to be lane-sequential, so loads and
+  stores skip the run-time offset check. When the workgroup size is a multiple of the SIMD width the
+  active lane mask is passed as a constant, and while the shader is still under that mask an
+  access to a buffer without robust bounds checks is a single vector load or store. 1M-element
+  dispatch on a real CPU, same session: one thread 1.13-1.40 to 0.82-0.90 ms, four threads
+  0.54-0.67 to 0.42-0.52 ms. Under QEMU on Proxima: 16.6-18.3 to 15.7-15.9 ms on one core; four
+  cores unchanged within noise.
