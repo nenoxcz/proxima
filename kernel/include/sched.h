@@ -15,7 +15,8 @@ typedef struct {
     int is_open;
     uint8_t* data;      // whole file, read from disk on the first read,
                         // only when the file cache is full
-    const struct fcache_file* fc;   // the cached file (shared, never freed)
+    const struct fcache_file* fc;   // the cached file (shared; this file holds a reference)
+    uint8_t gen;                    // the first cluster's generation at open
     // Opened for writing (SYS_CREATE): bytes gather here and go to the disk
     // in one copy-on-write commit at close or exit
     uint8_t writing, append;
@@ -56,7 +57,8 @@ typedef struct process {
     void* kernel_stack;         // base pointer of allocated kernel stack
     file_t fds[MAX_FD];
     uint64_t map_next;  // where SYS_MAP_FILE puts the next file
-    struct { const struct fcache_file* fc; uint64_t at; } maps[16];   // files mapped so far
+    struct { const struct fcache_file* fc; uint64_t at; } maps[16];   // files mapped so far (each holds a reference)
+    const struct fcache_file* exe_fc;   // its program file, whose cache pages it maps
     struct process* next;       // link in its core's run queue, sleep list or inbox
     struct process* all_next;   // list of every program (proc_lock)
     char name[13];

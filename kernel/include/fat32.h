@@ -58,7 +58,11 @@ int fat32_write_file(const char* name, const char* ext,
                      const uint8_t* data, uint32_t len, uint32_t flags);
 int fat32_delete(const char* name, const char* ext, uint32_t flags);
 int fat32_set_attr(const char* name, const char* ext, uint8_t set, uint8_t clear);
-int fat32_cluster_stale(uint32_t cluster);
+// How many times the cluster was freed (mod 256): with the first cluster
+// and size it tells one file apart from a later one in the same place
+uint8_t fat32_cluster_gen(uint32_t cluster);
+int fat32_stat_gen(const char* name, const char* ext, uint32_t* out_cluster,
+                   uint32_t* out_size, uint8_t* out_attr, uint8_t* out_gen);
 void fat32_space(uint64_t* free_bytes, uint64_t* total_bytes);
 int fat32_split_name(const char* path, char name[9], char ext[4]);
 extern uint64_t fat32_files_written, fat32_bytes_written, fat32_clusters_freed;

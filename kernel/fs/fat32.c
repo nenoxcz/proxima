@@ -7,6 +7,7 @@
 #include "ahci.h"
 #include "fat32.h"
 #include "bcache.h"
+#include "fcache.h"
 #include "spinlock.h"
 #include "rtc.h"
 #include "smp.h"
@@ -424,10 +425,13 @@ int fat32_find_file(const char* name, const char* ext,
     return fat32_stat(name, ext, out_cluster, out_size, &attr);
 }
 
-int fat32_stat(const char* name, const char* ext,
-               uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr) {
+// The entry and its first cluster's generation, read together: a writer
+// that frees the cluster in between changes fs_seq, and the lookup repeats
+int fat32_stat_gen(const char* name, const char* ext, uint32_t* out_cluster,
+                   uint32_t* out_size, uint8_t* out_attr, uint8_t* out_gen) {
     if (!fat32_ready) return 0;
     struct find_ctx f;
+    uint8_t gen = 0;
     uint64_t until = 0;
     for (;;) {
         uint32_t seq = __atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE);
@@ -437,13 +441,21 @@ int fat32_stat(const char* name, const char* ext,
         }
         f = (struct find_ctx){ name, ext, 0, 0, 0, 0 };
         walk_root(find_cb, &f);
+        // only open needs it (an extra load per lookup costs stat ~1 us in QEMU)
+        gen = (out_gen && f.found) ? fat32_cluster_gen(f.cluster) : 0;
         if (__atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE) == seq) break;
     }
     if (!f.found || (f.attr & 0x18)) return 0;   // not a directory or the label
     *out_cluster = f.cluster;
     *out_size = f.size;
     *out_attr = f.attr;
+    if (out_gen) *out_gen = gen;
     return 1;
+}
+
+int fat32_stat(const char* name, const char* ext,
+               uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr) {
+    return fat32_stat_gen(name, ext, out_cluster, out_size, out_attr, NULL);
 }
 
 // Sectors k0 .. k0+n-1 of a list of pages (sector k at phys[k / 8] +
@@ -578,28 +590,30 @@ int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx)
 // the old clusters, and a power cut at any point leaves the old file or the
 // new one, never a mix (at worst some clusters stay marked used).
 //
-// Freed clusters go into a stale map, so the file cache never hands out a
-// cached copy for a cluster number that now holds something else. The
-// allocator moves forward through the disk and only wraps at the end, so a
-// freed cluster is reused as late as possible.
+// Each cluster has a generation that goes up when the cluster is freed, so
+// the file cache (which knows a file by first cluster, size and generation)
+// never hands out a cached copy for a cluster number that now holds
+// something else, and files that land on reused clusters are cached like
+// any other. The allocator moves forward through the disk and only wraps at
+// the end, so a freed cluster is reused as late as possible.
 
 #define FAT_EOC   0x0FFFFFFF
 #define FAT_FREE  0
 
-static uint8_t* stale_map;               // one bit per cluster
+static uint8_t* gen_map;                 // one generation byte per cluster
 static uint32_t alloc_hint = 3;
 static int64_t free_count = -1;          // counted on first need
 uint64_t fat32_files_written, fat32_bytes_written, fat32_clusters_freed;
 
-int fat32_cluster_stale(uint32_t c) {
-    uint8_t* m = __atomic_load_n(&stale_map, __ATOMIC_ACQUIRE);
+uint8_t fat32_cluster_gen(uint32_t c) {
+    uint8_t* m = __atomic_load_n(&gen_map, __ATOMIC_ACQUIRE);
     if (!m || c >= fat32_clusters) return 0;
-    return (__atomic_load_n(&m[c >> 3], __ATOMIC_RELAXED) >> (c & 7)) & 1;
+    return __atomic_load_n(&m[c], __ATOMIC_ACQUIRE);
 }
 
 static void mark_stale(uint32_t c) {
-    if (!stale_map || c >= fat32_clusters) return;
-    __atomic_or_fetch(&stale_map[c >> 3], (uint8_t)(1u << (c & 7)), __ATOMIC_RELEASE);
+    if (!gen_map || c >= fat32_clusters) return;
+    __atomic_add_fetch(&gen_map[c], 1, __ATOMIC_RELEASE);
 }
 
 // The sector at lba, from the sector cache when it has room, otherwise
@@ -794,6 +808,7 @@ static uint32_t alloc_chain(uint32_t n, uint8_t* scratch) {
 // Free a chain, a FAT sector at a time while it stays in one sector
 static void free_chain(uint32_t c, uint8_t* scratch) {
     uint32_t guard = 0;
+    uint32_t first = c;
     while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard < fat32_clusters) {
         uint64_t lba = fat32_fat_lba + c / FAT_PER_SEC;
         uint8_t* sec = sec_ref(lba, scratch);
@@ -823,8 +838,10 @@ static void free_chain(uint32_t c, uint8_t* scratch) {
         free_count += freed;
         __atomic_add_fetch(&fat32_clusters_freed, freed, __ATOMIC_RELAXED);
         __atomic_add_fetch(&fat32_fat_marks, freed, __ATOMIC_RELAXED);
-        if (!fat_mark(lba, sec, scratch)) return;
+        if (!fat_mark(lba, sec, scratch)) break;
     }
+    // generations moved on above: no one can look the file up any more
+    fcache_forget_cluster(first);
 }
 
 // Write len bytes of data into the chain at first. The bytes are copied
@@ -960,12 +977,11 @@ static void upcase_into(uint8_t* dst, const char* src, int n) {
 static int begin_write(void) {
     int how = fs_lock();
     if (!how) return 0;
-    if (!stale_map) {
-        uint32_t bytes = (fat32_clusters + 7) / 8;
-        uint8_t* m = (uint8_t*)kmalloc(bytes);
+    if (!gen_map) {
+        uint8_t* m = (uint8_t*)kmalloc(fat32_clusters);
         if (m) {
-            memset(m, 0, bytes);
-            __atomic_store_n(&stale_map, m, __ATOMIC_RELEASE);
+            memset(m, 0, fat32_clusters);
+            __atomic_store_n(&gen_map, m, __ATOMIC_RELEASE);
         }
     }
     __atomic_add_fetch(&fs_seq, 1, __ATOMIC_ACQ_REL);   // odd: changing
@@ -1068,6 +1084,9 @@ int fat32_write_file(const char* name, const char* ext,
     if (!ahci_write(pos.lba, 1, (const uint16_t*)sec)) goto out;
 
     if (old_cluster) free_chain(old_cluster, scratch);
+    // Keep the new contents in the file cache: reading back what was just
+    // saved then needs no disk (as with any system's page cache)
+    if (first) fcache_put_written(first, len, fat32_cluster_gen(first), data);
     __atomic_add_fetch(&fat32_files_written, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&fat32_bytes_written, len, __ATOMIC_RELAXED);
     rc = FSE_OK;

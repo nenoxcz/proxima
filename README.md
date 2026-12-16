@@ -127,6 +127,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `cxxtest` (`user/libcxx/`) | libc++ 시험 15개: 컨테이너, 문자열, 20단 예외, 스마트 포인터, iostream, std::thread 4개, thread_local 소멸자, condition_variable, 스레드 안의 예외 |
 | `vkdemo` (`user/vulkan/`) | SwiftShader Vulkan 시험: 연산 셰이더로 실수 100만 개 제곱, 256x256 삼각형 렌더링과 색 검사, 3차원 디스패치에서 모든 호출의 id 검사 (장벽 있는 것과 없는 것), 결과를 `TRI.PPM`으로 저장, 시간 측정. 메모리 1GB 이상에서 돌림 |
 | `vmtest` | 메모리 받기·돌려주기·읽기 전용, 2MB 페이지 가운데 돌려주기, 스레드별 TLS, seek, 파일 정보, 시계, 긴 출력 시험 29개. 마지막에 다른 코어가 쓰던 메모리를 돌려준 뒤 그 코어가 읽으면 프로그램이 끝나는지 확인 (TLB 비우기 확인) |
+| `cmp` (`user/libc/`) | Linux와 같은 소스로 재는 백엔드 비교: 시스템 호출, 스레드, 잠금, 조건 변수, malloc, 페이지 처음 쓰기, 64MB 풀기, memset·memcpy 16MB, 파일 쓰기·읽기, 열기·stat, 만들기·지우기, 잠자기. Linux 쪽은 `tools/linux-compare/cmp.sh` |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
 
@@ -152,6 +153,10 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | Vulkan(SwiftShader) 삼각형 한 프레임, 코어 4개 (같은 날 같은 호스트) | 약 2.1~2.2 ms | 약 2.3~2.5 ms |
 | Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 4개 (리눅스도 같은 패치) | 처음 10번 중 가장 짧은 값 5.2 ms (21단계 6.8) | 21단계 때 잰 값 7.7 ms, 오래 돌리면 7.2~14.9 ms |
 | Vulkan(SwiftShader) 연산 셰이더 실수 100만 개, 코어 1개 | 약 15 ms | 약 23 ms |
+| `cmp` 메모리 복사 16MB, 코어 1개 | 약 2100~2400 MB/s | 약 1550~1700 MB/s |
+| `cmp` 잠금 걸기+풀기 (다툼 없음) | 약 70~90 ns | 약 51~57 ns |
+| `cmp` 방금 저장한 4MB 처음 읽기 | 약 1190~1290 MB/s | 약 1160~1500 MB/s |
+| `cmp` 4KB 파일 만들어 쓰고 닫기 (디스크까지) | 약 0.35~0.49 ms | 약 4.5~5.3 ms |
 
 TCG 숫자는 실제 CPU와 다르고 호스트 사정에 따라 10~40% 흔들린다. 재는 법과 단계별 전후 비교,
 리눅스 비교의 공정하지 않은 점은 [docs/RABBIT_HOP.md](docs/RABBIT_HOP.md)에 있다.

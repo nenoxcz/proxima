@@ -40,6 +40,7 @@
 #include "syscall.h"
 #include "lapic.h"
 #include "net.h"
+#include "fcache.h"
 
 spinlock_t proc_lock = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
@@ -405,8 +406,13 @@ static void reap_dead(void) {
                     if (p->fds[i].is_open) {
                         kfree(p->fds[i].data);
                         kfree(p->fds[i].wbuf);   // killed before it closed: dropped
+                        fcache_put(p->fds[i].fc);
                     }
                 }
+                // Its page tables are gone below; the cache pages they mapped
+                // (marked shared, so not freed with them) are let go here
+                for (int i = 0; i < 16; i++) fcache_put(p->maps[i].fc);
+                fcache_put(p->exe_fc);
                 if (p->cr3) free_user_space(p->cr3);
                 if (p->kernel_stack) kfree(p->kernel_stack);
                 kfree(p);

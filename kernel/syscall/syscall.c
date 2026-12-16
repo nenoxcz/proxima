@@ -419,8 +419,8 @@ static void sys_open(struct regs* r) {
 
     uint32_t cluster = 0;
     uint32_t size = 0;
-    uint8_t attr = 0;
-    if (!fat32_stat(name, ext, &cluster, &size, &attr)) {
+    uint8_t attr = 0, gen = 0;
+    if (!fat32_stat_gen(name, ext, &cluster, &size, &attr, &gen)) {
         r->rax = (uint64_t)-PX_ENOENT;
         return;
     }
@@ -449,6 +449,7 @@ static void sys_open(struct regs* r) {
     proc_group(current_process)->fds[fd].is_open = 1;
     proc_group(current_process)->fds[fd].data = NULL;
     proc_group(current_process)->fds[fd].fc = NULL;
+    proc_group(current_process)->fds[fd].gen = gen;
     proc_group(current_process)->fds[fd].writing = 0;
     r->rax = (uint64_t)fd;
 }
@@ -476,9 +477,9 @@ static void sys_read(struct regs* r) {
     }
 
     // Zero-copy Hop: the file comes from the shared page cache, read from
-    // the disk once for the life of the system. Only when the cache is full
+    // the disk once while it stays cached. Only when the cache has no room
     // does the program get its own copy (read once per open).
-    if (!f->fc && !f->data) f->fc = fcache_get_wait(f->start_cluster, f->size, 1);
+    if (!f->fc && !f->data) f->fc = fcache_get_wait(f->start_cluster, f->size, f->gen, 1);
     if (f->fc) {
         to_read = fcache_copy(f->fc, f->offset, (void*)buf, to_read);
     } else {
@@ -527,6 +528,7 @@ static long close_fd(process_t* p, int fd) {
     f->is_open = 0;
     kfree(f->data);
     f->data = NULL;
+    fcache_put(f->fc);
     f->fc = NULL;
     return ret;
 }
@@ -643,7 +645,7 @@ static void sys_map_file(struct regs* r) {
         return;
     }
     file_t* f = &p->fds[fd];
-    if (!f->fc) f->fc = fcache_get_wait(f->start_cluster, f->size, 1);
+    if (!f->fc) f->fc = fcache_get_wait(f->start_cluster, f->size, f->gen, 1);
     if (!f->fc || f->fc->npages == 0) {
         r->rax = 0;
         return;
@@ -674,6 +676,7 @@ static void sys_map_file(struct regs* r) {
     for (uint32_t i = 0; i < f->fc->npages; i++)
         vmm_map_page(pml4, at + (uint64_t)i * PAGE_SIZE, f->fc->phys[i],
                      PTE_PRESENT | PTE_USER | PTE_SHARED);
+    fcache_hold(f->fc);              // the mapping outlives the open file
     p->maps[slot].fc = f->fc;
     p->maps[slot].at = at;
     r->rax = at;

@@ -145,12 +145,15 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     uint32_t size = 0;
     
     // Find ELF file on FAT32
-    if (!fat32_find_file(name, ext, &cluster, &size)) {
+    uint8_t attr = 0, gen = 0;
+    if (!fat32_stat_gen(name, ext, &cluster, &size, &attr, &gen)) {
         write_serial("[ELF] Failed to find ELF file\n");
         return NULL;
     }
 
-    elf_src_t src = { fcache_get(cluster, size), NULL, size };
+    // The program keeps its reference to the cached file for as long as it
+    // runs (its read-only pages are the cache's own pages)
+    elf_src_t src = { fcache_get(cluster, size, gen), NULL, size };
     if (!src.fc) {
         src.buf = (uint8_t*)kmalloc(size);
         if (!src.buf || fat32_read_file(cluster, size, src.buf) != size) {
@@ -168,18 +171,21 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
         eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F') {
         write_serial("[ELF] Invalid ELF Magic\n");
         kfree(src.buf);
+        fcache_put(src.fc);
         return NULL;
     }
     if (eh.e_ident[4] != 2 || eh.e_machine != 62 ||        // ELFCLASS64, x86_64
         eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum > 16) {
         write_serial("[ELF] Not a 64-bit x86_64 ELF this loader takes\n");
         kfree(src.buf);
+        fcache_put(src.fc);
         return NULL;
     }
     Elf64_Phdr phdr[16];
     if (!src_copy(&src, eh.e_phoff, phdr, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr))) {
         write_serial("[ELF] Bad program headers\n");
         kfree(src.buf);
+        fcache_put(src.fc);
         return NULL;
     }
 
@@ -188,6 +194,7 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     if (!pml4_phys) {
         write_serial("[ELF] Failed to create process PML4\n");
         kfree(src.buf);
+        fcache_put(src.fc);
         return NULL;
     }
     uint64_t* pml4 = (uint64_t*)(pml4_phys + HHDM_OFFSET);
@@ -199,6 +206,7 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
             ph->p_memsz > ELF_LOAD_TOP || ph->p_vaddr > ELF_LOAD_TOP - ph->p_memsz) {
             write_serial("[ELF] Segment out of range\n");
             kfree(src.buf);
+            fcache_put(src.fc);
             return NULL;   // (the half-built page tables are small; left as is)
         }
         uint64_t start = ph->p_vaddr & ~0xFFFULL;
@@ -207,6 +215,7 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
             if (!load_page(pml4, &src, ph, v)) {
                 write_serial("[ELF] Failed to load a page\n");
                 kfree(src.buf);
+                fcache_put(src.fc);
                 return NULL;
             }
         }
@@ -218,7 +227,7 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     uint8_t* top_page = NULL;
     for (int i = 1; i <= USER_STACK_PAGES; i++) {
         void* sp = pmm_alloc_zeroed();
-        if (!sp) return NULL;
+        if (!sp) { fcache_put(src.fc); return NULL; }
         if (i == 1) top_page = (uint8_t*)((uint64_t)sp + HHDM_OFFSET);
         vmm_map_page(pml4, USER_STACK_TOP - (uint64_t)i * 4096, (uint64_t)sp,
                      PTE_PRESENT | PTE_WRITE | PTE_USER);
@@ -269,6 +278,7 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     process_t* proc = (process_t*)kmalloc(sizeof(process_t));
     if (!proc) {
         kfree(elf_buf);
+        fcache_put(src.fc);
         return NULL;
     }
     char pname[13];
@@ -277,12 +287,14 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     pname[pn] = 0;
     sched_init_process(proc, pname);
     proc->cr3 = pml4_phys;
+    proc->exe_fc = src.fc;
     
     // Allocate kernel stack
     proc->kernel_stack = kmalloc(KERNEL_STACK_SIZE);
     if (!proc->kernel_stack) {
         kfree(proc);
         kfree(elf_buf);
+        fcache_put(src.fc);
         return NULL;
     }
     uint8_t* kstack_top = (uint8_t*)proc->kernel_stack + KERNEL_STACK_SIZE;

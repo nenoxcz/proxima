@@ -806,7 +806,11 @@ static void cmd_locks(const char* arg) {
     locks_out("file cache: ");
     locks_num(h, 1); locks_out(" files, ");
     locks_num(m, 1); locks_out(" pages, ");
-    locks_num(held, 1); locks_out(" hits\n");
+    locks_num(held, 1); locks_out(" hits, ");
+    fcache_stats2(&h, &m, &held);
+    locks_num(h, 1); locks_out(" let go, ");
+    locks_num(m, 1); locks_out(" kept on write, room ");
+    locks_num(held, 1); locks_out(" pages\n");
     // Idle Hop and lazy FPU, summed over all cores
     uint64_t zh = 0, zm = 0, zs = 0, ft = 0, ck = 0;
     for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) {
