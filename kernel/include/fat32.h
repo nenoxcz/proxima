@@ -19,10 +19,10 @@ typedef struct {
     uint32_t file_size;
 } __attribute__((packed)) fat32_dirent_t;
 
-// FAT32 driver on the GPT ESP (fs/fat32.c), root directory only
+// FAT32 driver on the GPT ESP (fs/fat32.c). Paths are "/dir/sub/name"
+// (UTF-8, long names, '/' or '\\' between parts, no case for ASCII).
 int fat32_init(void);
-int fat32_find_file(const char* name, const char* ext,
-                    uint32_t* out_cluster, uint32_t* out_size);
+int fat32_find_file(const char* path, uint32_t* out_cluster, uint32_t* out_size);
 uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out);
 int fat32_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys);
 void fat32_list_root(void);
@@ -43,7 +43,10 @@ int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx)
 #define FSE_NOENT  -5
 #define FSE_EXISTS -6
 extern uint64_t fs_lock_sleeps, fs_lock_busy;   // for `locks`
-#define FSE_BUSY   -7   // a sleeping program holds the writer lock (shell only)
+#define FSE_BUSY   -7   // a sleeping program holds the writer lock (shell only), or the root
+#define FSE_ISDIR  -8
+#define FSE_NOTDIR -9
+#define FSE_NOTEMPTY -10
 
 // Flags for fat32_write_file
 #define FSW_ROOT     0x01   // may change read-only and system files
@@ -52,20 +55,37 @@ extern uint64_t fs_lock_sleeps, fs_lock_busy;   // for `locks`
 #define FSW_ATTR_SET 0x08   // attribute byte in bits 24-31
 #define FAT32_WRITE_MAX (4u << 20)
 
-int fat32_stat(const char* name, const char* ext,
-               uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr);
-int fat32_write_file(const char* name, const char* ext,
-                     const uint8_t* data, uint32_t len, uint32_t flags);
-int fat32_delete(const char* name, const char* ext, uint32_t flags);
-int fat32_set_attr(const char* name, const char* ext, uint8_t set, uint8_t clear);
+// Files only (0 for a directory or nothing)
+int fat32_stat(const char* path, uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr);
+int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags);
+int fat32_delete(const char* path, uint32_t flags);
+int fat32_set_attr(const char* path, uint8_t set, uint8_t clear);
+int fat32_mkdir(const char* path, uint32_t flags);
+int fat32_rmdir(const char* path, uint32_t flags);
+int fat32_rename(const char* from, const char* to, uint32_t flags);
+
+// Files and directories (a directory's cluster is where its entries start)
+typedef struct { uint32_t cluster, size; uint8_t attr, gen; } fat32_info_t;
+int fat32_lookup(const char* path, fat32_info_t* out, int want_gen);
+
+// The entries of the directory at cluster dir, from slot from on: fn gets
+// each name (UTF-8, its long name when it has one) and its 8.3 entry; it
+// returns 1 to stop before taking that one. "." and ".." and the volume
+// label are left out. fn(NULL, ...) means start over (a writer changed the
+// directory). *next: the slot to go on from.
+typedef int (*fat32_list_fn)(const char* name, int len, const fat32_dirent_t* d,
+                             uint32_t slot, void* ctx);
+int fat32_list_dir(uint32_t dir, uint32_t from, fat32_list_fn fn, void* ctx, uint32_t* next);
 // How many times the cluster was freed (mod 256): with the first cluster
 // and size it tells one file apart from a later one in the same place
 uint8_t fat32_cluster_gen(uint32_t cluster);
-int fat32_stat_gen(const char* name, const char* ext, uint32_t* out_cluster,
+int fat32_stat_gen(const char* path, uint32_t* out_cluster,
                    uint32_t* out_size, uint8_t* out_attr, uint8_t* out_gen);
 void fat32_space(uint64_t* free_bytes, uint64_t* total_bytes);
-int fat32_split_name(const char* path, char name[9], char ext[4]);
 extern uint64_t fat32_files_written, fat32_bytes_written, fat32_clusters_freed;
 extern uint64_t fat32_fat_marks, fat32_fat_sectors_out;   // FAT entries changed, FAT sectors written
+
+// Name cache hits and misses (lookups by readers), for the locks command
+void fat32_name_cache_stats(uint64_t* hits, uint64_t* misses);
 
 #endif

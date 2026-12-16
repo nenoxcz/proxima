@@ -82,7 +82,7 @@ struct cpu {
     volatile uint32_t tlb_flush_req;
     uint64_t tlb_flushes;          // flushes done for other cores
     uint64_t fs_live;              // FS base in this core's MSR (thread pointer)
-};
+} __attribute__((aligned(64)));   // each core's block starts its own cache line
 
 // Sleep Hop: an AP's LAPIC timer fires once, only when it has to:
 //   FAST  10 ms   more than one program wants this core

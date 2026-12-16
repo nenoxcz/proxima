@@ -12,6 +12,7 @@
 #include "rtc.h"
 #include "smp.h"
 #include "sched.h"
+#include "fatname.h"
 
 
 typedef struct {
@@ -103,7 +104,7 @@ static process_t* volatile fs_holder;           // the sleepy holder
 static process_t* volatile fs_waiters[FS_WAITERS];
 static uint64_t fs_spin_flags;                  // the spinning holder's interrupt flag
 static int fs_saved_sleep;                      // the sleepy holder's disk_sleep before
-static volatile uint32_t fs_seq;
+static volatile uint32_t fs_seq __attribute__((aligned(64)));
 uint64_t fs_lock_sleeps;   // waits that slept, for `locks`
 uint64_t fs_lock_busy;     // shell commands that found a sleeping holder
 
@@ -248,36 +249,6 @@ static uint32_t fat32_next_cluster(uint32_t cluster) {
     return val;
 }
 
-// Walk the root directory one sector at a time through the sector cache.
-// cb returns 1 to stop the walk. Returns 0 if the walk could not read the
-// disk, 1 otherwise.
-static int walk_root(int (*cb)(fat32_dirent_t* d, void* ctx), void* ctx) {
-    uint32_t cluster = fat32_root_cluster;
-    void* tp = NULL;
-    int ok = 1;
-    while (cluster >= 2 && cluster < 0x0FFFFFF8) {
-        uint64_t lba = cluster_to_lba(cluster);
-        for (uint32_t s = 0; s < fat32_spc; s++) {
-            fat32_dirent_t* dir = (fat32_dirent_t*)bcache_sector(lba + s);
-            if (!dir) {
-                if (!tp) tp = pmm_alloc_page();
-                dir = (fat32_dirent_t*)((uint64_t)tp + HHDM_OFFSET);
-                if (!tp || !ahci_read(lba + s, 1, (uint16_t*)dir)) { ok = 0; goto out; }
-            }
-            for (int i = 0; i < 16; i++) {
-                if (dir[i].name[0] == 0x00) goto out;
-                if (dir[i].name[0] == 0xE5) continue;
-                if (dir[i].attr == 0x0F) continue;   // long file name entry
-                if (cb(&dir[i], ctx)) goto out;
-            }
-        }
-        cluster = fat32_next_cluster(cluster);
-    }
-out:
-    if (tp) pmm_free_page(tp);
-    return ok;
-}
-
 static int fat32_read_cluster(uint32_t cluster, void* buf) {
     return ahci_read(cluster_to_lba(cluster), fat32_spc, (uint16_t*)buf);
 }
@@ -385,79 +356,6 @@ int fat32_init() {
     return 1;
 }
 
-static int fat32_name_cmp(fat32_dirent_t* d, const char* name, const char* ext) {
-    int ne = 0;
-    for (int i = 0; i < 8; i++) {
-        char a = d->name[i];
-        char b;
-        if (!ne && name[i] != '\0') { b = name[i]; } else { ne = 1; b = ' '; }
-        if (a >= 'a' && a <= 'z') a -= 32;
-        if (b >= 'a' && b <= 'z') b -= 32;
-        if (a != b) return 0;
-    }
-    int ee = 0;
-    for (int i = 0; i < 3; i++) {
-        char a = d->ext[i];
-        char b;
-        if (!ee && ext[i] != '\0') { b = ext[i]; } else { ee = 1; b = ' '; }
-        if (a >= 'a' && a <= 'z') a -= 32;
-        if (b >= 'a' && b <= 'z') b -= 32;
-        if (a != b) return 0;
-    }
-    return 1;
-}
-
-struct find_ctx { const char* name; const char* ext; uint32_t cluster, size; uint8_t attr; int found; };
-
-static int find_cb(fat32_dirent_t* d, void* c) {
-    struct find_ctx* f = (struct find_ctx*)c;
-    if (!fat32_name_cmp(d, f->name, f->ext)) return 0;
-    f->cluster = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
-    f->size = d->file_size;
-    f->attr = d->attr;
-    f->found = 1;
-    return 1;
-}
-
-int fat32_find_file(const char* name, const char* ext,
-                    uint32_t* out_cluster, uint32_t* out_size) {
-    uint8_t attr;
-    return fat32_stat(name, ext, out_cluster, out_size, &attr);
-}
-
-// The entry and its first cluster's generation, read together: a writer
-// that frees the cluster in between changes fs_seq, and the lookup repeats
-int fat32_stat_gen(const char* name, const char* ext, uint32_t* out_cluster,
-                   uint32_t* out_size, uint8_t* out_attr, uint8_t* out_gen) {
-    if (!fat32_ready) return 0;
-    struct find_ctx f;
-    uint8_t gen = 0;
-    uint64_t until = 0;
-    for (;;) {
-        uint32_t seq = __atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE);
-        if (seq & 1) {
-            if (!fs_wait_writer(&until)) return 0;
-            continue;
-        }
-        f = (struct find_ctx){ name, ext, 0, 0, 0, 0 };
-        walk_root(find_cb, &f);
-        // only open needs it (an extra load per lookup costs stat ~1 us in QEMU)
-        gen = (out_gen && f.found) ? fat32_cluster_gen(f.cluster) : 0;
-        if (__atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE) == seq) break;
-    }
-    if (!f.found || (f.attr & 0x18)) return 0;   // not a directory or the label
-    *out_cluster = f.cluster;
-    *out_size = f.size;
-    *out_attr = f.attr;
-    if (out_gen) *out_gen = gen;
-    return 1;
-}
-
-int fat32_stat(const char* name, const char* ext,
-               uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr) {
-    return fat32_stat_gen(name, ext, out_cluster, out_size, out_attr, NULL);
-}
-
 // Sectors k0 .. k0+n-1 of a list of pages (sector k at phys[k / 8] +
 // (k % 8) * 512) to or from the disk at lba, as one command with one piece
 // per page touched
@@ -531,55 +429,6 @@ uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* ou
 
     pmm_free_page(tp);
     return done;
-}
-
-static int list_cb(fat32_dirent_t* d, void* ctx) {
-    (void)ctx;
-    write_serial("  ");
-    for (int j = 0; j < 8; j++) {
-        char c = d->name[j];
-        if (c == ' ') break;
-        write_serial_char(c);
-    }
-    if (d->ext[0] != ' ') {
-        write_serial(".");
-        for (int j = 0; j < 3; j++) {
-            char c = d->ext[j];
-            if (c == ' ') break;
-            write_serial_char(c);
-        }
-    }
-    if (d->attr & 0x10) {
-        write_serial(" <DIR>");
-    } else {
-        write_serial(" size=");
-        write_serial_hex(d->file_size);
-    }
-    write_serial("\n");
-    return 0;
-}
-
-void fat32_list_root() {
-    if (!fat32_ready) return;
-    write_serial("[FS] Root directory:\n");
-    walk_root(list_cb, NULL);
-}
-
-// Call cb for every live short-name entry in the root directory.
-// Returns 0 if the file system is not ready, 1 otherwise.
-struct each_ctx { void (*cb)(const fat32_dirent_t* entry, void* ctx); void* ctx; };
-
-static int each_cb(fat32_dirent_t* d, void* c) {
-    struct each_ctx* e = (struct each_ctx*)c;
-    if (!(d->attr & 0x08)) e->cb(d, e->ctx);   // skip the volume label
-    return 0;
-}
-
-int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx), void* ctx) {
-    if (!fat32_ready) return 0;
-    struct each_ctx e = { cb, ctx };
-    walk_root(each_cb, &e);
-    return 1;
 }
 
 // --- Writing ------------------------------------------------------------
@@ -967,95 +816,6 @@ static int write_chain(uint32_t first, const uint8_t* data, uint32_t len, uint8_
     return wcmd_flush(w);
 }
 
-// Where a name lives in the root directory
-typedef struct {
-    uint64_t lba;          // sector of the entry (0: not found)
-    int index;             // entry within the sector
-    uint64_t free_lba;     // first free slot seen (0: none)
-    int free_index;
-    int free_is_end;       // the free slot was the end marker
-    uint32_t last_cluster; // last cluster of the root directory
-} dir_pos_t;
-
-static int dir_find(const char* name, const char* ext, dir_pos_t* pos, uint8_t* scratch) {
-    pos->lba = 0;
-    pos->free_lba = 0;
-    uint32_t cluster = fat32_root_cluster;
-    while (cluster >= 2 && cluster < 0x0FFFFFF8) {
-        pos->last_cluster = cluster;
-        uint64_t lba = cluster_to_lba(cluster);
-        for (uint32_t s = 0; s < fat32_spc; s++) {
-            fat32_dirent_t* d = (fat32_dirent_t*)sec_ref(lba + s, scratch);
-            if (!d) return 0;
-            for (int i = 0; i < 16; i++) {
-                uint8_t c0 = d[i].name[0];
-                if (c0 == 0x00 || c0 == 0xE5) {
-                    if (!pos->free_lba) {
-                        pos->free_lba = lba + s;
-                        pos->free_index = i;
-                        pos->free_is_end = c0 == 0x00;
-                    }
-                    if (c0 == 0x00) return 1;
-                    continue;
-                }
-                if (d[i].attr == 0x0F || (d[i].attr & 0x18)) continue;
-                if (fat32_name_cmp(&d[i], name, ext)) {
-                    pos->lba = lba + s;
-                    pos->index = i;
-                    return 1;
-                }
-            }
-        }
-        cluster = fat_get_w(cluster, scratch);
-    }
-    return 1;
-}
-
-// One more (zeroed) cluster at the end of the root directory
-static int dir_grow(dir_pos_t* pos, uint8_t* scratch) {
-    uint32_t c = alloc_chain(1, scratch);
-    if (!c) return 0;
-    uint64_t lba = cluster_to_lba(c);
-    for (uint32_t s = 0; s < fat32_spc; s++) {
-        uint8_t* d = sec_ref(lba + s, scratch);
-        if (!d) return 0;
-        memset(d, 0, 512);
-        if (!ahci_write(lba + s, 1, (const uint16_t*)d)) return 0;
-    }
-    if (!fat_set(pos->last_cluster, c, scratch)) return 0;
-    pos->free_lba = lba;
-    pos->free_index = 0;
-    pos->free_is_end = 1;
-    return 1;
-}
-
-static int name_ok(const char* name, const char* ext) {
-    if (!name[0]) return 0;
-    for (const char* p = name; *p; p++) {
-        char ch = *p;
-        int good = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-                   (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '~';
-        if (!good) return 0;
-    }
-    for (const char* p = ext; *p; p++) {
-        char ch = *p;
-        int good = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-                   (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
-        if (!good) return 0;
-    }
-    return 1;
-}
-
-static void upcase_into(uint8_t* dst, const char* src, int n) {
-    int i = 0;
-    for (; i < n && src[i]; i++) {
-        char ch = src[i];
-        if (ch >= 'a' && ch <= 'z') ch -= 32;
-        dst[i] = (uint8_t)ch;
-    }
-    for (; i < n; i++) dst[i] = ' ';
-}
-
 // Returns how the lock was taken (for end_write), 0 when it can't be had
 static int begin_write(void) {
     int how = fs_lock();
@@ -1081,33 +841,740 @@ static int entry_locked(const fat32_dirent_t* d, uint32_t flags) {
     return (d->attr & (FAT_ATTR_RO | FAT_ATTR_SYS)) != 0;
 }
 
-int fat32_write_file(const char* name, const char* ext,
-                     const uint8_t* data, uint32_t len, uint32_t flags) {
+void fat32_space(uint64_t* free_bytes, uint64_t* total_bytes) {
+    *free_bytes = *total_bytes = 0;
+    if (!fat32_ready) return;
+    if (free_count < 0) {
+        void* pg = pmm_alloc_page();
+        if (!pg) return;
+        int how = fs_lock();
+        if (how) {
+            count_free((uint8_t*)((uint64_t)pg + HHDM_OFFSET));
+            fs_unlock(how);
+        }
+        pmm_free_page(pg);
+    }
+    *free_bytes = (uint64_t)free_count * fat32_cluster_bytes;
+    *total_bytes = (uint64_t)(fat32_clusters - 2) * fat32_cluster_bytes;
+}
+
+
+// --- Directories, paths and long names (33rd stage) ---------------------
+// Paths name files in any directory ("/a/b/c.txt"); each part may be a
+// long name (VFAT: UTF-16 entries in front of the 8.3 entry), matched
+// without case like Windows. A lookup walks one directory per part through
+// the sector cache, so a file in the root costs what it did before.
+//
+// Readers still take no lock: the whole walk repeats when fs_seq moved.
+
+#define DIR_MAX_SLOTS 65536u           // FAT's limit for one directory
+#define NEED_AUTO 0xFFFFFFFFu          // as many slots as the name needs
+
+static uint32_t dir_per_cluster(void) { return fat32_cluster_bytes / 32; }
+static int clus_ok(uint32_t c) { return c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters; }
+static uint32_t ent_cluster(const fat32_dirent_t* d) {
+    return ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
+}
+// A directory entry's cluster (cluster 0 in ".." means the root)
+static uint32_t dir_cluster_of(const fat32_dirent_t* d) {
+    uint32_t c = ent_cluster(d);
+    return c ? c : fat32_root_cluster;
+}
+
+// Sector access for a walk: writers go through sec_ref and the FAT they are
+// changing, readers through the sector cache and a page of their own
+// Name cache entries a reader found and keeps until its read is known good
+typedef struct { uint32_t hash, dir, lba_s, lba_f, slot, first_slot; uint8_t idx_s, idx_f; } ncpend_t;
+#define NC_PEND 4
+typedef struct { uint8_t* scratch; void* tp; uint32_t npend; ncpend_t pend[NC_PEND]; } dio_t;
+
+static const uint8_t* dio_sector(dio_t* io, uint64_t lba) {
+    if (io->scratch) return sec_ref(lba, io->scratch);
+    const uint8_t* s = bcache_sector(lba);
+    if (s) return s;
+    if (!io->tp && !(io->tp = pmm_alloc_page())) return NULL;
+    uint8_t* b = (uint8_t*)((uint64_t)io->tp + HHDM_OFFSET);
+    return ahci_read(lba, 1, (uint16_t*)b) ? b : NULL;
+}
+static uint32_t dio_next(dio_t* io, uint32_t c) {
+    return io->scratch ? fat_get_w(c, io->scratch) : fat32_next_cluster(c);
+}
+static void dio_done(dio_t* io) {
+    if (io->tp) pmm_free_page(io->tp);
+    io->tp = NULL;
+}
+
+typedef int (*slot_fn)(uint32_t slot, const fat32_dirent_t* e, void* ctx);
+
+// Every slot of the directory at dir, in order (free and end slots too),
+// until cb returns 1. *last: the cluster of the last slot given. 0 on a
+// disk error.
+static int dir_walk(uint32_t dir, dio_t* io, slot_fn cb, void* ctx, uint32_t* last) {
+    uint32_t slot = 0, guard = 0, c = dir;
+    while (clus_ok(c) && guard++ < fat32_clusters && slot < DIR_MAX_SLOTS) {
+        if (last) *last = c;
+        uint64_t lba = cluster_to_lba(c);
+        for (uint32_t s = 0; s < fat32_spc; s++) {
+            const fat32_dirent_t* d = (const fat32_dirent_t*)dio_sector(io, lba + s);
+            if (!d) return 0;
+            for (int i = 0; i < 16; i++, slot++)
+                if (cb(slot, &d[i], ctx)) return 1;
+        }
+        c = dio_next(io, c);
+    }
+    return 1;
+}
+
+// Looking for one name in one directory, and (for a writer making a new
+// entry) for room and for the alias numbers already taken
+typedef struct {
+    const fat_name_t* nm;
+    uint32_t need;             // free slots wanted together (0: don't look)
+    uint8_t full;              // keep going after a match
+    uint8_t aliases;           // note alias numbers in used[]
+    uint8_t found, run_found, ended;
+    uint32_t slot, first_slot; // the match: its 8.3 entry and its first entry
+    fat32_dirent_t ent;
+    uint32_t run_start, run_len;   // free run (the first big enough, else the last)
+    uint32_t end_slot;
+    fat_lfn_match_t m;
+    uint32_t lfn_start, cur_start, cur_len;
+    uint8_t used[128];         // alias numbers 1..1023 (zeroed only when aliases)
+} dsearch_t;
+
+static void dsearch_init(dsearch_t* s, const fat_name_t* nm, uint32_t need, int full, int aliases) {
+    s->nm = nm;
+    s->need = need;
+    s->full = (uint8_t)full;
+    s->aliases = (uint8_t)aliases;
+    s->found = s->run_found = s->ended = 0;
+    s->m.active = 0;
+    s->cur_len = 0;
+    s->cur_start = 0;
+    s->lfn_start = 0;
+    if (aliases) memset(s->used, 0, sizeof s->used);
+}
+
+static int search_cb(uint32_t slot, const fat32_dirent_t* e, void* ctx) {
+    dsearch_t* s = (dsearch_t*)ctx;
+    uint8_t c0 = e->name[0];
+    if (c0 == 0x00) {                    // the end: all slots after are free
+        s->ended = 1;
+        s->end_slot = slot;
+        if (!s->cur_len) s->cur_start = slot;
+        return 1;
+    }
+    if (c0 == 0xE5) {
+        s->m.active = 0;
+        if (!s->cur_len++) s->cur_start = slot;
+        if (s->need && !s->run_found && s->cur_len >= s->need) {
+            s->run_found = 1;
+            s->run_start = s->cur_start;
+            s->run_len = s->cur_len;
+        }
+        return 0;
+    }
+    s->cur_len = 0;
+    if (e->attr == 0x0F) {
+        if (c0 & 0x40) s->lfn_start = slot;
+        fat_lfn_match_step(&s->m, (const uint8_t*)e, s->nm);
+        return 0;
+    }
+    int r = s->m.active ? fat_lfn_match_end(&s->m, e->name) : 0;
+    if (e->attr & 0x08) return 0;        // the volume label
+    if (s->aliases) {
+        uint32_t n = fat_alias_num(s->nm, e->name);
+        if (n && n < 1024) s->used[n >> 3] |= (uint8_t)(1u << (n & 7));
+    }
+    if (s->found) return 0;
+    if (r != 1) {                        // most entries differ in the first byte
+        uint8_t k = c0, f0 = s->nm->fits83 ? s->nm->short11[0] : 0;
+        if ((uint8_t)(k - 'a') < 26) k -= 32;
+        else if (k == 0x05) k = 0xE5;
+        if (k != f0 || !f0 || !fat_name_eq_short(s->nm, e->name)) return 0;
+    }
+    s->found = 1;
+    s->slot = slot;
+    s->first_slot = r ? s->lfn_start : slot;
+    s->ent = *e;
+    return !s->full;
+}
+
+// Name cache (like a dentry cache): (folder, name) -> where its entries
+// are. Only a hint: every hit is checked against the entries themselves
+// (the 8.3 name, or the whole long-name chain), so creating, deleting and
+// saving files never has to touch it. dir_gen goes up when a folder is
+// removed or moved, which drops every entry at once (a folder's clusters
+// may then hold anything).
+#define NC_SIZE 1024
+typedef struct {
+    uint32_t seq;                  // odd while being written
+    uint32_t hash, dir, dgen;
+    uint32_t lba_s, lba_f;         // sectors of the 8.3 entry and of the first long-name entry
+    uint32_t slot, first_slot;
+    uint8_t idx_s, idx_f;
+} ncache_t;
+static ncache_t ncache[NC_SIZE] __attribute__((aligned(64)));
+static uint32_t dir_gen = 1;
+static uint64_t nc_hits, nc_misses;
+
+static void dir_gen_bump(void) { __atomic_add_fetch(&dir_gen, 1, __ATOMIC_RELEASE); }
+
+static uint32_t name_hash(const fat_name_t* nm, uint32_t dir) {
+    uint32_t h = 2166136261u ^ (dir * 0x9E3779B1u);
+    for (int i = 0; i < nm->n; i++) {
+        uint32_t c = nm->u[i];
+        if (c - 'a' < 26u) c -= 32;        // the same folding the matching uses
+        h = (h ^ c) * 16777619u;
+    }
+    return h;
+}
+
+// Is nm still at this place? Fills ent on yes.
+static int nc_verify(const fat_name_t* nm, uint32_t lba_s, uint32_t idx_s, uint32_t lba_f,
+                     uint32_t idx_f, dio_t* io, fat32_dirent_t* ent) {
+    const fat32_dirent_t* d;
+    if (lba_f == lba_s && idx_f == idx_s) {
+        if (!(d = (const fat32_dirent_t*)dio_sector(io, lba_s))) return 0;
+        const fat32_dirent_t* e = &d[idx_s];
+        uint8_t c0 = e->name[0];
+        if (c0 == 0 || c0 == 0xE5 || e->attr == 0x0F || (e->attr & 0x08)) return 0;
+        if (!fat_name_eq_short(nm, e->name)) return 0;
+        *ent = *e;
+        return 1;
+    }
+    // The long-name chain, then its 8.3 entry (at most one sector further:
+    // a chain is 21 entries at most). One sector at a time, because a
+    // reader's sector buffer holds one.
+    fat_lfn_match_t m;
+    m.active = 0;
+    if (!(d = (const fat32_dirent_t*)dio_sector(io, lba_f))) return 0;
+    uint32_t stop = lba_f == lba_s ? idx_s : 16;
+    if (idx_f >= stop) return 0;
+    for (uint32_t i = idx_f; i < stop; i++) {
+        if (d[i].attr != 0x0F || d[i].name[0] == 0xE5 || d[i].name[0] == 0) return 0;
+        fat_lfn_match_step(&m, (const uint8_t*)&d[i], nm);
+        if (!m.active) return 0;
+    }
+    if (lba_f != lba_s) {
+        if (!(d = (const fat32_dirent_t*)dio_sector(io, lba_s))) return 0;
+        for (uint32_t i = 0; i < idx_s; i++) {
+            if (d[i].attr != 0x0F || d[i].name[0] == 0xE5 || d[i].name[0] == 0) return 0;
+            fat_lfn_match_step(&m, (const uint8_t*)&d[i], nm);
+            if (!m.active) return 0;
+        }
+    }
+    const fat32_dirent_t* e = &d[idx_s];
+    uint8_t c0 = e->name[0];
+    if (c0 == 0 || c0 == 0xE5 || e->attr == 0x0F || (e->attr & 0x08)) return 0;
+    if (fat_lfn_match_end(&m, e->name) != 1) return 0;
+    *ent = *e;
+    return 1;
+}
+
+// Called once a reader's lookup is known to have read a steady disk
+static void nc_commit(dio_t* io, uint32_t dgen) {
+    for (uint32_t k = 0; k < io->npend; k++) {
+        const ncpend_t* p = &io->pend[k];
+        ncache_t* ce = &ncache[p->hash & (NC_SIZE - 1)];
+        uint32_t q = __atomic_load_n(&ce->seq, __ATOMIC_RELAXED);
+        if ((q & 1) || !__atomic_compare_exchange_n(&ce->seq, &q, q + 1, 0, __ATOMIC_ACQ_REL,
+                                                    __ATOMIC_RELAXED))
+            continue;                      // someone else is writing it: skip
+        ce->hash = p->hash;
+        ce->dir = p->dir;
+        ce->dgen = dgen;
+        ce->lba_s = p->lba_s;
+        ce->lba_f = p->lba_f;
+        ce->slot = p->slot;
+        ce->first_slot = p->first_slot;
+        ce->idx_s = p->idx_s;
+        ce->idx_f = p->idx_f;
+        __atomic_store_n(&ce->seq, q + 2, __ATOMIC_RELEASE);
+    }
+    io->npend = 0;
+}
+
+void fat32_name_cache_stats(uint64_t* hits, uint64_t* misses) {
+    *hits = nc_hits;
+    *misses = nc_misses;
+}
+
+// A plain lookup (no room wanted, no aliases, stop at the match): the same
+// answer as a walk with search_cb, in one tight loop with no call per slot.
+// Readers try the name cache first.
+static int dir_find_fast(uint32_t dir, dsearch_t* s, dio_t* io) {
+    const fat_name_t* nm = s->nm;
+    uint32_t h = 0;
+    if (!io->scratch) {
+        h = name_hash(nm, dir);
+        ncache_t* ce = &ncache[h & (NC_SIZE - 1)];
+        uint32_t q = __atomic_load_n(&ce->seq, __ATOMIC_ACQUIRE);
+        if (!(q & 1) && ce->hash == h && ce->dir == dir &&
+            ce->dgen == __atomic_load_n(&dir_gen, __ATOMIC_ACQUIRE)) {
+            uint32_t ls = ce->lba_s, lf = ce->lba_f, is = ce->idx_s, i_f = ce->idx_f;
+            uint32_t sl = ce->slot, fs = ce->first_slot;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&ce->seq, __ATOMIC_RELAXED) == q && is < 16 && i_f < 16 &&
+                nc_verify(nm, ls, is, lf, i_f, io, &s->ent)) {
+                s->found = 1;
+                s->slot = sl;
+                s->first_slot = fs;
+                nc_hits++;
+                return 1;
+            }
+        }
+        nc_misses++;
+    }
+    uint8_t f0 = nm->fits83 ? nm->short11[0] : 0;   // 0: no 8.3 entry can match
+    uint32_t slot = 0, guard = 0, c = dir;
+    uint64_t lfn_lba = 0;
+    uint32_t lfn_idx = 0;
+    while (clus_ok(c) && guard++ < fat32_clusters && slot < DIR_MAX_SLOTS) {
+        uint64_t lba = cluster_to_lba(c);
+        for (uint32_t sc = 0; sc < fat32_spc; sc++) {
+            const fat32_dirent_t* d = (const fat32_dirent_t*)dio_sector(io, lba + sc);
+            if (!d) return 0;
+            for (int i = 0; i < 16; i++, slot++) {
+                const fat32_dirent_t* e = &d[i];
+                uint8_t c0 = e->name[0];
+                if (c0 == 0x00) { s->ended = 1; s->end_slot = slot; return 1; }
+                if (c0 == 0xE5) { s->m.active = 0; continue; }
+                if (e->attr == 0x0F) {
+                    if (c0 & 0x40) { s->lfn_start = slot; lfn_lba = lba + sc; lfn_idx = (uint32_t)i; }
+                    fat_lfn_match_step(&s->m, (const uint8_t*)e, nm);
+                    continue;
+                }
+                int r = s->m.active ? fat_lfn_match_end(&s->m, e->name) : 0;
+                if (e->attr & 0x08) continue;            // the volume label
+                if (r != 1) {
+                    uint8_t k = c0;
+                    if ((uint8_t)(k - 'a') < 26) k -= 32;
+                    else if (k == 0x05) k = 0xE5;
+                    if (k != f0 || !f0 || !fat_name_eq_short(nm, e->name)) continue;
+                }
+                s->found = 1;
+                s->slot = slot;
+                s->first_slot = r == 1 ? s->lfn_start : slot;
+                s->ent = *e;
+                uint64_t lf = r == 1 ? lfn_lba : lba + sc;
+                if (!io->scratch && io->npend < NC_PEND && lba + sc < 0xFFFFFFFFull && lf < 0xFFFFFFFFull) {
+                    ncpend_t* p = &io->pend[io->npend++];
+                    p->hash = h;
+                    p->dir = dir;
+                    p->lba_s = (uint32_t)(lba + sc);
+                    p->idx_s = (uint8_t)i;
+                    p->lba_f = (uint32_t)lf;
+                    p->idx_f = (uint8_t)(r == 1 ? lfn_idx : (uint32_t)i);
+                    p->slot = s->slot;
+                    p->first_slot = s->first_slot;
+                }
+                return 1;
+            }
+        }
+        c = dio_next(io, c);
+    }
+    return 1;
+}
+
+// Search directory dir. Writers (io->scratch) that want room also get the
+// directory's last cluster and slot count, and run_start/run_len set to
+// the run to use (it may need the directory to grow). 0 on a disk error.
+static int dir_search(uint32_t dir, dsearch_t* s, dio_t* io, uint32_t* last, uint32_t* total) {
+    if (!last && !s->need && !s->full && !s->aliases) return dir_find_fast(dir, s, io);
+    uint32_t lc = dir;
+    if (!dir_walk(dir, io, search_cb, s, &lc)) return 0;
+    if (!last) return 1;
+    uint32_t per = dir_per_cluster();
+    // Count the slots to the real end of the chain (the walk may stop early)
+    uint32_t base = s->ended ? s->end_slot / per * per : 0;
+    uint32_t n = 1, c = lc, guard = 0;
+    if (!s->ended) {
+        // walked it all: count its clusters from the start
+        n = 0;
+        c = dir;
+        for (uint32_t x = dir; clus_ok(x) && guard++ < fat32_clusters; x = fat_get_w(x, io->scratch)) {
+            c = x;
+            n++;
+        }
+    } else {
+        for (uint32_t x = fat_get_w(c, io->scratch); clus_ok(x) && guard++ < fat32_clusters;
+             x = fat_get_w(x, io->scratch)) {
+            c = x;
+            n++;
+        }
+    }
+    *last = c;
+    *total = base + n * per;
+    if (s->need && !s->run_found) {
+        if (s->ended) {
+            s->run_start = s->cur_start;
+            s->run_len = s->cur_len + (*total - s->end_slot);
+        } else if (s->cur_len) {
+            s->run_start = s->cur_start;
+            s->run_len = s->cur_len;
+        } else {
+            s->run_start = *total;
+            s->run_len = 0;
+        }
+    }
+    return 1;
+}
+
+// A path, resolved down to its last part
+typedef struct {
+    char buf[FS_PATH_MAX];     // room for tidying the path when it needs it
+    const char* path;          // the path made absolute and tidy
+    uint8_t is_root;
+    uint32_t dir;              // the directory that holds the last part
+    fat_name_t nm;             // the last part
+    dsearch_t s;               // the last part's search
+} fnode_t;
+
+// FSE_OK with f->s.found saying whether the last part is there; NOENT or
+// NOTDIR when a directory on the way is missing or is a file; NAME; IO.
+static int path_resolve(const char* path, fnode_t* f, dio_t* io, uint32_t need, int full,
+                        int aliases, uint32_t* last, uint32_t* total) {
+    // Paths from system calls are already tidy (joined with the working
+    // directory), so most of the time this is only a scan
+    if (fs_path_tidy(path)) {
+        f->path = path;
+    } else {
+        if (fs_path_join(NULL, path, f->buf, FS_PATH_MAX) < 0) return FSE_NAME;
+        f->path = f->buf;
+    }
+    f->dir = fat32_root_cluster;
+    f->is_root = f->path[1] == 0;
+    if (f->is_root) return FSE_OK;
+    const char* p = f->path + 1;
+    for (;;) {
+        const char* e = p;
+        while (*e && *e != '/') e++;
+        int leaf = !*e;
+        if (!fat_name_parse(p, (int)(e - p), &f->nm)) return leaf ? FSE_NAME : FSE_NOENT;
+        if (leaf) {
+            if (need == NEED_AUTO) need = (uint32_t)fat_lfn_count(&f->nm) + 1;
+            // An 8.3 name is its own short name: no alias numbers to collect
+            dsearch_init(&f->s, &f->nm, need, full, aliases && !f->nm.fits83);
+            return dir_search(f->dir, &f->s, io, last, total) ? FSE_OK : FSE_IO;
+        }
+        dsearch_init(&f->s, &f->nm, 0, 0, 0);
+        if (!dir_search(f->dir, &f->s, io, NULL, NULL)) return FSE_IO;
+        if (!f->s.found) return FSE_NOENT;
+        if (!(f->s.ent.attr & 0x10)) return FSE_NOTDIR;
+        f->dir = dir_cluster_of(&f->s.ent);
+        p = e + 1;
+    }
+}
+
+int fat32_lookup(const char* path, fat32_info_t* out, int want_gen) {
     if (!fat32_ready) return FSE_IO;
-    if (!name_ok(name, ext)) return FSE_NAME;
+    fnode_t f;
+    dio_t io;
+    io.scratch = NULL;
+    io.tp = NULL;
+    io.npend = 0;
+    uint64_t until = 0;
+    int rc;
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE);
+        if (seq & 1) {
+            if (!fs_wait_writer(&until)) { rc = FSE_BUSY; break; }
+            continue;
+        }
+        uint32_t dgen = __atomic_load_n(&dir_gen, __ATOMIC_ACQUIRE);
+        io.npend = 0;
+        rc = path_resolve(path, &f, &io, 0, 0, 0, NULL, NULL);
+        if (rc == FSE_OK) {
+            if (f.is_root) {
+                out->cluster = fat32_root_cluster;
+                out->size = 0;
+                out->attr = 0x10;
+                out->gen = 0;
+            } else if (!f.s.found) {
+                rc = FSE_NOENT;
+            } else {
+                out->cluster = (f.s.ent.attr & 0x10) ? dir_cluster_of(&f.s.ent) : ent_cluster(&f.s.ent);
+                out->size = f.s.ent.file_size;
+                out->attr = f.s.ent.attr;
+                // only open needs it (an extra load costs stat ~1 us in QEMU)
+                out->gen = (want_gen && !(out->attr & 0x10)) ? fat32_cluster_gen(out->cluster) : 0;
+            }
+        }
+        if (__atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE) == seq) {
+            if (io.npend) nc_commit(&io, dgen);
+            break;
+        }
+    }
+    dio_done(&io);
+    return rc;
+}
+
+// The old calls, for files only
+int fat32_stat_gen(const char* path, uint32_t* out_cluster, uint32_t* out_size,
+                   uint8_t* out_attr, uint8_t* out_gen) {
+    fat32_info_t i;
+    if (fat32_lookup(path, &i, out_gen != NULL) != FSE_OK || (i.attr & 0x18)) return 0;
+    *out_cluster = i.cluster;
+    *out_size = i.size;
+    *out_attr = i.attr;
+    if (out_gen) *out_gen = i.gen;
+    return 1;
+}
+
+int fat32_stat(const char* path, uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr) {
+    return fat32_stat_gen(path, out_cluster, out_size, out_attr, NULL);
+}
+
+int fat32_find_file(const char* path, uint32_t* out_cluster, uint32_t* out_size) {
+    uint8_t attr;
+    return fat32_stat(path, out_cluster, out_size, &attr);
+}
+
+// --- Listing ---
+struct lctx {
+    fat_lfn_collect_t c;
+    uint32_t from, next;
+    fat32_list_fn fn;
+    void* ctx;
+    char name[FAT_NAME_UTF8_MAX];
+};
+
+static int list_slot(uint32_t slot, const fat32_dirent_t* e, void* x) {
+    struct lctx* l = (struct lctx*)x;
+    uint8_t c0 = e->name[0];
+    l->next = slot;
+    if (c0 == 0x00) return 1;
+    if (c0 == 0xE5) { l->c.active = 0; return 0; }
+    if (e->attr == 0x0F) { fat_lfn_collect_step(&l->c, (const uint8_t*)e); return 0; }
+    if (slot < l->from || (e->attr & 0x08) || c0 == '.') { l->c.active = 0; return 0; }
+    int n = fat_entry_name(&l->c, (const uint8_t*)e, l->name, sizeof l->name);
+    if (l->fn(l->name, n, e, slot, l->ctx)) return 1;
+    l->next = slot + 1;
+    return 0;
+}
+
+int fat32_list_dir(uint32_t dir, uint32_t from, fat32_list_fn fn, void* ctx, uint32_t* next) {
+    if (!fat32_ready) return FSE_IO;
+    struct lctx* l = (struct lctx*)kmalloc(sizeof *l);
+    if (!l) return FSE_SPACE;
+    dio_t io = { .scratch = NULL };
+    uint64_t until = 0;
+    int rc = FSE_OK;
+    for (int first = 1;; first = 0) {
+        uint32_t seq = __atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE);
+        if (seq & 1) {
+            if (!fs_wait_writer(&until)) { rc = FSE_BUSY; break; }
+            continue;
+        }
+        if (!first) fn(NULL, 0, NULL, 0, ctx);     // start again
+        l->c.active = 0;
+        l->from = from;
+        l->next = from;
+        l->fn = fn;
+        l->ctx = ctx;
+        uint32_t lastc = dir;
+        rc = dir_walk(dir, &io, list_slot, l, &lastc) ? FSE_OK : FSE_IO;
+        if (__atomic_load_n(&fs_seq, __ATOMIC_ACQUIRE) == seq) break;
+    }
+    if (next) *next = l->next;
+    dio_done(&io);
+    kfree(l);
+    return rc;
+}
+
+static int root_print(const char* name, int n, const fat32_dirent_t* d, uint32_t slot, void* ctx) {
+    (void)n; (void)slot; (void)ctx;
+    if (!name) return 0;
+    write_serial("  ");
+    write_serial(name);
+    if (d->attr & 0x10) write_serial(" <DIR>");
+    else { write_serial(" size="); write_serial_hex(d->file_size); }
+    write_serial("\n");
+    return 0;
+}
+
+void fat32_list_root() {
+    if (!fat32_ready) return;
+    write_serial("[FS] Root directory:\n");
+    fat32_list_dir(fat32_root_cluster, 0, root_print, NULL, NULL);
+}
+
+struct each_ctx { void (*cb)(const fat32_dirent_t* entry, void* ctx); void* ctx; };
+
+static int each_cb(const char* name, int n, const fat32_dirent_t* d, uint32_t slot, void* c) {
+    (void)n; (void)slot;
+    struct each_ctx* e = (struct each_ctx*)c;
+    if (name) e->cb(d, e->ctx);
+    return 0;
+}
+
+int fat32_for_each_root_entry(void (*cb)(const fat32_dirent_t* entry, void* ctx), void* ctx) {
+    if (!fat32_ready) return 0;
+    struct each_ctx e = { cb, ctx };
+    return fat32_list_dir(fat32_root_cluster, 0, each_cb, &e, NULL) == FSE_OK;
+}
+
+// --- Changing directories ---
+
+// The sector that holds slot k of directory dir
+static uint8_t* slot_sector(uint32_t dir, uint32_t k, uint64_t* lba, uint8_t* scratch) {
+    uint32_t per = dir_per_cluster(), c = dir;
+    for (uint32_t i = 0; i < k / per; i++) {
+        c = fat_get_w(c, scratch);
+        if (!clus_ok(c)) return NULL;
+    }
+    *lba = cluster_to_lba(c) + (k % per) / 16;
+    return sec_ref(*lba, scratch);
+}
+
+// count entries at slots start.. of dir (ents NULL: mark them deleted),
+// each sector written once, in order: a long name's 8.3 entry goes last
+static int slots_put(uint32_t dir, uint32_t start, uint32_t count, const uint8_t (*ents)[32],
+                     uint8_t* scratch) {
+    uint32_t k = 0;
+    while (k < count) {
+        uint64_t lba;
+        uint8_t* sec = slot_sector(dir, start + k, &lba, scratch);
+        if (!sec) return 0;
+        for (uint32_t i = (start + k) % 16; i < 16 && k < count; i++, k++) {
+            if (ents) memcpy(sec + i * 32, ents[k], 32);
+            else sec[i * 32] = 0xE5;
+        }
+        if (!ahci_write(lba, 1, (const uint16_t*)sec)) return 0;
+    }
+    return 1;
+}
+
+// Zero the sectors of a cluster on the disk
+static int zero_cluster(uint32_t c, uint8_t* scratch) {
+    uint64_t lba = cluster_to_lba(c);
+    for (uint32_t s = 0; s < fat32_spc; s++) {
+        uint8_t* d = sec_ref(lba + s, scratch);
+        if (!d) return 0;
+        memset(d, 0, 512);
+        if (!ahci_write(lba + s, 1, (const uint16_t*)d)) return 0;
+    }
+    return 1;
+}
+
+// n more zeroed clusters after last
+static int dir_extend(uint32_t last, uint32_t n, uint8_t* scratch) {
+    uint32_t c = alloc_chain(n, scratch);
+    if (!c) return 0;
+    for (uint32_t x = c, i = 0; i < n; i++) {
+        if (!zero_cluster(x, scratch)) return 0;
+        x = fat_get_w(x, scratch);
+    }
+    return fat_set(last, c, scratch);
+}
+
+static void stamp(fat32_dirent_t* d, int created) {
+    rtc_time_t now;
+    rtc_read(&now);
+    d->wrt_date = d->lst_acc_date = rtc_fat_date(&now);
+    d->wrt_time = rtc_fat_time(&now);
+    if (created || !d->crt_date) { d->crt_date = d->wrt_date; d->crt_time = d->wrt_time; }
+}
+
+static void set_cluster(fat32_dirent_t* d, uint32_t c) {
+    d->fst_clus_hi = (uint16_t)(c >> 16);
+    d->fst_clus_lo = (uint16_t)c;
+}
+
+typedef struct {
+    fnode_t a, b;
+    uint8_t ents[21][32];
+} fwork_t;
+
+// The 8.3 name for a new entry: the name itself when it is one, else the
+// first free alias NAME~N
+static int pick_short(const fnode_t* f, uint8_t out[11]) {
+    if (f->nm.fits83) {
+        memcpy(out, f->nm.short11, 11);
+        if (out[0] == 0xE5) out[0] = 0x05;
+        return 1;
+    }
+    for (uint32_t n = 1; n < 1024; n++)
+        if (!(f->s.used[n >> 3] & (1u << (n & 7)))) { fat_alias_make(&f->nm, n, out); return 1; }
+    return 0;
+}
+
+// Put a new entry for f's last part (base: its 8.3 entry, name aside) in
+// f's directory, in the free run the search found, growing the directory
+// when the run is short. FAT changes go out first. FSE_*.
+static int add_entry(fwork_t* w, fnode_t* f, const fat32_dirent_t* base, uint32_t last,
+                     uint32_t total, uint8_t* page, uint8_t* scratch) {
+    (void)total;
+    uint8_t sh[11];
+    if (!pick_short(f, sh)) return FSE_EXISTS;
+    int L = fat_lfn_count(&f->nm);
+    uint8_t sum = fat_lfn_sum(sh);
+    for (int i = 0; i < L; i++) fat_lfn_entry(w->ents[i], &f->nm, L - i, sum);
+    memcpy(w->ents[L], base, 32);
+    memcpy(w->ents[L], sh, 11);
+    w->ents[L][12] = f->nm.needs_lfn ? 0 : f->nm.ntcase;
+    uint32_t n = (uint32_t)L + 1;
+    uint32_t start = f->s.run_start, have = f->s.run_len;
+    if (start + n > DIR_MAX_SLOTS) return FSE_SPACE;
+    if (have < n) {
+        uint32_t per = dir_per_cluster();
+        if (!dir_extend(last, (n - have + per - 1) / per, scratch)) return FSE_SPACE;
+    }
+    if (!fat_flush(page, 7)) return FSE_IO;
+    return slots_put(f->dir, start, n, (const uint8_t (*)[32])w->ents, scratch) ? FSE_OK : FSE_IO;
+}
+
+// Shared start of the writing calls: a page (7 sectors, then scratch), the
+// work area and the writer lock
+typedef struct { void* pg; uint8_t* page; uint8_t* scratch; fwork_t* w; int how; } wctx_t;
+
+static int wbegin(wctx_t* c) {
+    if (!fat32_ready) return FSE_IO;
+    c->pg = pmm_alloc_page();
+    c->w = (fwork_t*)kmalloc(sizeof(fwork_t));
+    if (!c->pg || !c->w) {
+        if (c->pg) pmm_free_page(c->pg);
+        if (c->w) kfree(c->w);
+        return FSE_SPACE;
+    }
+    c->page = (uint8_t*)((uint64_t)c->pg + HHDM_OFFSET);
+    c->scratch = c->page + 7 * 512;
+    c->how = begin_write();
+    if (!c->how) { pmm_free_page(c->pg); kfree(c->w); return FSE_BUSY; }
+    return FSE_OK;
+}
+
+static int wend(wctx_t* c, int rc) {
+    if (!fat_flush(c->page, 8) && rc == FSE_OK) rc = FSE_IO;
+    end_write(c->how);
+    pmm_free_page(c->pg);
+    kfree(c->w);
+    return rc;
+}
+
+int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
     if (len > FAT32_WRITE_MAX) return FSE_SPACE;
-
-    void* pg = pmm_alloc_page();       // 7 sectors of data, 1 scratch sector
-    if (!pg) return FSE_SPACE;
-    uint8_t* page = (uint8_t*)((uint64_t)pg + HHDM_OFFSET);
-    uint8_t* scratch = page + 7 * 512;
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return rc;
     uint8_t* joined = NULL;
-
-    int how = begin_write();
-    if (!how) { pmm_free_page(pg); return FSE_BUSY; }
-    int rc = FSE_IO;
-    dir_pos_t pos;
-    if (!dir_find(name, ext, &pos, scratch)) goto out;
+    fnode_t* f = &c.w->a;
+    dio_t io = { .scratch = c.scratch };
+    uint32_t last = 0, total = 0;
+    rc = path_resolve(path, f, &io, NEED_AUTO, 0, 1, &last, &total);
+    if (rc != FSE_OK) goto out;
+    if (f->is_root) { rc = FSE_ISDIR; goto out; }
+    rc = FSE_IO;
 
     uint32_t old_cluster = 0, old_size = 0;
     uint8_t attr = (flags & FSW_ATTR_SET) ? (uint8_t)(flags >> 24) : FAT_ATTR_ARCHIVE;
-    if (pos.lba) {
-        uint8_t* es = sec_ref(pos.lba, scratch);
-        if (!es) goto out;
-        fat32_dirent_t* d = &((fat32_dirent_t*)es)[pos.index];
+    if (f->s.found) {
+        fat32_dirent_t* d = &f->s.ent;
+        if (d->attr & 0x10) { rc = FSE_ISDIR; goto out; }
         if (entry_locked(d, flags)) { rc = FSE_PERM; goto out; }
         if (flags & FSW_EXCL) { rc = FSE_EXISTS; goto out; }
-        old_cluster = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
+        old_cluster = ent_cluster(d);
         old_size = d->file_size;
         if (!(flags & FSW_ATTR_SET)) attr = d->attr | FAT_ATTR_ARCHIVE;
     }
@@ -1126,47 +1593,38 @@ int fat32_write_file(const char* name, const char* ext,
     uint32_t first = 0;
     if (len) {
         uint32_t n = (len + fat32_cluster_bytes - 1) / fat32_cluster_bytes;
-        first = alloc_chain(n, scratch);
+        first = alloc_chain(n, c.scratch);
         if (!first) { rc = FSE_SPACE; goto out; }
-        if (!write_chain(first, data, len, page)) goto out;
+        if (!write_chain(first, data, len, c.page)) goto out;
     }
 
-    int fresh = !pos.lba;
-    if (fresh) {
-        if (!pos.free_lba && !dir_grow(&pos, scratch)) {
-            if (first) free_chain(first, scratch);
-            rc = FSE_SPACE;
+    if (f->s.found) {
+        // The new chain's FAT entries go out before the entry that points at it
+        if (!fat_flush(c.page, 7)) goto out;
+        uint64_t lba;
+        uint8_t* sec = slot_sector(f->dir, f->s.slot, &lba, c.scratch);
+        if (!sec) goto out;
+        fat32_dirent_t* d = &((fat32_dirent_t*)sec)[f->s.slot % 16];
+        d->attr = attr;
+        set_cluster(d, first);
+        d->file_size = len;
+        stamp(d, 0);
+        if (!ahci_write(lba, 1, (const uint16_t*)sec)) goto out;
+    } else {
+        fat32_dirent_t base;
+        memset(&base, 0, sizeof base);
+        base.attr = attr;
+        set_cluster(&base, first);
+        base.file_size = len;
+        stamp(&base, 1);
+        rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch);
+        if (rc != FSE_OK) {
+            if (first) free_chain(first, c.scratch);
             goto out;
         }
-        pos.lba = pos.free_lba;
-        pos.index = pos.free_index;
     }
 
-    // The new chain's FAT entries go out before the entry that points at it
-    if (!fat_flush(page, 7)) goto out;
-
-    // From here on nothing else reads a sector, so the directory sector
-    // stays in place (in the sector cache or in scratch) until it is written
-    uint8_t* sec = sec_ref(pos.lba, scratch);
-    if (!sec) goto out;
-    fat32_dirent_t* d = &((fat32_dirent_t*)sec)[pos.index];
-    if (fresh) {
-        memset(d, 0, sizeof *d);
-        upcase_into(d->name, name, 8);
-        upcase_into(d->ext, ext, 3);
-    }
-    rtc_time_t now;
-    rtc_read(&now);
-    d->attr = attr;
-    d->fst_clus_hi = (uint16_t)(first >> 16);
-    d->fst_clus_lo = (uint16_t)first;
-    d->file_size = len;
-    d->wrt_date = d->lst_acc_date = rtc_fat_date(&now);
-    d->wrt_time = rtc_fat_time(&now);
-    if (!d->crt_date) { d->crt_date = d->wrt_date; d->crt_time = d->wrt_time; }
-    if (!ahci_write(pos.lba, 1, (const uint16_t*)sec)) goto out;
-
-    if (old_cluster) free_chain(old_cluster, scratch);
+    if (old_cluster) free_chain(old_cluster, c.scratch);
     // Keep the new contents in the file cache: reading back what was just
     // saved then needs no disk (as with any system's page cache)
     if (first) fcache_put_written(first, len, fat32_cluster_gen(first), data);
@@ -1174,99 +1632,216 @@ int fat32_write_file(const char* name, const char* ext,
     __atomic_add_fetch(&fat32_bytes_written, len, __ATOMIC_RELAXED);
     rc = FSE_OK;
 out:
-    if (!fat_flush(page, 8) && rc == FSE_OK) rc = FSE_IO;
-    end_write(how);
+    rc = wend(&c, rc);
     if (joined) kfree(joined);
-    pmm_free_page(pg);
     return rc;
 }
 
-int fat32_delete(const char* name, const char* ext, uint32_t flags) {
-    if (!fat32_ready) return FSE_IO;
-    void* pg = pmm_alloc_page();
-    if (!pg) return FSE_SPACE;
-    uint8_t* scratch = (uint8_t*)((uint64_t)pg + HHDM_OFFSET);
-    int how = begin_write();
-    if (!how) { pmm_free_page(pg); return FSE_BUSY; }
-    int rc = FSE_IO;
-    dir_pos_t pos;
-    if (!dir_find(name, ext, &pos, scratch)) goto out;
-    if (!pos.lba) { rc = FSE_NOENT; goto out; }
-    uint8_t* sec = sec_ref(pos.lba, scratch);
-    if (!sec) goto out;
-    fat32_dirent_t* d = (fat32_dirent_t*)sec;
-    if (entry_locked(&d[pos.index], flags)) { rc = FSE_PERM; goto out; }
-    uint32_t c = ((uint32_t)d[pos.index].fst_clus_hi << 16) | d[pos.index].fst_clus_lo;
-    d[pos.index].name[0] = 0xE5;
-    // Its long-name entries sit just before it
-    for (int i = pos.index - 1; i >= 0 && d[i].attr == 0x0F; i--) d[i].name[0] = 0xE5;
-    if (!ahci_write(pos.lba, 1, (const uint16_t*)sec)) goto out;
-    if (c) free_chain(c, scratch);
+// Remove f's entries (its long name too) from its directory
+static int drop_entry(const fnode_t* f, uint8_t* scratch) {
+    return slots_put(f->dir, f->s.first_slot, f->s.slot - f->s.first_slot + 1, NULL, scratch);
+}
+
+int fat32_delete(const char* path, uint32_t flags) {
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return rc;
+    fnode_t* f = &c.w->a;
+    dio_t io = { .scratch = c.scratch };
+    rc = path_resolve(path, f, &io, 0, 0, 0, NULL, NULL);
+    if (rc != FSE_OK) goto out;
+    if (f->is_root || (f->s.found && (f->s.ent.attr & 0x10))) { rc = FSE_ISDIR; goto out; }
+    if (!f->s.found) { rc = FSE_NOENT; goto out; }
+    if (entry_locked(&f->s.ent, flags)) { rc = FSE_PERM; goto out; }
+    rc = FSE_IO;
+    if (!drop_entry(f, c.scratch)) goto out;
+    uint32_t cl = ent_cluster(&f->s.ent);
+    if (cl) free_chain(cl, c.scratch);
     rc = FSE_OK;
 out:
-    if (!fat_flush(scratch, 8) && rc == FSE_OK) rc = FSE_IO;
-    end_write(how);
-    pmm_free_page(pg);
-    return rc;
+    return wend(&c, rc);
 }
 
-int fat32_set_attr(const char* name, const char* ext, uint8_t set, uint8_t clear) {
-    if (!fat32_ready) return FSE_IO;
-    void* pg = pmm_alloc_page();
-    if (!pg) return FSE_SPACE;
-    uint8_t* scratch = (uint8_t*)((uint64_t)pg + HHDM_OFFSET);
-    int how = begin_write();
-    if (!how) { pmm_free_page(pg); return FSE_BUSY; }
-    int rc = FSE_IO;
-    dir_pos_t pos;
-    if (!dir_find(name, ext, &pos, scratch)) goto out;
-    if (!pos.lba) { rc = FSE_NOENT; goto out; }
-    uint8_t* sec = sec_ref(pos.lba, scratch);
+int fat32_set_attr(const char* path, uint8_t set, uint8_t clear) {
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return rc;
+    fnode_t* f = &c.w->a;
+    dio_t io = { .scratch = c.scratch };
+    rc = path_resolve(path, f, &io, 0, 0, 0, NULL, NULL);
+    if (rc != FSE_OK) goto out;
+    if (f->is_root) { rc = FSE_PERM; goto out; }
+    if (!f->s.found) { rc = FSE_NOENT; goto out; }
+    rc = FSE_IO;
+    uint64_t lba;
+    uint8_t* sec = slot_sector(f->dir, f->s.slot, &lba, c.scratch);
     if (!sec) goto out;
-    fat32_dirent_t* d = &((fat32_dirent_t*)sec)[pos.index];
+    fat32_dirent_t* d = &((fat32_dirent_t*)sec)[f->s.slot % 16];
     uint8_t keep = FAT_ATTR_RO | FAT_ATTR_HIDDEN | FAT_ATTR_SYS | FAT_ATTR_ARCHIVE;
     d->attr = (uint8_t)((d->attr & ~(clear & keep)) | (set & keep));
-    if (ahci_write(pos.lba, 1, (const uint16_t*)sec)) rc = FSE_OK;
+    if (ahci_write(lba, 1, (const uint16_t*)sec)) rc = FSE_OK;
 out:
-    end_write(how);
-    pmm_free_page(pg);
-    return rc;
+    return wend(&c, rc);
 }
 
-void fat32_space(uint64_t* free_bytes, uint64_t* total_bytes) {
-    *free_bytes = *total_bytes = 0;
-    if (!fat32_ready) return;
-    if (free_count < 0) {
-        void* pg = pmm_alloc_page();
-        if (!pg) return;
-        int how = fs_lock();
-        if (how) {
-            count_free((uint8_t*)((uint64_t)pg + HHDM_OFFSET));
-            fs_unlock(how);
-        }
-        pmm_free_page(pg);
-    }
-    *free_bytes = (uint64_t)free_count * fat32_cluster_bytes;
-    *total_bytes = (uint64_t)(fat32_clusters - 2) * fat32_cluster_bytes;
+static void dot_entry(fat32_dirent_t* d, const char* name, uint32_t cluster, const fat32_dirent_t* t) {
+    memset(d, 0, sizeof *d);
+    memset(d->name, ' ', 11);
+    for (int i = 0; name[i]; i++) d->name[i] = (uint8_t)name[i];
+    d->attr = 0x10;
+    set_cluster(d, cluster);
+    d->crt_date = t->crt_date; d->crt_time = t->crt_time;
+    d->wrt_date = t->wrt_date; d->wrt_time = t->wrt_time;
+    d->lst_acc_date = t->lst_acc_date;
 }
 
-// Split "dir/NAME.EXT" (only the root directory) into an 8.3 name.
-// Returns 0 when the name does not fit.
-int fat32_split_name(const char* path, char name[9], char ext[4]) {
-    while (*path == '/' || *path == '\\') path++;
-    int n = 0, e = 0;
-    while (*path && *path != '.') {
-        if (n >= 8) return 0;
-        name[n++] = *path++;
+int fat32_mkdir(const char* path, uint32_t flags) {
+    (void)flags;
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return rc;
+    fnode_t* f = &c.w->a;
+    dio_t io = { .scratch = c.scratch };
+    uint32_t last = 0, total = 0;
+    rc = path_resolve(path, f, &io, NEED_AUTO, 0, 1, &last, &total);
+    if (rc != FSE_OK) goto out;
+    if (f->is_root || f->s.found) { rc = FSE_EXISTS; goto out; }
+    uint32_t nc = alloc_chain(1, c.scratch);
+    if (!nc) { rc = FSE_SPACE; goto out; }
+    rc = FSE_IO;
+    fat32_dirent_t base;
+    memset(&base, 0, sizeof base);
+    base.attr = 0x10;
+    set_cluster(&base, nc);
+    stamp(&base, 1);
+    if (!zero_cluster(nc, c.scratch)) { free_chain(nc, c.scratch); goto out; }
+    uint8_t* sec = sec_ref(cluster_to_lba(nc), c.scratch);
+    if (!sec) { free_chain(nc, c.scratch); goto out; }
+    dot_entry((fat32_dirent_t*)sec, ".", nc, &base);
+    dot_entry((fat32_dirent_t*)sec + 1, "..", f->dir == fat32_root_cluster ? 0 : f->dir, &base);
+    if (!ahci_write(cluster_to_lba(nc), 1, (const uint16_t*)sec)) { free_chain(nc, c.scratch); goto out; }
+    rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch);
+    if (rc != FSE_OK) free_chain(nc, c.scratch);
+out:
+    return wend(&c, rc);
+}
+
+static int nonempty_cb(uint32_t slot, const fat32_dirent_t* e, void* ctx) {
+    (void)slot;
+    uint8_t c0 = e->name[0];
+    if (c0 == 0x00) return 1;
+    if (c0 == 0xE5 || e->attr == 0x0F || (e->attr & 0x08)) return 0;
+    if (c0 == '.' && (e->name[1] == ' ' || (e->name[1] == '.' && e->name[2] == ' '))) return 0;
+    *(int*)ctx = 1;
+    return 1;
+}
+
+static int dir_empty(uint32_t dir, uint8_t* scratch, int* empty) {
+    int any = 0;
+    dio_t io = { .scratch = scratch };
+    if (!dir_walk(dir, &io, nonempty_cb, &any, NULL)) return 0;
+    *empty = !any;
+    return 1;
+}
+
+int fat32_rmdir(const char* path, uint32_t flags) {
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return rc;
+    dir_gen_bump();                   // a folder may go: the name cache forgets all
+    fnode_t* f = &c.w->a;
+    dio_t io = { .scratch = c.scratch };
+    rc = path_resolve(path, f, &io, 0, 0, 0, NULL, NULL);
+    if (rc != FSE_OK) goto out;
+    if (f->is_root) { rc = FSE_BUSY; goto out; }
+    if (!f->s.found) { rc = FSE_NOENT; goto out; }
+    if (!(f->s.ent.attr & 0x10)) { rc = FSE_NOTDIR; goto out; }
+    if (entry_locked(&f->s.ent, flags)) { rc = FSE_PERM; goto out; }
+    rc = FSE_IO;
+    uint32_t dc = ent_cluster(&f->s.ent);
+    int empty = 0;
+    if (dc && !dir_empty(dc, c.scratch, &empty)) goto out;
+    if (dc && !empty) { rc = FSE_NOTEMPTY; goto out; }
+    if (!drop_entry(f, c.scratch)) goto out;
+    if (dc) free_chain(dc, c.scratch);
+    rc = FSE_OK;
+out:
+    return wend(&c, rc);
+}
+
+// Move or rename. An existing target is replaced (an empty directory by a
+// directory, a file by a file) by pointing its own entry at the moved
+// contents, so the target name never goes missing. The new entry goes on
+// the disk before the old one is taken away.
+int fat32_rename(const char* from, const char* to, uint32_t flags) {
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return rc;
+    fnode_t* a = &c.w->a;
+    fnode_t* b = &c.w->b;
+    dio_t io = { .scratch = c.scratch };
+    uint32_t last = 0, total = 0;
+    rc = path_resolve(from, a, &io, 0, 0, 0, NULL, NULL);
+    if (rc != FSE_OK) goto out;
+    if (a->is_root) { rc = FSE_BUSY; goto out; }
+    if (!a->s.found) { rc = FSE_NOENT; goto out; }
+    if (entry_locked(&a->s.ent, flags)) { rc = FSE_PERM; goto out; }
+    rc = path_resolve(to, b, &io, NEED_AUTO, 1, 1, &last, &total);
+    if (rc != FSE_OK) goto out;
+    if (b->is_root) { rc = FSE_BUSY; goto out; }
+    int a_dir = (a->s.ent.attr & 0x10) != 0;
+    if (a_dir || (b->s.found && (b->s.ent.attr & 0x10))) dir_gen_bump();   // a folder moves
+    int n = 0;
+    while (a->path[n] && a->path[n] == b->path[n]) n++;
+    if (!a->path[n] && !b->path[n]) { rc = FSE_OK; goto out; }   // the very same path
+    if (a_dir && !a->path[n] && b->path[n] == '/') { rc = FSE_NAME; goto out; }   // not into itself
+    int same = b->s.found && b->dir == a->dir && b->s.slot == a->s.slot;   // only the case changes
+    uint32_t replaced = 0;
+    rc = FSE_IO;
+    if (b->s.found && !same) {
+        int b_dir = (b->s.ent.attr & 0x10) != 0;
+        if (b_dir && !a_dir) { rc = FSE_ISDIR; goto out; }
+        if (!b_dir && a_dir) { rc = FSE_NOTDIR; goto out; }
+        if (entry_locked(&b->s.ent, flags)) { rc = FSE_PERM; goto out; }
+        replaced = ent_cluster(&b->s.ent);
+        if (b_dir && replaced) {
+            int empty = 0;
+            if (!dir_empty(replaced, c.scratch, &empty)) goto out;
+            if (!empty) { rc = FSE_NOTEMPTY; goto out; }
+        }
+        uint64_t lba;
+        uint8_t* sec = slot_sector(b->dir, b->s.slot, &lba, c.scratch);
+        if (!sec) goto out;
+        fat32_dirent_t* d = &((fat32_dirent_t*)sec)[b->s.slot % 16];
+        const fat32_dirent_t* s = &a->s.ent;
+        d->attr = s->attr;
+        d->crt_time_tenth = s->crt_time_tenth;
+        d->crt_time = s->crt_time; d->crt_date = s->crt_date;
+        d->wrt_time = s->wrt_time; d->wrt_date = s->wrt_date;
+        d->lst_acc_date = s->lst_acc_date;
+        d->fst_clus_hi = s->fst_clus_hi; d->fst_clus_lo = s->fst_clus_lo;
+        d->file_size = s->file_size;
+        if (!ahci_write(lba, 1, (const uint16_t*)sec)) goto out;
+    } else {
+        rc = add_entry(c.w, b, &a->s.ent, last, total, c.page, c.scratch);
+        if (rc != FSE_OK) goto out;
+        rc = FSE_IO;
     }
-    name[n] = 0;
-    if (*path == '.') {
-        path++;
-        while (*path) {
-            if (e >= 3 || *path == '.') return 0;
-            ext[e++] = *path++;
+    if (!drop_entry(a, c.scratch)) goto out;
+    if (a_dir && a->dir != b->dir) {     // its ".." now names the new parent
+        uint32_t dc = ent_cluster(&a->s.ent);
+        uint64_t lba;
+        uint8_t* sec = dc ? slot_sector(dc, 1, &lba, c.scratch) : NULL;
+        if (sec) {
+            fat32_dirent_t* dd = (fat32_dirent_t*)sec + 1;
+            if (dd->name[0] == '.' && dd->name[1] == '.') {
+                set_cluster(dd, b->dir == fat32_root_cluster ? 0 : b->dir);
+                if (!ahci_write(lba, 1, (const uint16_t*)sec)) goto out;
+            }
         }
     }
-    ext[e] = 0;
-    return n > 0;
+    if (replaced) free_chain(replaced, c.scratch);
+    rc = FSE_OK;
+out:
+    return wend(&c, rc);
 }

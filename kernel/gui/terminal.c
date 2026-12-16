@@ -5,6 +5,7 @@
 #include "mm.h"
 #include "fb.h"
 #include "fat32.h"
+#include "fatname.h"
 #include "idt.h"
 #include "sched.h"
 #include "gui.h"
@@ -59,6 +60,8 @@ void terminal_putc(char c) {
         return;
     }
     if (c == '\t') c = ' ';
+    // UTF-8: one '?' per character the font lacks, so columns stay lined up
+    if (((uint8_t)c & 0xC0) == 0x80) return;
     if (c < 32 || c > 126) c = '?';
     if (term_col >= TERM_COLS) term_newline();
     term_buf[term_row][term_col++] = c;
@@ -73,7 +76,7 @@ void terminal_puts(const char* s) {
 #define TERM_INBOX_SIZE 2048
 static char term_inbox[TERM_INBOX_SIZE];
 static volatile uint32_t inbox_head = 0, inbox_tail = 0;
-spinlock_t inbox_lock = SPINLOCK_INIT;
+spinlock_t inbox_lock __attribute__((aligned(64))) = SPINLOCK_INIT;
 
 void terminal_post(const char* s) {
     uint64_t fl = spin_lock_irqsave(&inbox_lock);
@@ -113,24 +116,34 @@ static int str_eq(const char* a, const char* b) {
     return *a == 0 && *b == 0;
 }
 
-static char to_upper(char c) {
-    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+// The shell's working directory ("" is the root) and its paths
+static char sh_cwd[FS_PATH_MAX];
+
+// One argument: a word, or "a quoted one" (quotes taken off). Moves *a
+// past it. Returns its length, -1 when there is none or it is too long.
+static int arg_word(const char** a, char* out, int cap) {
+    const char* p = *a;
+    while (*p == ' ') p++;
+    if (!*p) { *a = p; return -1; }
+    int n = 0;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') { if (n >= cap - 1) return -1; out[n++] = *p++; }
+        if (*p == '"') p++;
+    } else {
+        while (*p && *p != ' ') { if (n >= cap - 1) return -1; out[n++] = *p++; }
+    }
+    out[n] = 0;
+    *a = p;
+    return n;
 }
 
-// Split "hello.elf" into FAT 8.3 parts ("HELLO", "ELF")
-static int parse_83(const char* path, char name[9], char ext[4]) {
-    for (int i = 0; i < 9; i++) name[i] = 0;
-    for (int i = 0; i < 4; i++) ext[i] = 0;
-    while (*path == '/' || *path == '\\' || *path == ' ') path++;
-    int idx = 0;
-    while (*path && *path != '.' && *path != ' ' && idx < 8) name[idx++] = to_upper(*path++);
-    while (*path && *path != '.' && *path != ' ') path++;
-    if (*path == '.') {
-        path++;
-        idx = 0;
-        while (*path && *path != ' ' && idx < 3) ext[idx++] = to_upper(*path++);
-    }
-    return name[0] != 0;
+// The next argument made into an absolute path. 0 when there is none.
+static int arg_path(const char** a, char* out) {
+    char w[FS_PATH_MAX];
+    if (arg_word(a, w, sizeof w) < 0) return 0;
+    if (fs_path_join(sh_cwd, w, out, FS_PATH_MAX) < 0) { terminal_puts("Path too long.\n"); return 0; }
+    return 1;
 }
 
 static int slen(const char* s) { int n = 0; while (s[n]) n++; return n; }
@@ -221,23 +234,17 @@ static int c_cap(const char* a) {
     return c_id("");
 }
 
-// "NAME rest of line" -> 8.3 name and the rest
-static const char* split_name_arg(const char* a, char name[9], char ext[4]) {
-    if (!parse_83(a, name, ext)) return NULL;
-    while (*a == ' ') a++;
-    while (*a && *a != ' ') a++;
-    while (*a == ' ') a++;
-    return a;
-}
-
 static int fs_report(int rc, const char* done) {
     switch (rc) {
     case FSE_OK: if (done) { terminal_puts(done); terminal_putc('\n'); } return 1;
     case FSE_PERM: terminal_puts("Not allowed: file is read-only or system (needs admin)\n"); return 0;
     case FSE_NOENT: terminal_puts("File not found.\n"); return 0;
     case FSE_SPACE: terminal_puts("Disk full.\n"); return 0;
-    case FSE_NAME: terminal_puts("Names are 8.3: up to 8 letters, a dot, up to 3.\n"); return 0;
+    case FSE_NAME: terminal_puts("That name can't be used (none of \" * / : < > ? \\ | at the end . or space).\n"); return 0;
     case FSE_EXISTS: return 1;
+    case FSE_ISDIR: terminal_puts("That is a directory.\n"); return 0;
+    case FSE_NOTDIR: terminal_puts("Not a directory.\n"); return 0;
+    case FSE_NOTEMPTY: terminal_puts("Directory not empty.\n"); return 0;
     case FSE_BUSY: terminal_puts("A program is saving a file; try again in a moment.\n"); return 0;
     default: terminal_puts("Disk error.\n"); return 0;
     }
@@ -246,9 +253,10 @@ static int fs_report(int rc, const char* done) {
 // w NAME TEXT: replace the file with TEXT (\n is a new line)
 static int write_cmd(const char* a, uint32_t flags) {
     if (!need(CAP_FS_WRITE)) return 0;
-    char name[9], ext[4];
-    const char* text = split_name_arg(a, name, ext);
-    if (!text) { terminal_puts("Usage: w FILE TEXT\n"); return 0; }
+    char path[FS_PATH_MAX];
+    if (!arg_path(&a, path)) { terminal_puts("Usage: w FILE TEXT\n"); return 0; }
+    const char* text = a;
+    while (*text == ' ') text++;
     static char body[TERM_INPUT_MAX + 2];
     int n = 0;
     for (const char* p = text; *p && n < TERM_INPUT_MAX; p++) {
@@ -258,7 +266,7 @@ static int write_cmd(const char* a, uint32_t flags) {
     if (!(flags & FSW_APPEND) || n) body[n++] = '\n';
     if (sh_caps & CAP_ADMIN) flags |= FSW_ROOT;
     uint32_t len = (uint32_t)n;
-    int rc = fat32_write_file(name, ext, (const uint8_t*)body, len, flags);
+    int rc = fat32_write_file(path, (const uint8_t*)body, len, flags);
     if (rc != FSE_OK) return fs_report(rc, NULL);
     terminal_puts(flags & FSW_APPEND ? "Added " : "Wrote ");
     terminal_putnum(len); terminal_puts(" B\n");
@@ -269,25 +277,78 @@ static int c_append(const char* a) { return write_cmd(a, FSW_APPEND); }
 
 static int c_touch(const char* a) {
     if (!need(CAP_FS_WRITE)) return 0;
-    char name[9], ext[4];
-    if (!parse_83(a, name, ext)) { terminal_puts("Usage: touch FILE\n"); return 0; }
+    char path[FS_PATH_MAX];
+    if (!arg_path(&a, path)) { terminal_puts("Usage: touch FILE\n"); return 0; }
     uint32_t fl = FSW_EXCL | ((sh_caps & CAP_ADMIN) ? FSW_ROOT : 0);
-    return fs_report(fat32_write_file(name, ext, NULL, 0, fl), NULL);
+    return fs_report(fat32_write_file(path, NULL, 0, fl), NULL);
 }
 
 static int c_rm(const char* a) {
     if (!need(CAP_FS_WRITE)) return 0;
-    char name[9], ext[4];
-    if (!parse_83(a, name, ext)) { terminal_puts("Usage: rm FILE\n"); return 0; }
-    return fs_report(fat32_delete(name, ext, (sh_caps & CAP_ADMIN) ? FSW_ROOT : 0), "Removed.");
+    char path[FS_PATH_MAX];
+    if (!arg_path(&a, path)) { terminal_puts("Usage: rm FILE\n"); return 0; }
+    return fs_report(fat32_delete(path, (sh_caps & CAP_ADMIN) ? FSW_ROOT : 0), "Removed.");
+}
+
+static int c_mkdir(const char* a) {
+    if (!need(CAP_FS_WRITE)) return 0;
+    char path[FS_PATH_MAX];
+    if (!arg_path(&a, path)) { terminal_puts("Usage: mkdir DIR\n"); return 0; }
+    int rc = fat32_mkdir(path, 0);
+    if (rc == FSE_EXISTS) { terminal_puts("Already there.\n"); return 0; }
+    return fs_report(rc, NULL);
+}
+
+static int c_rmdir(const char* a) {
+    if (!need(CAP_FS_WRITE)) return 0;
+    char path[FS_PATH_MAX];
+    if (!arg_path(&a, path)) { terminal_puts("Usage: rmdir DIR\n"); return 0; }
+    return fs_report(fat32_rmdir(path, (sh_caps & CAP_ADMIN) ? FSW_ROOT : 0), NULL);
+}
+
+// mv FROM TO (TO an existing directory: into it, same name)
+static int c_mv(const char* a) {
+    if (!need(CAP_FS_WRITE)) return 0;
+    char from[FS_PATH_MAX], to[FS_PATH_MAX];
+    if (!arg_path(&a, from) || !arg_path(&a, to)) { terminal_puts("Usage: mv FROM TO\n"); return 0; }
+    fat32_info_t in;
+    if (fat32_lookup(to, &in, 0) == FSE_OK && (in.attr & 0x10)) {
+        const char* leaf = from;
+        for (const char* q = from; *q; q++) if (*q == '/') leaf = q + 1;
+        char moved[FS_PATH_MAX];
+        if (fs_path_join(to, leaf, moved, sizeof moved) < 0) { terminal_puts("Path too long.\n"); return 0; }
+        memcpy(to, moved, sizeof moved);
+    }
+    return fs_report(fat32_rename(from, to, (sh_caps & CAP_ADMIN) ? FSW_ROOT : 0), NULL);
+}
+
+static int c_cd(const char* a) {
+    char path[FS_PATH_MAX];
+    if (!arg_path(&a, path)) { sh_cwd[0] = 0; return 1; }
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 0);
+    if (rc != FSE_OK) return fs_report(rc, NULL);
+    if (!(in.attr & 0x10)) return fs_report(FSE_NOTDIR, NULL);
+    if (path[1] == 0) sh_cwd[0] = 0;
+    else memcpy(sh_cwd, path, sizeof sh_cwd);
+    return 1;
+}
+
+static int c_pwd(const char* a) {
+    (void)a;
+    terminal_puts(sh_cwd[0] ? sh_cwd : "/");
+    terminal_putc('\n');
+    return 1;
 }
 
 // at FILE +r -s +h: read-only, system, hidden (admin only)
 static int c_attr(const char* a) {
     if (!need(CAP_ADMIN)) return 0;
-    char name[9], ext[4];
-    const char* f = split_name_arg(a, name, ext);
-    if (!f || !*f) { terminal_puts("Usage: at FILE +r -r +s -s +h -h\n"); return 0; }
+    char path[FS_PATH_MAX];
+    int have = arg_path(&a, path);
+    const char* f = a;
+    while (*f == ' ') f++;
+    if (!have || !*f) { terminal_puts("Usage: at FILE +r -r +s -s +h -h\n"); return 0; }
     uint8_t set = 0, clear = 0;
     while (*f) {
         if ((f[0] == '+' || f[0] == '-') && f[1]) {
@@ -298,7 +359,7 @@ static int c_attr(const char* a) {
             f += 2;
         } else f++;
     }
-    return fs_report(fat32_set_attr(name, ext, set, clear), "Done.");
+    return fs_report(fat32_set_attr(path, set, clear), "Done.");
 }
 
 static int c_df(const char* a) {
@@ -366,7 +427,7 @@ static int c_kb(const char* a) {
         for (int i = 0; i < 65536; i++) body[i] = (uint8_t)i;
         uint64_t w0 = ahci_writes, c0 = ahci_cmds;
         t = kb_tsc();
-        int rc = fat32_write_file("KBTEST", "BIN", body, 65536, FSW_ROOT);
+        int rc = fat32_write_file("/KBTEST.BIN", body, 65536, FSW_ROOT);
         uint64_t took = kb_tsc() - t;
         uint64_t w1 = ahci_writes, c1 = ahci_cmds;
         // Read it back the way the file cache does: into 16 pages
@@ -376,7 +437,7 @@ static int c_kb(const char* a) {
         uint32_t cl = 0, sz = 0;
         uint64_t rtook = 0, c2 = c1, c3 = c1;
         int same = 0;
-        if (got == 16 && fat32_find_file("KBTEST", "BIN", &cl, &sz)) {
+        if (got == 16 && fat32_find_file("/KBTEST.BIN", &cl, &sz)) {
             c2 = ahci_cmds;
             t = kb_tsc();
             if (fat32_read_pages(cl, sz, ph)) rtook = kb_tsc() - t;
@@ -387,7 +448,7 @@ static int c_kb(const char* a) {
         }
         for (int i = 0; i < got; i++) pmm_free_page((void*)ph[i]);
         uint64_t w2 = ahci_writes;
-        fat32_delete("KBTEST", "BIN", FSW_ROOT);
+        fat32_delete("/KBTEST.BIN", FSW_ROOT);
         uint64_t w3 = ahci_writes;
         kfree(body);
         if (rc == FSE_OK) {
@@ -574,16 +635,15 @@ static int c_reboot(const char* a) {
 
 // --- Commands ---
 
-static void ls_entry(const fat32_dirent_t* d, void* ctx) {
-    (void)ctx;
-    int n = 0;
+static int ls_entry(const char* name, int n, const fat32_dirent_t* d, uint32_t slot, void* ctx) {
+    (void)slot; (void)ctx;
+    if (!name) { terminal_puts("  (changed while listing)\n"); return 0; }
     terminal_puts("  ");
-    for (int j = 0; j < 8 && d->name[j] != ' '; j++) { terminal_putc(d->name[j]); n++; }
-    if (d->ext[0] != ' ') {
-        terminal_putc('.'); n++;
-        for (int j = 0; j < 3 && d->ext[j] != ' '; j++) { terminal_putc(d->ext[j]); n++; }
-    }
-    while (n++ < 14) terminal_putc(' ');
+    terminal_puts(name);
+    // pad by characters, not bytes (a UTF-8 character starts with no 10xxxxxx)
+    int w = 0;
+    for (int i = 0; i < n; i++) if (((uint8_t)name[i] & 0xC0) != 0x80) w++;
+    do terminal_putc(' '); while (++w < 16);
     if (d->attr & 0x10) {
         terminal_puts("<DIR>");
     } else {
@@ -597,19 +657,27 @@ static void ls_entry(const fat32_dirent_t* d, void* ctx) {
         }
     }
     terminal_putc('\n');
+    return 0;
 }
 
-static void cmd_ls(void) {
-    if (!fat32_for_each_root_entry(ls_entry, NULL)) terminal_puts("Disk not ready.\n");
+static int cmd_ls(const char* a) {
+    char path[FS_PATH_MAX];
+    if (!arg_path(&a, path)) fs_path_join(sh_cwd, "", path, sizeof path);
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 0);
+    if (rc != FSE_OK) return fs_report(rc, NULL);
+    if (!(in.attr & 0x10)) return fs_report(FSE_NOTDIR, NULL);
+    rc = fat32_list_dir(in.cluster, 0, ls_entry, NULL, NULL);
+    return rc == FSE_OK ? 1 : fs_report(rc, NULL);
 }
 
 static int cmd_cat(const char* arg) {
-    char name[9], ext[4];
-    if (!parse_83(arg, name, ext)) { terminal_puts("Usage: cat FILE\n"); return 0; }
+    char path[FS_PATH_MAX];
+    if (!arg_path(&arg, path)) { terminal_puts("Usage: cat FILE\n"); return 0; }
     if (!need(CAP_FS_READ)) return 0;
     uint32_t cluster = 0, size = 0;
     uint8_t attr = 0;
-    if (!fat32_stat(name, ext, &cluster, &size, &attr)) { terminal_puts("File not found.\n"); return 0; }
+    if (!fat32_stat(path, &cluster, &size, &attr)) { terminal_puts("File not found.\n"); return 0; }
     if ((attr & FAT_ATTR_SYS) && !need(CAP_ADMIN)) return 0;
     uint8_t* buf = (uint8_t*)kmalloc(size + 1);
     if (!buf) { terminal_puts("Out of memory.\n"); return 0; }
@@ -623,11 +691,19 @@ static int cmd_cat(const char* arg) {
 }
 
 static int cmd_run(const char* arg) {
-    char name[9], ext[4];
-    if (!parse_83(arg, name, ext)) { terminal_puts("Usage: run FILE.ELF\n"); return 0; }
-    if (ext[0] == 0) { ext[0] = 'E'; ext[1] = 'L'; ext[2] = 'F'; }
+    char w[FS_PATH_MAX];
+    int n = arg_word(&arg, w, FS_PATH_MAX - 4);
+    if (n < 0) { terminal_puts("Usage: run FILE.ELF\n"); return 0; }
     if (!need(CAP_SPAWN | CAP_FS_READ)) return 0;
-    process_t* proc = spawn_elf_process(name, ext);
+    // No extension: .elf. Not here and no '/': the root (where programs live)
+    int dot = 0, slash = 0;
+    for (int i = 0; i < n; i++) { if (w[i] == '.') dot = 1; if (w[i] == '/') { slash = 1; dot = 0; } }
+    if (!dot) memcpy(w + n, ".elf", 5);
+    char path[FS_PATH_MAX];
+    uint32_t cl, sz;
+    if (fs_path_join(sh_cwd, w, path, sizeof path) < 0) { terminal_puts("Path too long.\n"); return 0; }
+    if (!slash && sh_cwd[0] && !fat32_find_file(path, &cl, &sz)) fs_path_join(NULL, w, path, sizeof path);
+    process_t* proc = spawn_elf_process(path, sh_cwd);
     if (!proc) { terminal_puts("Failed to load program.\n"); return 0; }
     proc->uid = sh_uid;            // it runs as whoever started it
     proc->caps = sh_caps;
@@ -811,6 +887,10 @@ static void cmd_locks(const char* arg) {
     locks_num(h, 1); locks_out(" let go, ");
     locks_num(m, 1); locks_out(" kept on write, room ");
     locks_num(held, 1); locks_out(" pages\n");
+    fat32_name_cache_stats(&h, &m);
+    locks_out("name cache: ");
+    locks_num(h, 1); locks_out(" hits, ");
+    locks_num(m, 1); locks_out(" misses\n");
     // Idle Hop and lazy FPU, summed over all cores
     uint64_t zh = 0, zm = 0, zs = 0, ft = 0, ck = 0;
     for (int i = 0; i < cpu_count && i < SMP_MAX_CPUS; i++) {
@@ -858,7 +938,7 @@ static int cmd_help(const char* arg);
 static int cmd_alias(const char* arg);
 static int cmd_history(const char* arg);
 
-static int c_ls(const char* a) { (void)a; cmd_ls(); return 1; }
+
 static int c_ps(const char* a) { (void)a; cmd_ps(); return 1; }
 static int c_mem(const char* a) { (void)a; cmd_mem(); return 1; }
 static int c_cpus(const char* a) { (void)a; cmd_cpus(); return 1; }
@@ -892,6 +972,7 @@ static int c_serial(const char* a) {
 static int c_ver(const char* a) { (void)a; terminal_puts("Proxima OS V2 (x86-64, UEFI)\n"); return 1; }
 
 #define SH_EACH 1   // the argument is a list: a,b  3-5  3..5  each gets one call
+#define SH_FILES 2  // a list of paths: split on spaces only, "quoted names" kept whole
 
 typedef struct {
     const char* name;
@@ -903,9 +984,14 @@ typedef struct {
 
 static const sh_cmd_t sh_cmds[] = {
     { "help",    "?",  "this list",               cmd_help,    0 },
-    { "ls",      "l",  "files on disk",           c_ls,        0 },
-    { "cat",     "c",  "FILE  print a file",      cmd_cat,     SH_EACH },
-    { "run",     "r",  "FILE  start a program",   cmd_run,     SH_EACH },
+    { "ls",      "l",  "[DIR]  files on disk",    cmd_ls,      0 },
+    { "cd",      "cd", "DIR  change directory",   c_cd,        0 },
+    { "pwd",     "pw", "current directory",       c_pwd,       0 },
+    { "mkdir",   "md", "DIR  make directories",   c_mkdir,     SH_EACH | SH_FILES },
+    { "rmdir",   "rd", "DIR  remove empty ones",  c_rmdir,     SH_EACH | SH_FILES },
+    { "mv",      "mv", "FROM TO  move or rename", c_mv,        0 },
+    { "cat",     "c",  "FILE  print a file",      cmd_cat,     SH_EACH | SH_FILES },
+    { "run",     "r",  "FILE  start a program",   cmd_run,     SH_EACH | SH_FILES },
     { "ps",      "p",  "programs and cores",      c_ps,        0 },
     { "kill",    "k",  "PID,*  stop programs",    cmd_kill,    SH_EACH },
     { "mem",     "m",  "memory use",              c_mem,       0 },
@@ -920,8 +1006,8 @@ static const sh_cmd_t sh_cmds[] = {
     { "history", "h",  "recent lines",            cmd_history, 0 },
     { "write",   "w",  "FILE TEXT  replace file", c_write,     0 },
     { "append",  "a",  "FILE TEXT  add to file",  c_append,    0 },
-    { "touch",   "t",  "FILE  make empty file",   c_touch,     SH_EACH },
-    { "rm",      "x",  "FILE  delete files",      c_rm,        SH_EACH },
+    { "touch",   "t",  "FILE  make empty file",   c_touch,     SH_EACH | SH_FILES },
+    { "rm",      "x",  "FILE  delete files",      c_rm,        SH_EACH | SH_FILES },
     { "attr",    "at", "FILE +r-r+s-s+h-h",      c_attr,      0 },
     { "df",      "df", "disk space",              c_df,        0 },
     { "kbench",  "kb", "kernel step costs",       c_kb,        0 },
@@ -1167,6 +1253,24 @@ static int sh_simple(char* cmd, int depth) {
     int ok = 1;
     for (int r = 0; r < repeat; r++) {
         if (!(c->flags & SH_EACH) || !*arg) { ok &= c->fn(arg); continue; }
+        if (c->flags & SH_FILES) {
+            const char* q = arg;
+            char w[FS_PATH_MAX + 2];
+            for (;;) {
+                while (*q == ' ') q++;
+                if (!*q) break;
+                // keep the quotes: the command takes them off
+                const char* st = q;
+                if (*q == '"') { q++; while (*q && *q != '"') q++; if (*q) q++; }
+                else while (*q && *q != ' ') q++;
+                int len = (int)(q - st);
+                if (len > FS_PATH_MAX + 1) { terminal_puts("Path too long.\n"); ok = 0; continue; }
+                memcpy(w, st, (size_t)len);
+                w[len] = 0;
+                ok &= c->fn(w);
+            }
+            continue;
+        }
         // a,b,c  or  a b c
         char items[TERM_INPUT_MAX + 1];
         str_copy(items, arg, sizeof items);

@@ -5,6 +5,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "fat32.h"
+#include "fatname.h"
 #include "idt.h"
 #include "sched.h"
 #include "syscall.h"
@@ -303,7 +304,7 @@ static void sys_fstat(struct regs* r) {
     file_t* f = &g->fds[fd];
     px_stat_t* st = (px_stat_t*)r->rsi;
     st->size = f->writing ? f->wlen : f->size;
-    st->kind = 1;
+    st->kind = f->is_dir ? 3 : 1;
     st->attr = 0;
     r->rax = 0;
 }
@@ -393,37 +394,27 @@ static void sys_getpid(struct regs* r) {
     r->rax = current_process ? (uint64_t)current_process->id : 0;
 }
 
+static long fs_error(int rc);
+
+// A path from the program, made absolute against its working directory
+static long user_path(process_t* g, uint64_t up, char* out) {
+    char buf[FS_PATH_MAX];
+    if (copy_user_string(buf, (const char*)up, sizeof buf) < 0) return -PX_EINVAL;
+    if (fs_path_join(g->cwd, buf, out, FS_PATH_MAX) < 0) return -PX_ENAMETOOLONG;
+    return 0;
+}
+
 static void sys_open(struct regs* r) {
-    char buf[64];
-    if (!current_process || copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0) {
-        r->rax = (uint64_t)-1;
-        return;
-    }
-    const char* path = buf;
-    while (*path == '/' || *path == '\\') path++;
-
-    char name[9] = {0};
-    char ext[4] = {0};
-    int idx = 0;
-    while (*path && *path != '.' && idx < 8) {
-        name[idx++] = *path++;
-    }
-    while (*path && *path != '.') path++;
-    if (*path == '.') {
-        path++;
-        idx = 0;
-        while (*path && idx < 3) {
-            ext[idx++] = *path++;
-        }
-    }
-
-    uint32_t cluster = 0;
-    uint32_t size = 0;
-    uint8_t attr = 0, gen = 0;
-    if (!fat32_stat_gen(name, ext, &cluster, &size, &attr, &gen)) {
-        r->rax = (uint64_t)-PX_ENOENT;
-        return;
-    }
+    if (!current_process) { r->rax = (uint64_t)-1; return; }
+    process_t* g = proc_group(current_process);
+    char path[FS_PATH_MAX];
+    long e = user_path(g, r->rdi, path);
+    if (e) { r->rax = (uint64_t)e; return; }
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 1);
+    if (rc != FSE_OK) { r->rax = (uint64_t)fs_error(rc); return; }
+    uint32_t cluster = in.cluster, size = in.size;
+    uint8_t attr = in.attr, gen = in.gen;
     // System files are for programs that can administer the machine
     if ((attr & FAT_ATTR_SYS) && !(current_process->caps & CAP_ADMIN)) {
         current_process->denied++;
@@ -451,6 +442,8 @@ static void sys_open(struct regs* r) {
     proc_group(current_process)->fds[fd].fc = NULL;
     proc_group(current_process)->fds[fd].gen = gen;
     proc_group(current_process)->fds[fd].writing = 0;
+    proc_group(current_process)->fds[fd].is_dir = (attr & 0x10) != 0;
+    if (attr & 0x10) proc_group(current_process)->fds[fd].size = 0;
     r->rax = (uint64_t)fd;
 }
 
@@ -465,6 +458,7 @@ static void sys_read(struct regs* r) {
     }
 
     file_t* f = &proc_group(current_process)->fds[fd];
+    if (f->is_dir) { r->rax = (uint64_t)-PX_EISDIR; return; }
     if (f->offset >= f->size) {
         r->rax = 0;
         return;
@@ -509,6 +503,11 @@ static long fs_error(int rc) {
     case FSE_NOENT: return -PX_ENOENT;
     case FSE_SPACE: return -PX_ENOSPC;
     case FSE_NAME: return -PX_EINVAL;
+    case FSE_EXISTS: return -PX_EEXIST;
+    case FSE_BUSY: return -PX_EBUSY;
+    case FSE_ISDIR: return -PX_EISDIR;
+    case FSE_NOTDIR: return -PX_ENOTDIR;
+    case FSE_NOTEMPTY: return -PX_ENOTEMPTY;
     default: return -PX_EIO;
     }
 }
@@ -519,10 +518,12 @@ static long close_fd(process_t* p, int fd) {
     long ret = 0;
     if (f->writing) {
         uint32_t fl = (f->append ? FSW_APPEND : 0) | ((p->caps & CAP_ADMIN) ? FSW_ROOT : 0);
-        ret = fs_error(fat32_write_file(f->wname, f->wext, f->wbuf, f->wlen, fl));
+        ret = fs_error(fat32_write_file(f->wpath, f->wbuf, f->wlen, fl));
         if (ret == -PX_EPERM) p->denied++;
         kfree(f->wbuf);
         f->wbuf = NULL;
+        kfree(f->wpath);
+        f->wpath = NULL;
         f->writing = 0;
     }
     f->is_open = 0;
@@ -551,32 +552,52 @@ static void sys_close(struct regs* r) {
 // whole file is written to new clusters and swapped in (fat32.c)
 static void sys_create(struct regs* r) {
     process_t* p = proc_group(current_process);
-    char buf[64], name[9], ext[4];
-    if (copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0 ||
-        !fat32_split_name(buf, name, ext)) {
-        r->rax = (uint64_t)-PX_EINVAL;
+    char path[FS_PATH_MAX];
+    long e = user_path(p, r->rdi, path);
+    if (e) { r->rax = (uint64_t)e; return; }
+    // Refuse early when the file is protected, is a directory or has no
+    // directory to go in, so the program learns at open and not at close
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 0);
+    if (rc == FSE_OK) {
+        if (in.attr & 0x18) { r->rax = (uint64_t)-PX_EISDIR; return; }
+        if ((in.attr & (FAT_ATTR_RO | FAT_ATTR_SYS)) && !(p->caps & CAP_ADMIN)) {
+            p->denied++;
+            r->rax = (uint64_t)-PX_EPERM;
+            return;
+        }
+    } else if (rc == FSE_NOENT) {
+        int cut = 0;
+        for (int i = 0; path[i]; i++) if (path[i] == '/') cut = i;
+        fat_name_t nm;
+        int nlen = 0;
+        while (path[cut + 1 + nlen]) nlen++;
+        if (!fat_name_parse(path + cut + 1, nlen, &nm)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+        if (cut) {                          // its directory must be there
+            path[cut] = 0;
+            rc = fat32_lookup(path, &in, 0);
+            path[cut] = '/';
+            if (rc != FSE_OK) { r->rax = (uint64_t)fs_error(rc); return; }
+            if (!(in.attr & 0x10)) { r->rax = (uint64_t)-PX_ENOTDIR; return; }
+        }
+    } else {
+        r->rax = (uint64_t)fs_error(rc);
         return;
     }
-    // Refuse early when the file is protected, so the program learns at
-    // open and not at close
-    uint32_t c, sz;
-    uint8_t attr;
-    if (fat32_stat(name, ext, &c, &sz, &attr) && (attr & (FAT_ATTR_RO | FAT_ATTR_SYS)) &&
-        !(p->caps & CAP_ADMIN)) {
-        p->denied++;
-        r->rax = (uint64_t)-PX_EPERM;
-        return;
-    }
+    int plen = 0;
+    while (path[plen]) plen++;
+    char* wp = (char*)kmalloc((size_t)plen + 1);
+    if (!wp) { r->rax = (uint64_t)-PX_ENOMEM; return; }
+    memcpy(wp, path, (size_t)plen + 1);
     int fd = -1;
     for (int i = 0; i < MAX_FD; i++) if (!p->fds[i].is_open) { fd = i; break; }
-    if (fd < 0) { r->rax = (uint64_t)-1; return; }
+    if (fd < 0) { kfree(wp); r->rax = (uint64_t)-1; return; }
     file_t* f = &p->fds[fd];
     memset(f, 0, sizeof *f);
     f->is_open = 1;
     f->writing = 1;
     f->append = r->rsi == 1;
-    memcpy(f->wname, name, sizeof name);
-    memcpy(f->wext, ext, sizeof ext);
+    f->wpath = wp;
     r->rax = (uint64_t)fd;
 }
 
@@ -608,15 +629,117 @@ static void sys_fwrite(struct regs* r) {
 
 static void sys_unlink(struct regs* r) {
     process_t* p = proc_group(current_process);
-    char buf[64], name[9], ext[4];
-    if (copy_user_string(buf, (const char*)r->rdi, sizeof buf) < 0 ||
-        !fat32_split_name(buf, name, ext)) {
-        r->rax = (uint64_t)-PX_EINVAL;
-        return;
-    }
-    long ret = fs_error(fat32_delete(name, ext, (p->caps & CAP_ADMIN) ? FSW_ROOT : 0));
+    char path[FS_PATH_MAX];
+    long ret = user_path(p, r->rdi, path);
+    if (!ret) ret = fs_error(fat32_delete(path, (p->caps & CAP_ADMIN) ? FSW_ROOT : 0));
     if (ret == -PX_EPERM) p->denied++;
     r->rax = (uint64_t)ret;
+}
+
+static void sys_mkdir(struct regs* r) {
+    process_t* p = proc_group(current_process);
+    char path[FS_PATH_MAX];
+    long ret = user_path(p, r->rdi, path);
+    if (!ret) ret = fs_error(fat32_mkdir(path, 0));
+    r->rax = (uint64_t)ret;
+}
+
+static void sys_rmdir(struct regs* r) {
+    process_t* p = proc_group(current_process);
+    char path[FS_PATH_MAX];
+    long ret = user_path(p, r->rdi, path);
+    if (!ret) ret = fs_error(fat32_rmdir(path, (p->caps & CAP_ADMIN) ? FSW_ROOT : 0));
+    if (ret == -PX_EPERM) p->denied++;
+    r->rax = (uint64_t)ret;
+}
+
+static void sys_rename(struct regs* r) {
+    process_t* p = proc_group(current_process);
+    char from[FS_PATH_MAX], to[FS_PATH_MAX];
+    long ret = user_path(p, r->rdi, from);
+    if (!ret) ret = user_path(p, r->rsi, to);
+    if (!ret) ret = fs_error(fat32_rename(from, to, (p->caps & CAP_ADMIN) ? FSW_ROOT : 0));
+    if (ret == -PX_EPERM) p->denied++;
+    r->rax = (uint64_t)ret;
+}
+
+static void sys_stat(struct regs* r) {
+    process_t* p = proc_group(current_process);
+    char path[FS_PATH_MAX];
+    long ret = user_path(p, r->rdi, path);
+    if (ret) { r->rax = (uint64_t)ret; return; }
+    if (!user_range_ok(r->rsi, sizeof(px_stat_t), 1)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 0);
+    if (rc != FSE_OK) { r->rax = (uint64_t)fs_error(rc); return; }
+    if (in.attr & 0x08) { r->rax = (uint64_t)-PX_ENOENT; return; }
+    px_stat_t* st = (px_stat_t*)r->rsi;
+    st->size = (in.attr & 0x10) ? 0 : in.size;
+    st->kind = (in.attr & 0x10) ? 3 : 1;
+    st->attr = in.attr;
+    r->rax = 0;
+}
+
+struct rd_ctx { uint8_t* buf; uint32_t len, used; int full; };
+
+static int rd_put(const char* name, int n, const fat32_dirent_t* d, uint32_t slot, void* x) {
+    struct rd_ctx* c = (struct rd_ctx*)x;
+    if (!name) { c->used = 0; c->full = 0; return 0; }   // the directory changed: start over
+    if (n > 255) n = 255;
+    uint32_t rl = (uint32_t)(sizeof(px_dirent_t) + n + 1 + 7) & ~7u;
+    if (c->used + rl > c->len) { c->full = 1; return 1; }
+    px_dirent_t* e = (px_dirent_t*)(c->buf + c->used);
+    uint32_t cl = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
+    e->ino = cl ? cl : 0x100000000ULL + slot;
+    e->next = slot + 1;
+    e->reclen = (uint16_t)rl;
+    e->type = (d->attr & 0x10) ? 3 : 1;
+    e->namelen = (uint8_t)n;
+    memcpy(e->name, name, (size_t)n);
+    e->name[n] = 0;
+    c->used += rl;
+    return 0;
+}
+
+static void sys_readdir(struct regs* r) {
+    process_t* g = proc_group(current_process);
+    int fd = (int)r->rdi;
+    if (fd < 0 || fd >= MAX_FD || !g->fds[fd].is_open) { r->rax = (uint64_t)-PX_EBADF; return; }
+    file_t* f = &g->fds[fd];
+    if (!f->is_dir) { r->rax = (uint64_t)-PX_ENOTDIR; return; }
+    uint32_t len = r->rdx > 65536 ? 65536 : (uint32_t)r->rdx;
+    if (!user_range_ok(r->rsi, len, 0)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    struct rd_ctx c = { (uint8_t*)r->rsi, len, 0, 0 };
+    uint32_t next = f->offset;
+    int rc = fat32_list_dir(f->start_cluster, f->offset, rd_put, &c, &next);
+    if (rc != FSE_OK) { r->rax = (uint64_t)fs_error(rc); return; }
+    if (!c.used && c.full) { r->rax = (uint64_t)-PX_EINVAL; return; }   // not even one fits
+    f->offset = next;
+    r->rax = c.used;
+}
+
+static void sys_chdir(struct regs* r) {
+    process_t* g = proc_group(current_process);
+    char path[FS_PATH_MAX];
+    long ret = user_path(g, r->rdi, path);
+    if (ret) { r->rax = (uint64_t)ret; return; }
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 0);
+    if (rc != FSE_OK) { r->rax = (uint64_t)fs_error(rc); return; }
+    if (!(in.attr & 0x10)) { r->rax = (uint64_t)-PX_ENOTDIR; return; }
+    memcpy(g->cwd, path, FS_PATH_MAX);
+    r->rax = 0;
+}
+
+static void sys_getcwd(struct regs* r) {
+    process_t* g = proc_group(current_process);
+    const char* c = g->cwd[0] ? g->cwd : "/";
+    uint64_t n = 0;
+    while (c[n]) n++;
+    if (r->rsi < n + 1) { r->rax = (uint64_t)-PX_ERANGE; return; }
+    if (!user_range_ok(r->rdi, n + 1, 0)) { r->rax = (uint64_t)-PX_EINVAL; return; }
+    memcpy((void*)r->rdi, c, n + 1);
+    r->rax = n;
 }
 
 static void sys_whoami(struct regs* r) {
@@ -645,6 +768,7 @@ static void sys_map_file(struct regs* r) {
         return;
     }
     file_t* f = &p->fds[fd];
+    if (f->is_dir || f->writing) { r->rax = 0; return; }
     if (!f->fc) f->fc = fcache_get_wait(f->start_cluster, f->size, f->gen, 1);
     if (!f->fc || f->fc->npages == 0) {
         r->rax = 0;
@@ -802,6 +926,13 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_CLOCK]     = sys_clock,
     [SYS_FSTAT]     = sys_fstat,
     [SYS_CONSOLE_WRITE] = sys_console_write,
+    [SYS_MKDIR]     = sys_mkdir,
+    [SYS_RMDIR]     = sys_rmdir,
+    [SYS_RENAME]    = sys_rename,
+    [SYS_STAT]      = sys_stat,
+    [SYS_READDIR]   = sys_readdir,
+    [SYS_CHDIR]     = sys_chdir,
+    [SYS_GETCWD]    = sys_getcwd,
 };
 
 // One byte per call: the abilities it needs (Rabbit Gate, the low bits)
@@ -824,6 +955,12 @@ static const uint8_t syscall_flags[SYS_COUNT] = {
     [SYS_SEEK]     = SC_LOCK,
     [SYS_FSTAT]    = SC_LOCK,
     [SYS_UNLINK]   = CAP_FS_WRITE,
+    [SYS_MKDIR]    = CAP_FS_WRITE,
+    [SYS_RMDIR]    = CAP_FS_WRITE,
+    [SYS_RENAME]   = CAP_FS_WRITE,
+    [SYS_STAT]     = CAP_FS_READ,
+    [SYS_READDIR]  = CAP_FS_READ | SC_LOCK,
+    [SYS_CHDIR]    = CAP_FS_READ,
     [SYS_UDP_SEND] = CAP_NET,
     [SYS_UDP_RECV] = CAP_NET,
     [SYS_PING]     = CAP_NET,

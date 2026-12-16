@@ -63,7 +63,7 @@ static uint64_t rsdp_phys_address(void) {
 static void start_first_programs(void) {
     printk("[Kernel] Spawning processes from HELLO.ELF on disk...\n");
     for (int i = 0; i < 2; i++) {
-        process_t* proc = spawn_elf_process("HELLO", "ELF");
+        process_t* proc = spawn_elf_process("/HELLO.ELF", NULL);
         if (!proc) {
             printk("[Kernel ERROR] Failed to spawn HELLO.ELF!\n");
             return;
@@ -190,7 +190,7 @@ void kmain(void) {
 
             // Test: find KERNEL.ELF
             uint32_t k_cluster = 0, k_size = 0;
-            if (fat32_find_file("KERNEL", "ELF", &k_cluster, &k_size)) {
+            if (fat32_find_file("/KERNEL.ELF", &k_cluster, &k_size)) {
                 printk("[Kernel] KERNEL.ELF found: cluster=%x size=%x\n",
                        (unsigned int)k_cluster, (unsigned int)k_size);
 

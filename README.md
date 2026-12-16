@@ -18,7 +18,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 인터럽트·타이머 | x2APIC (없으면 xAPIC), TSC 마감 타이머 (부팅 때 스스로 시험해서 될 때만), 노는 코어는 타이머 꺼짐 |
 | 시스템 콜 | `syscall` 점프 테이블, 자주 쓰는 3개는 어셈블리 즉답, `SYS_BATCH`로 64개까지 한 번에, 호출 링 (넣어 두면 쉴 때 처리), 시간은 공유 페이지에서 시스템 콜 없이 |
 | 권한 (Rabbit Gate) | 프로그램마다 uid와 능력 비트 (읽기, 쓰기, 실행, 네트워크, 종료, 관리), 시스템 콜마다 AND 한 번으로 확인 |
-| 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
+| 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
 | 네트워크 | 이더넷, ARP, IPv4, ICMP (ping), UDP, DHCP, TCP (연결, 듣기, 재전송, 혼잡 창, 순서 바뀐 조각 보관) |
 | 화면 | GOP 프레임버퍼, 창 관리자, 터미널. 배경은 한 번만 그리고, 창·독·커서가 있던 자리만 다시 그려 화면에는 바뀐 픽셀만 씀 |
@@ -91,9 +91,11 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 
 | 명령 | 별칭 | 하는 일 |
 |---|---|---|
-| `run 이름` | `r` | 프로그램 실행 (`r spin`) |
+| `run 이름` | `r` | 프로그램 실행 (`r spin`). 작업 폴더에 없으면 루트에서 찾음 |
 | `ps` / `kill PID` | `p` / `k` | 프로그램 목록 / 끝내기 (`k *`는 전부) |
-| `ls` / `cat 파일` | `l` / `c` | 파일 목록 / 내용 |
+| `ls [폴더]` / `cat 파일` | `l` / `c` | 파일 목록 / 내용. 경로는 `/a/b`, `../x`, 띄어쓰기가 든 이름은 `"My File.txt"` |
+| `cd [폴더]` / `pwd` | `cd` / `pw` | 작업 폴더 바꾸기 (빈칸이면 루트) / 보기 |
+| `mkdir` / `rmdir` / `mv 원래 새것` | `md` / `rd` / `mv` | 폴더 만들기 / 빈 폴더 지우기 / 이름 바꾸기·옮기기 (새것이 폴더면 그 안으로) |
 | `write 파일 글` / `append` | `w` / `a` | 파일 쓰기 / 덧붙이기 (`\n`은 줄바꿈) |
 | `touch` / `rm` / `attr` | `t` / `x` / `at` | 빈 파일 만들기 / 지우기 / 속성 (`+r -r +s +h`) |
 | `df` | `df` | 디스크 공간 |
@@ -128,6 +130,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `vkdemo` (`user/vulkan/`) | SwiftShader Vulkan 시험: 연산 셰이더로 실수 100만 개 제곱, 256x256 삼각형 렌더링과 색 검사, 3차원 디스패치에서 모든 호출의 id 검사 (장벽 있는 것과 없는 것), 결과를 `TRI.PPM`으로 저장, 시간 측정. 메모리 1GB 이상에서 돌림 |
 | `vmtest` | 메모리 받기·돌려주기·읽기 전용, 2MB 페이지 가운데 돌려주기, 스레드별 TLS, seek, 파일 정보, 시계, 긴 출력 시험 29개. 마지막에 다른 코어가 쓰던 메모리를 돌려준 뒤 그 코어가 읽으면 프로그램이 끝나는지 확인 (TLB 비우기 확인) |
 | `cmp` (`user/libc/`) | Linux와 같은 소스로 재는 백엔드 비교: 시스템 호출, 스레드, 잠금, 조건 변수, malloc, 페이지 처음 쓰기, 64MB 풀기, memset·memcpy 16MB, 파일 쓰기·읽기, 열기·stat, 만들기·지우기, 잠자기. Linux 쪽은 `tools/linux-compare/cmp.sh` |
+| `cdir` (`user/libc/`) | 폴더와 긴 이름 시험 49개: 중첩 mkdir, 한글·대소문자 섞인 긴 이름, 한 폴더에 긴 이름 40개 (폴더가 여러 클러스터로 자람), rename (대소문자만, 덮어쓰기, 폴더 옮기기), chdir·getcwd·상대 경로, 오류 코드 (EEXIST, ENOTEMPTY, ENOTDIR), 지운 파일·옮긴 폴더의 옛 경로가 이름 캐시에서 되살아나지 않는지. 루트에 `CDKEEP`이 있으면 만든 파일을 남겨 `tools/fatcheck.py`로 볼 수 있음 |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
 
@@ -172,13 +175,13 @@ kernel/
   mm/        물리 메모리, 페이지 테이블, 힙
   sched/     스케줄러, 헤일메리 배분, ELF 로더
   syscall/   시스템 콜과 Rabbit Gate
-  fs/        FAT32, 섹터 캐시, 파일 캐시
+  fs/        FAT32, 섹터 캐시, 파일 캐시, 경로와 긴 이름 (fatname.c, 호스트에서 `make test`로 시험)
   drivers/   AHCI, e1000, 키보드, 마우스, PCI, RTC, 시리얼
   net/       네트워크 스택
   gui/       프레임버퍼, 창, 터미널
 user/        사용자 프로그램 (user/libc/는 mlibc, user/libcxx/는 libc++, user/vulkan/은 SwiftShader로 빌드)
 third_party/ 바깥 코드의 Proxima 연결부 (mlibc, libc++, SwiftShader)
-tools/       디스크 이미지 만들기, FAT 검사 (fatcheck.py), 리눅스 비교
+tools/       디스크 이미지 만들기, FAT 검사 (fatcheck.py, 모든 폴더와 긴 이름), 리눅스 비교
 tests/       호스트 단위 시험
 docs/        설계와 측정 기록
 ```

@@ -264,7 +264,7 @@ def main():
     efi_dir_cluster = next_cluster
     efi_dir_data = bytearray(512)
     efi_dir_data[0:32] = make_dir_entry(".", "", 0x10, efi_dir_cluster, 0)
-    efi_dir_data[32:64] = make_dir_entry("..", "", 0x10, 2, 0) # Parent is Root (Cluster 2)
+    efi_dir_data[32:64] = make_dir_entry("..", "", 0x10, 0, 0) # Parent is the root: cluster 0 by the FAT spec
     efi_dir_data[64:96] = make_dir_entry("BOOT", "", 0x10, boot_dir_cluster, 0)
     _, _ = allocate_file(efi_dir_data)
     
@@ -301,7 +301,7 @@ def main():
     root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x00, vmtest_cluster, vmtest_size)
     # Programs built on mlibc, when they were built (see the Makefile)
     slot = 1
-    for fname in ("chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "vkdemo.elf"):
+    for fname in ("chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "vkdemo.elf"):
         if os.path.exists(fname):
             with open(fname, "rb") as f:
                 cl, sz = allocate_file(f.read())

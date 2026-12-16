@@ -42,7 +42,7 @@
 #include "net.h"
 #include "fcache.h"
 
-spinlock_t proc_lock = SPINLOCK_INIT;   // all_procs and the planner's state
+spinlock_t proc_lock __attribute__((aligned(64))) = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
 static int next_pid = 1;
 
@@ -406,6 +406,7 @@ static void reap_dead(void) {
                     if (p->fds[i].is_open) {
                         kfree(p->fds[i].data);
                         kfree(p->fds[i].wbuf);   // killed before it closed: dropped
+                        kfree(p->fds[i].wpath);
                         fcache_put(p->fds[i].fc);
                     }
                 }

@@ -42,7 +42,7 @@ void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
 }
 
 
-uint64_t timer_ticks = 0;
+uint64_t timer_ticks __attribute__((aligned(64))) = 0;   // own cache line: every core reads it
 static int (*pic_handler[16])(void);   // device lines, see idt_route_pic
 static int (*pic_handler2[16])(void);  // a second device on the same line
 

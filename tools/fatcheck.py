@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Check the FAT32 ESP in a Proxima disk image after the OS wrote to it.
 
-Reads the image only. Checks that both FAT copies match, that every file's
+Reads the image only. Checks that both FAT copies match, that every file's (in every folder)
 cluster chain is as long as its size needs, that no cluster belongs to two
 files, and counts clusters marked used that no file owns. Prints the root
-directory, and with --show NAME prints that file.
+directory tree with long names, and with --show PATH prints that file
+(PATH like NAME.EXT or DIR/NAME.EXT, any case).
 
-usage: fatcheck.py IMAGE [--show NAME.EXT]...
+usage: fatcheck.py IMAGE [--show PATH]...
 """
 import struct
 import sys
@@ -60,50 +61,73 @@ def main():
         return out
 
     def read_dir(start, who):
+        """Entries of a folder as (long name or 8.3 name, entry)."""
         ents = []
+        lfn = {}
         for c in chain(start, who):
             base = data_off + (c - 2) * csize
             for i in range(0, csize, 32):
                 e = img[base + i: base + i + 32]
                 if e[0] == 0:
                     return ents
-                if e[0] == 0xE5 or e[11] == 0x0F:
+                if e[0] == 0xE5:
+                    lfn = {}
                     continue
-                ents.append(e)
+                if e[11] == 0x0F:
+                    if e[0] & 0x40:
+                        lfn = {}
+                    lfn[e[0] & 0x3F] = e[1:11] + e[14:26] + e[28:32]
+                    continue
+                name = e[0:8].decode("latin1").rstrip()
+                if name[:1] == "\x05":
+                    name = "\xe5" + name[1:]
+                ext = e[8:11].decode("latin1").rstrip()
+                if e[12] & 0x08:
+                    name = name.lower()
+                if e[12] & 0x10:
+                    ext = ext.lower()
+                short = name + ("." + ext if ext else "")
+                if lfn:
+                    raw = b"".join(lfn[k] for k in sorted(lfn))
+                    longn = raw.decode("utf-16le", "replace").split("\x00")[0]
+                    ents.append((longn or short, e))
+                else:
+                    ents.append((short, e))
+                lfn = {}
         return ents
 
     files = {}
+
+    def walk(start, path, depth):
+        for name, e in read_dir(start, path or "<root>"):
+            full = (path + "/" if path else "") + name
+            attr = e[11]
+            first = struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0]
+            size = struct.unpack_from("<I", e, 28)[0]
+            flags = "".join(ch for ch, bit in (("r", 1), ("h", 2), ("s", 4), ("d", 16), ("a", 32)) if attr & bit)
+            pad = "  " * (depth + 1)
+            if attr & 0x08:
+                print("%s%-12s (volume label)" % (pad, name))
+                continue
+            if name in (".", ".."):
+                continue
+            if attr & 0x10:
+                print("%s%s/" % (pad, name))
+                if depth > 32:
+                    problems.append("%s: folders nested too deep (loop?)" % full)
+                    continue
+                walk(first, full, depth + 1)
+                continue
+            clus = chain(first, full) if first else []
+            need = (size + csize - 1) // csize
+            if len(clus) != need:
+                problems.append("%s: size %d needs %d clusters, chain has %d" % (full, size, need, len(clus)))
+            data = b"".join(img[data_off + (c - 2) * csize: data_off + (c - 1) * csize] for c in clus)[:size]
+            files[full.upper()] = data
+            print("%s%-12s %8d B  %-3s first cluster %d" % (pad, name, size, flags, first))
+
     print("Root directory:")
-    for e in read_dir(root, "<root>"):
-        name = e[0:8].decode("latin1").rstrip()
-        ext = e[8:11].decode("latin1").rstrip()
-        full = name + ("." + ext if ext else "")
-        attr = e[11]
-        first = struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0]
-        size = struct.unpack_from("<I", e, 28)[0]
-        flags = "".join(ch for ch, bit in (("r", 1), ("h", 2), ("s", 4), ("d", 16), ("a", 32)) if attr & bit)
-        if attr & 0x08:
-            print("  %-12s (volume label)" % full)
-            continue
-        if attr & 0x10:
-            print("  %-12s <DIR>" % full)
-            for sub in read_dir(first, full):
-                sfirst = struct.unpack_from("<H", sub, 20)[0] << 16 | struct.unpack_from("<H", sub, 26)[0]
-                if sub[0] != ord(".") and not sub[11] & 0x10:
-                    chain(sfirst, full + "/" + sub[0:8].decode("latin1").rstrip())
-                elif sub[0] != ord(".") and sub[11] & 0x10:
-                    for sub2 in read_dir(sfirst, "sub"):
-                        f2 = struct.unpack_from("<H", sub2, 20)[0] << 16 | struct.unpack_from("<H", sub2, 26)[0]
-                        if sub2[0] != ord("."):
-                            chain(f2, "sub/" + sub2[0:8].decode("latin1").rstrip())
-            continue
-        clus = chain(first, full) if first else []
-        need = (size + csize - 1) // csize
-        if len(clus) != need:
-            problems.append("%s: size %d needs %d clusters, chain has %d" % (full, size, need, len(clus)))
-        data = b"".join(img[data_off + (c - 2) * csize: data_off + (c - 1) * csize] for c in clus)[:size]
-        files[full] = data
-        print("  %-12s %8d B  %-3s first cluster %d" % (full, size, flags, first))
+    walk(root, "", 0)
 
     used = [c for c in range(2, nclus) if fat[c] != 0]
     lost = [c for c in used if c not in owner]

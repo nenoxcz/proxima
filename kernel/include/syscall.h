@@ -46,7 +46,14 @@
 #define SYS_CLOCK     40   // 0 real time, 1 time since boot: nanoseconds
 #define SYS_FSTAT     41   // fd, px_stat_t*: size and kind
 #define SYS_CONSOLE_WRITE 42 // buf, len: bytes to the terminal (no NUL needed)
-#define SYS_COUNT     43
+#define SYS_MKDIR     43   // path
+#define SYS_RMDIR     44   // path (an empty directory)
+#define SYS_RENAME    45   // from, to
+#define SYS_STAT      46   // path, px_stat_t*
+#define SYS_READDIR   47   // fd of a directory, buf, len: bytes of px_dirent_t records (0 at the end)
+#define SYS_CHDIR     48   // path
+#define SYS_GETCWD    49   // buf, len: length of the path (without NUL)
+#define SYS_COUNT     50
 
 // prot bits for SYS_VM_MAP and SYS_VM_PROTECT (memory is always readable)
 #define PX_VM_WRITE   0x1
@@ -55,9 +62,19 @@
 
 typedef struct {
     uint64_t size;
-    uint32_t kind;          // 1 regular file, 2 terminal
+    uint32_t kind;          // 1 regular file, 2 terminal, 3 directory
     uint32_t attr;          // FAT attributes
 } px_stat_t;
+
+// One entry from SYS_READDIR (records are 8-byte aligned, reclen apart)
+typedef struct {
+    uint64_t ino;           // its first cluster (or a number from its place)
+    uint32_t next;          // where to go on from (the fd's offset after it)
+    uint16_t reclen;
+    uint8_t type;           // 1 file, 3 directory
+    uint8_t namelen;        // bytes of name before the NUL (names up to 255 bytes)
+    char name[];
+} px_dirent_t;
 
 // Errors (negative results)
 #define PX_EPERM   13      // the gate refused: an ability is missing
@@ -70,6 +87,13 @@ typedef struct {
 #define PX_EBADF    9
 #define PX_EFULL   24
 #define PX_ETIMEDOUT 110
+#define PX_EBUSY   16
+#define PX_EEXIST  17
+#define PX_ENOTDIR 20
+#define PX_EISDIR  21
+#define PX_ERANGE  34
+#define PX_ENAMETOOLONG 36
+#define PX_ENOTEMPTY 39
 
 #define BATCH_MAX     64
 #define RING_SLOTS    64       // a power of two: slot = index & (RING_SLOTS-1)

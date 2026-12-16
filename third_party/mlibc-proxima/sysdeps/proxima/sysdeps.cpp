@@ -8,7 +8,9 @@
 #include <abi-bits/fcntl.h>
 #include <abi-bits/vm-flags.h>
 #include <bits/ensure.h>
+#include <dirent.h>
 #include <limits.h>
+#include <stddef.h>
 #include <mlibc/all-sysdeps.hpp>
 #include <string.h>
 #include <sys/socket.h>
@@ -25,6 +27,8 @@ enum : long {
 	PX_SET_FS = 35, PX_VM_MAP = 36, PX_VM_UNMAP = 37, PX_VM_PROTECT = 38,
 	PX_NCPU = 34,
 	PX_SEEK = 39, PX_CLOCK = 40, PX_FSTAT = 41, PX_CONSOLE_WRITE = 42,
+	PX_UNLINK = 15, PX_MKDIR = 43, PX_RMDIR = 44, PX_RENAME = 45, PX_STAT = 46,
+	PX_READDIR = 47, PX_CHDIR = 48, PX_GETCWD = 49,
 };
 constexpr int PX_VM_WRITE = 1, PX_VM_FIXED = 2;
 constexpr int FIRST_FILE = 3;   // mlibc fd of kernel file 0
@@ -37,17 +41,25 @@ inline long sc(long n, long a = 0, long b = 0, long c = 0) {
 	return ret;
 }
 
-// The kernel's names are short FAT names in the root: drop a leading "/"
-inline const char *kpath(const char *p) {
-	while (*p == '/') p++;
-	return p;
-}
+// The kernel takes paths as they are: absolute, or from the working
+// directory it keeps for the program
+inline const char *kpath(const char *p) { return p; }
+
+// One record of PX_READDIR (kernel/include/syscall.h)
+struct px_dirent {
+	unsigned long ino;
+	unsigned int next;
+	unsigned short reclen;
+	unsigned char type, namelen;
+	char name[];
+};
 
 inline int vm_prot(int prot) { return (prot & PROT_WRITE) ? PX_VM_WRITE : 0; }
 
-void fill_stat(struct stat *st, unsigned long size, bool terminal) {
+void fill_stat(struct stat *st, unsigned long size, bool terminal, unsigned kind = 1, unsigned attr = 0) {
 	memset(st, 0, sizeof(*st));
-	st->st_mode = terminal ? (S_IFCHR | 0620) : (S_IFREG | 0644);
+	st->st_mode = terminal ? (S_IFCHR | 0620) : kind == 3 ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+	if (attr & 1) st->st_mode &= ~0222;   // read-only
 	st->st_size = (off_t)size;
 	st->st_nlink = 1;
 	st->st_blksize = 4096;
@@ -244,16 +256,113 @@ int Sysdeps<Stat>::operator()(fsfd_target fsfdt, int fd, const char *path, int f
 		if (fd >= 0 && fd < FIRST_FILE) { fill_stat(statbuf, 0, true); return 0; }
 		long r = sc(PX_FSTAT, fd - FIRST_FILE, (long)&ps);
 		if (r < 0) return (int)-r;
-		fill_stat(statbuf, ps.size, false);
+		fill_stat(statbuf, ps.size, false, ps.kind, ps.attr);
 		return 0;
 	}
+	if (fsfdt == fsfd_target::fd_path && fd != AT_FDCWD && path[0] != '/') return ENOSYS;
+	long r = sc(PX_STAT, (long)kpath(path), (long)&ps);
+	if (r < 0) return (int)-r;
+	fill_stat(statbuf, ps.size, false, ps.kind, ps.attr);
+	return 0;
+}
+
+// --- Directories ---
+
+int Sysdeps<OpenDir>::operator()(const char *path, int *handle) {
 	long k = sc(PX_OPEN, (long)kpath(path));
 	if (k < 0) return (int)-k;
-	long r = sc(PX_FSTAT, k, (long)&ps);
-	sc(PX_CLOSE, k);
-	if (r < 0) return (int)-r;
-	fill_stat(statbuf, ps.size, false);
+	px_stat ps;
+	if (sc(PX_FSTAT, k, (long)&ps) < 0 || ps.kind != 3) {
+		sc(PX_CLOSE, k);
+		return ENOTDIR;
+	}
+	*handle = (int)k + FIRST_FILE;
 	return 0;
+}
+
+// The kernel's records turned into struct dirent ones. A dirent record is
+// at most 8 bytes longer than the kernel's (each at least 24), so asking
+// for three quarters of the room always fits.
+int Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, size_t *bytes_read) {
+	if (handle < FIRST_FILE) return ENOTDIR;
+	size_t ask = max_size / 4 * 3;
+	if (ask > 4096) ask = 4096;
+	alignas(8) char tmp[4096];
+	long r = sc(PX_READDIR, handle - FIRST_FILE, (long)tmp, (long)ask);
+	if (r < 0) return (int)-r;
+	size_t in = 0, out = 0;
+	char *dst = (char *)buffer;
+	while (in < (size_t)r) {
+		px_dirent *k = (px_dirent *)(tmp + in);
+		size_t rl = (offsetof(struct dirent, d_name) + k->namelen + 1 + 7) & ~(size_t)7;
+		if (out + rl > max_size) break;
+		struct dirent *d = (struct dirent *)(dst + out);
+		d->d_ino = k->ino;
+		d->d_off = k->next;
+		d->d_reclen = (unsigned short)rl;
+		d->d_type = k->type == 3 ? DT_DIR : DT_REG;
+		memcpy(d->d_name, k->name, k->namelen);
+		d->d_name[k->namelen] = 0;
+		out += rl;
+		in += k->reclen;
+	}
+	*bytes_read = out;
+	return 0;
+}
+
+int Sysdeps<Mkdir>::operator()(const char *path, mode_t) {
+	long r = sc(PX_MKDIR, (long)kpath(path));
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
+	if (dirfd != AT_FDCWD && path[0] != '/') return ENOSYS;
+	return Sysdeps<Mkdir>{}(path, mode);
+}
+
+int Sysdeps<Rmdir>::operator()(const char *path) {
+	long r = sc(PX_RMDIR, (long)kpath(path));
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
+	if (dirfd != AT_FDCWD && path[0] != '/') return ENOSYS;
+	long r = sc((flags & AT_REMOVEDIR) ? PX_RMDIR : PX_UNLINK, (long)kpath(path));
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Rename>::operator()(const char *path, const char *new_path) {
+	long r = sc(PX_RENAME, (long)kpath(path), (long)kpath(new_path));
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path, int newdirfd, const char *new_path) {
+	if ((olddirfd != AT_FDCWD && old_path[0] != '/') || (newdirfd != AT_FDCWD && new_path[0] != '/'))
+		return ENOSYS;
+	return Sysdeps<Rename>{}(old_path, new_path);
+}
+
+int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
+	long r = sc(PX_GETCWD, (long)buffer, (long)size);
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Chdir>::operator()(const char *path) {
+	long r = sc(PX_CHDIR, (long)kpath(path));
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Access>::operator()(const char *path, int mode) {
+	px_stat ps;
+	long r = sc(PX_STAT, (long)kpath(path), (long)&ps);
+	if (r < 0) return (int)-r;
+	if ((mode & W_OK) && (ps.attr & 1)) return EACCES;
+	return 0;
+}
+
+int Sysdeps<Faccessat>::operator()(int dirfd, const char *pathname, int mode, int) {
+	if (dirfd != AT_FDCWD && pathname[0] != '/') return ENOSYS;
+	return Sysdeps<Access>{}(pathname, mode);
 }
 
 } // namespace mlibc

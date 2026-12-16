@@ -16,7 +16,7 @@
 #include "syscall.h"
 #include "sched.h"
 
-struct cpu cpus[SMP_MAX_CPUS];
+struct cpu cpus[SMP_MAX_CPUS] __attribute__((aligned(64)));
 int cpu_count = 1;
 volatile int cpus_online = 1;
 

@@ -22,7 +22,8 @@ typedef struct {
     uint8_t writing, append;
     uint8_t* wbuf;
     uint32_t wlen, wcap;
-    char wname[9], wext[4];
+    char* wpath;        // where it goes (kmalloc'd, freed at close)
+    uint8_t is_dir;     // a directory opened for its entries (offset: next slot)
 } file_t;
 
 // --- Permissions (Rabbit Gate) ---
@@ -117,6 +118,9 @@ typedef struct process {
     // Inside a system call: kernel code running for this program may sleep
     // (an interrupt handler borrowing the core may not)
     int in_sys;
+    // Leader: its working directory ("" is the root). Last, away from the
+    // fields the scheduler touches all the time
+    char cwd[256];
 } process_t;
 
 // The process that owns p's memory and files
@@ -172,6 +176,6 @@ void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask);
 uint64_t create_process_pml4(void);
 
 // sched/elf.c
-process_t* spawn_elf_process(const char* name, const char* ext);
+process_t* spawn_elf_process(const char* path, const char* cwd);   // cwd may be NULL
 
 #endif

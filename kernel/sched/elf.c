@@ -4,6 +4,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "fat32.h"
+#include "fatname.h"
 #include "idt.h"
 #include "sched.h"
 #include "fcache.h"
@@ -139,14 +140,19 @@ static inline uint64_t elf_rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
-process_t* spawn_elf_process(const char* name, const char* ext) {
+process_t* spawn_elf_process(const char* path, const char* cwd) {
     uint64_t t_start = elf_rdtsc();
+    // Its name is the last part of the path
+    const char* name = path;
+    for (const char* q = path; *q; q++) if (*q == '/' || *q == '\\') name = q + 1;
     uint32_t cluster = 0;
     uint32_t size = 0;
     
     // Find ELF file on FAT32
     uint8_t attr = 0, gen = 0;
-    if (!fat32_stat_gen(name, ext, &cluster, &size, &attr, &gen)) {
+    char full[FS_PATH_MAX];
+    if (fs_path_join(cwd, path, full, sizeof full) < 0 ||
+        !fat32_stat_gen(full, &cluster, &size, &attr, &gen)) {
         write_serial("[ELF] Failed to find ELF file\n");
         return NULL;
     }
@@ -251,11 +257,9 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
         x ^= x >> 29;
         memcpy(top_page + off + i, &x, 8);
     }
-    char argv0[13];
+    char argv0[64];
     int an = 0;
-    for (int i = 0; name[i] && an < 8; i++) argv0[an++] = name[i];
-    argv0[an++] = '.';
-    for (int i = 0; ext[i] && i < 3; i++) argv0[an++] = ext[i];
+    for (int i = 0; name[i] && an < 63; i++) argv0[an++] = name[i];
     argv0[an++] = 0;
     off -= (uint32_t)an;
     memcpy(top_page + off, argv0, (size_t)an);
@@ -283,9 +287,13 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     }
     char pname[13];
     int pn = 0;
-    for (int i = 0; name[i] && pn < 8; i++) pname[pn++] = name[i];
+    for (int i = 0; name[i] && name[i] != '.' && pn < 12; i++) pname[pn++] = name[i];
     pname[pn] = 0;
     sched_init_process(proc, pname);
+    // It starts in the directory it was started from
+    int cl = 0;
+    if (cwd) for (; cwd[cl] && cl < FS_PATH_MAX - 1; cl++) proc->cwd[cl] = cwd[cl];
+    proc->cwd[cl] = 0;
     proc->cr3 = pml4_phys;
     proc->exe_fc = src.fc;
     
@@ -312,9 +320,7 @@ process_t* spawn_elf_process(const char* name, const char* ext) {
     
     kfree(elf_buf);
     write_serial("[ELF] Successfully loaded ");
-    write_serial(name);
-    write_serial(".");
-    write_serial(ext);
+    write_serial(full);
     write_serial(" at entry point ");
     write_serial_hex(ehdr->e_entry);
     write_serial(" in cycles ");
