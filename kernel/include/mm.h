@@ -33,6 +33,7 @@ size_t pmm_free_page_count(void);
 extern uint64_t* volatile kernel_pml4;
 uint64_t* vmm_get_next_level(uint64_t* table, uint64_t index, int allocate);
 void vmm_map_page(uint64_t* pml4, uint64_t virt, uint64_t phys, uint64_t flags);
+uint64_t vmm_kernel_phys(uint64_t virt);
 void vmm_init(void);
 
 // Kernel heap (mm/heap.c)

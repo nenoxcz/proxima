@@ -183,17 +183,18 @@ void ahci_init() {
     for (int i = 0; i < 4096; i++) fis_bytes[i] = 0;
     uint64_t ct_phys = 0;
     
-    // One command table per slot (256 bytes each, 16 to a page), so every
-    // core can have its own slot and issue commands without a shared lock
+    // One command table per slot (AHCI_CT_BYTES each, several to a page), so
+    // every core can have its own slot and issue commands without a shared lock
     HBA_cmd_header_t* cmd_hdr = (HBA_cmd_header_t*)cl_page;
     ahci_slots = (int)((hba->cap >> 8) & 0x1F) + 1;
+    const int per_page = 4096 / AHCI_CT_BYTES;
     for (int i = 0; i < ahci_slots; i++) {
-        if (i % 16 == 0) {
+        if (i % per_page == 0) {
             ct_phys = (uint64_t)pmm_alloc_page();
             uint8_t* ct_bytes = (uint8_t*)(ct_phys + HHDM_OFFSET);
             for (int k = 0; k < 4096; k++) ct_bytes[k] = 0;
         }
-        uint64_t t = ct_phys + (uint64_t)(i % 16) * 256;
+        uint64_t t = ct_phys + (uint64_t)(i % per_page) * AHCI_CT_BYTES;
         cmd_hdr[i].ctba = (uint32_t)t;
         cmd_hdr[i].ctbau = (uint32_t)(t >> 32);
         cmd_hdr[i].prdtl = 1;
@@ -287,8 +288,8 @@ void ahci_irq_enable(void) {
 
 // One command: READ DMA EXT or WRITE DMA EXT of count sectors, gathered
 // from (or scattered to) nprd physical pieces, each an even number of
-// bytes. Every slot's command table has room for AHCI_MAX_PRD pieces (256
-// bytes: 128 of header, 16 per piece). may_sleep: nothing that cannot sleep
+// bytes. Every slot's command table has room for AHCI_MAX_PRD pieces
+// (AHCI_CT_BYTES: 128 of header, 16 per piece). may_sleep: nothing that cannot sleep
 // spins waiting on this command (see Disk Hop above, fat32.c Writer Hop).
 static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
                     const uint32_t* prd_bytes, int nprd, int write, int may_sleep) {

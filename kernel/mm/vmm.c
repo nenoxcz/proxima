@@ -45,6 +45,30 @@ void vmm_map_page(uint64_t* pml4, uint64_t virt, uint64_t phys, uint64_t flags) 
 
 uint64_t* volatile kernel_pml4 = NULL;
 
+// Physical address behind a kernel address: the direct map is a subtraction,
+// anything else (the kernel heap) is looked up in the kernel's tables.
+// 0 when nothing is mapped there.
+uint64_t vmm_kernel_phys(uint64_t virt) {
+    const uint64_t mask = 0x000FFFFFFFFFF000ULL;
+    if (virt >= HHDM_OFFSET && virt < 0xffff900000000000ULL) return virt - HHDM_OFFSET;
+    uint64_t* t = kernel_pml4;
+    if (!t) return 0;
+    uint64_t e = t[(virt >> 39) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    t = (uint64_t*)((e & mask) + HHDM_OFFSET);
+    e = t[(virt >> 30) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    if (e & PTE_HUGE) return (e & 0x000FFFFFC0000000ULL) + (virt & 0x3FFFFFFFULL);
+    t = (uint64_t*)((e & mask) + HHDM_OFFSET);
+    e = t[(virt >> 21) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    if (e & PTE_HUGE) return (e & 0x000FFFFFFFE00000ULL) + (virt & 0x1FFFFFULL);
+    t = (uint64_t*)((e & mask) + HHDM_OFFSET);
+    e = t[(virt >> 12) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    return (e & mask) + (virt & 0xFFFULL);
+}
+
 void vmm_init() {
     void* pml4_page = pmm_alloc_page();
     kernel_pml4 = (uint64_t*)((uint64_t)pml4_page + phys_mem_offset);

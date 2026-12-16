@@ -478,9 +478,9 @@ static int run_pages(uint64_t lba, uint32_t k0, uint32_t n, const uint64_t* phys
 
 // Read a whole file into whole pages (phys[i] is page i of the file, the
 // tail of the last page is zeroed). Sectors that sit next to each other on
-// the disk go as one command across up to AHCI_MAX_PRD pages (32 KB), so a
-// file on unfragmented clusters costs one command per 32 KB instead of one
-// per page.
+// the disk go as one command across up to AHCI_MAX_PRD pages (224 KB), so
+// a file on unfragmented clusters costs one command per 224 KB instead of
+// one per page.
 int fat32_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys) {
     if (!fat32_ready) return 0;
     uint32_t sectors = (file_size + 511) / 512;
@@ -844,11 +844,11 @@ static void free_chain(uint32_t c, uint8_t* scratch) {
     fcache_forget_cluster(first);
 }
 
-// Write len bytes of data into the chain at first. The bytes are copied
-// into up to AHCI_MAX_PRD staging pages, and each run of neighbouring
-// sectors (up to 32 KB) goes to the disk as one command. page is the
+// Write len bytes of data into the chain at first, the old way: the bytes
+// are copied into up to AHCI_MAX_PRD staging pages, and each run of
+// neighbouring sectors goes to the disk as one command. page is the
 // fallback stage (7 sectors) when no extra pages are free.
-static int write_chain(uint32_t first, const uint8_t* data, uint32_t len, uint8_t* page) {
+static int write_chain_staged(uint32_t first, const uint8_t* data, uint32_t len, uint8_t* page) {
     uint64_t stage[AHCI_MAX_PRD];
     int pages = 0;
     while (pages < AHCI_MAX_PRD) {
@@ -882,6 +882,89 @@ static int write_chain(uint32_t first, const uint8_t* data, uint32_t len, uint8_
     if (ok && run_n) ok = run_pages(run_lba, 0, run_n, stage, 1);
     for (int i = 0; i < pages; i++) pmm_free_page((void*)stage[i]);
     return ok;
+}
+
+// Pieces of one command being built straight from the caller's memory
+struct wcmd {
+    uint64_t lba;
+    uint32_t n;                      // sectors so far
+    int np;
+    uint64_t pp[AHCI_MAX_PRD];
+    uint32_t pb[AHCI_MAX_PRD];
+};
+
+static int wcmd_flush(struct wcmd* w) {
+    int ok = !w->n || ahci_rw_pieces(w->lba, w->n, w->pp, w->pb, w->np, 1);
+    w->n = 0;
+    w->np = 0;
+    return ok;
+}
+
+// Add len bytes at kernel address v (a whole number of sectors overall) to
+// the command; 0 when it would not fit (caller flushes and retries), -1 when
+// an address has no page behind it
+static int wcmd_add(struct wcmd* w, uint64_t v, uint32_t len) {
+    struct wcmd save = *w;           // all or nothing
+    while (len) {
+        uint32_t in_page = 4096 - (uint32_t)(v & 4095);
+        uint32_t take = len < in_page ? len : in_page;
+        uint64_t p = vmm_kernel_phys(v);
+        if (!p) return -1;
+        if (w->np && w->pp[w->np - 1] + w->pb[w->np - 1] == p && w->pb[w->np - 1] + take <= (4u << 20)) {
+            w->pb[w->np - 1] += take;
+        } else {
+            if (w->np == AHCI_MAX_PRD) { *w = save; return 0; }
+            w->pp[w->np] = p;
+            w->pb[w->np] = take;
+            w->np++;
+        }
+        v += take;
+        len -= take;
+    }
+    return 1;
+}
+
+// Write len bytes of data into the chain at first. The disk reads the bytes
+// straight from data (DMA from its pages, no copy): each run of neighbouring
+// sectors goes as one command of up to 4 MB, or AHCI_MAX_PRD pieces of
+// memory. Only a last partial sector is copied, into page, to pad it with
+// zeros. Falls back to the staged copy if data is not in plain kernel memory.
+static int write_chain(uint32_t first, const uint8_t* data, uint32_t len, uint8_t* page) {
+    if (((uint64_t)data & 1) || !vmm_kernel_phys((uint64_t)page))
+        return write_chain_staged(first, data, len, page);
+    static struct wcmd wc;           // writers hold the fs lock: one at a time
+    struct wcmd* w = &wc;
+    w->n = 0;
+    w->np = 0;
+    uint32_t sectors = (len + 511) / 512;
+    uint32_t c = first;
+    for (uint32_t k = 0; k < sectors; k++) {
+        if (k && k % fat32_spc == 0) c = fat32_next_cluster(c);
+        if (c < 2 || c >= 0x0FFFFFF8) return 0;
+        uint64_t lba = cluster_to_lba(c) + k % fat32_spc;
+        uint32_t off = k * 512;
+        uint64_t v = (uint64_t)data + off;
+        if (len - off < 512) {       // the tail: padded copy
+            memset(page, 0, 512);
+            memcpy(page, data + off, len - off);
+            v = (uint64_t)page;
+        }
+        if (w->n && (lba != w->lba + w->n || w->n == 8192) && !wcmd_flush(w)) return 0;
+        if (!w->n) w->lba = lba;
+        int r = wcmd_add(w, v, 512);
+        if (r == 0) {
+            if (!wcmd_flush(w)) return 0;
+            w->lba = lba;
+            r = wcmd_add(w, v, 512);
+        }
+        if (r < 0) {                 // not plain memory after all: start over the old way
+            w->n = 0;
+            w->np = 0;
+            return write_chain_staged(first, data, len, page);
+        }
+        w->n++;
+    }
+    return wcmd_flush(w);
 }
 
 // Where a name lives in the root directory
