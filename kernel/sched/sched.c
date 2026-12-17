@@ -1058,7 +1058,9 @@ void sched_plan_info(uint64_t* shared_mask, uint64_t* spawn_mask) {
     spin_unlock_irqrestore(&proc_lock, fl);
 }
 
-uint64_t create_process_pml4() {
+// always_inline: its one caller (spawn_elf_process) took it in up to stage 36;
+// stage 37 tipped the inliner the other way, which moved later code
+__attribute__((always_inline)) uint64_t create_process_pml4() {
     void* page = pmm_alloc_zeroed();   // user half (0 - 255) starts empty
     if (!page) return 0;
     

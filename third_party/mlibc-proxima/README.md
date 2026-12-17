@@ -45,8 +45,19 @@ make                                  # then builds the C programs (chello, cthr
 | `frigg/0001-large-block-colour.patch` | In frigg (mlibc's allocator, a meson subproject), large page-aligned blocks start 0 to 14 pages into their 256 KB chunk in turn, so big buffers do not all share one page offset (they did, because the kernel places big maps on 2 MB boundaries, and that made memcpy between two of them about 10x slower in QEMU). `build.sh` resets frigg and applies `patches/frigg/*.patch`. |
 
 `string-x86_64.c` can be checked on Linux: build it with `-DPX_HOST_TEST` (every name gets a
-`px_` prefix) and compare against the host's C library; it was run 300,000 random times that way,
-with strings placed right before an unreadable page.
+`px_` prefix) and compare against the host's C library. `make test` does this with
+`tests/string_test.c`: 200,000 random rounds for the SSE2 versions and, on a host with AVX2,
+200,000 more for the AVX2 ones, with every buffer ending right before an unreadable page.
+`build/string_test bench` times both.
+
+Programs built for x86-64-v3 or newer (`make CPU=v3`, `CPU=native` on an AVX2 PC) link a
+second copy of `string-x86_64.c`, built with `-DPX_AVX2`, ahead of `libc.a`, whose copies are
+weak: there memcpy (33 to 511 bytes), memcmp, memchr, strlen and strchr use 32-byte versions,
+with no check at run time (the kernel refuses such a program on a CPU without AVX2). The
+default `libc.a` keeps exactly the SSE2 code: a startup check with a branch in every call was
+tried first, and under QEMU it made cmp's open+read and malloc 256 KB about 5% slower.
+On a 2.3 GHz Xeon: memcmp and memchr of 4 KB 117/113 -> 67/62 ns, strlen 4 KB 78 -> 51 ns,
+memcpy 256 B 5.8 -> 3.7 ns. memset stays on 16-byte stores (the 32-byte loop measured slower).
 
 ## How the port maps things
 

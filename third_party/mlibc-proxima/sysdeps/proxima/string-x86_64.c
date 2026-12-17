@@ -14,6 +14,19 @@
 //
 // Built for the host with -DPX_HOST_TEST, every name gets a px_ prefix so
 // the file can be checked against the host's C library (see README).
+//
+// CPU Hop: programs built for x86-64-v3 or newer (make CPU=v3, CPU=native
+// on an AVX2 PC, ...) get 32-byte versions of the hot ones (memcpy up to 511
+// bytes, memcmp, memchr, strlen, strchr). The Makefile builds this file a
+// second time with -DPX_AVX2 for them and links that copy ahead of libc.a;
+// the copy in libc.a is weak, so the AVX2 one takes its place. The kernel
+// refuses such a program on a CPU without AVX2 (the ELF note), so no check
+// runs at all: the default build keeps exactly the SSE2 code it had, and a
+// v3 build pays nothing to pick. (A check at startup with a branch in every
+// call was tried first: free on a real CPU, but under QEMU it made the cmp
+// open+read and malloc 256 KB items about 5% slower.) memset stays on
+// 16-byte stores: on a Xeon the 32-byte loop measured slower (4 KB 41 -> 57
+// ns).
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,6 +37,41 @@
 #endif
 
 #define NB __attribute__((no_builtin("memcpy", "memmove", "memset")))
+// The copy in libc.a is weak so that the -DPX_AVX2 copy can stand in for it
+#if defined(PX_HOST_TEST) || defined(PX_AVX2)
+#define API
+#else
+#define API __attribute__((weak))
+#endif
+#define AVX2 __attribute__((target("avx2")))
+
+#if defined(PX_HOST_TEST)
+int __px_avx2;                 // the test runs both versions: 1 picks the 32-byte ones
+#define USE_AVX2 __px_avx2
+#elif defined(PX_AVX2)
+#define USE_AVX2 1
+#else
+#define USE_AVX2 0
+#endif
+
+#ifdef PX_HOST_TEST
+static inline void px_cpuid(unsigned leaf, unsigned sub, unsigned r[4]) {
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+// AVX2 in CPUID, and XCR0 saying the OS keeps XMM and YMM (bits 1 and 2)
+int __px_cpu_has_avx2(void) {
+    unsigned r[4];
+    px_cpuid(0, 0, r);
+    if (r[0] < 7) return 0;
+    px_cpuid(1, 0, r);
+    if ((r[2] & (1u << 27 | 1u << 28)) != (1u << 27 | 1u << 28)) return 0;   // OSXSAVE, AVX
+    unsigned lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6) != 6) return 0;
+    px_cpuid(7, 0, r);
+    return (r[1] >> 5) & 1;
+}
+#endif
 
 // mlibc builds with -nostdinc, so no <emmintrin.h>: plain compiler vectors
 // (== gives 0 or -1 per byte, pmovmskb gathers the top bits)
@@ -41,6 +89,15 @@ static inline uint32_t ld4(const void* p) { uint32_t v; __builtin_memcpy(&v, p, 
 static inline void st4(void* p, uint32_t v) { __builtin_memcpy(p, &v, 4); }
 static inline uint16_t ld2(const void* p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
 static inline void st2(void* p, uint16_t v) { __builtin_memcpy(p, &v, 2); }
+
+typedef char v32 __attribute__((vector_size(32)));
+typedef char v32a __attribute__((vector_size(32), aligned(32)));
+AVX2 static inline v32 ld32(const void* p) { v32 v; __builtin_memcpy(&v, p, 32); return v; }
+AVX2 static inline v32 lda32(const void* p) { return *(const v32a*)p; }   // 32-aligned p
+AVX2 static inline void st32(void* p, v32 v) { __builtin_memcpy(p, &v, 32); }
+AVX2 static inline v32 splat32(int c) { return (v32){0} + (char)c; }
+AVX2 static inline unsigned mask32(v32 v) { return (unsigned)__builtin_ia32_pmovmskb256(v); }
+AVX2 static inline v32 eq32(v32 a, v32 b) { return (v32)(a == b); }
 
 // Up to 32 bytes: load everything first, then store, so any overlap is fine
 static inline void copy_small(unsigned char* d, const unsigned char* s, size_t n) {
@@ -85,15 +142,104 @@ NB static void copy_fwd(unsigned char* d, const unsigned char* s, size_t n) {
     st(end, tail);
 }
 
-NB void* NAME(memcpy)(void* restrict dest, const void* restrict src, size_t n) {
+
+// --- 32-byte versions (CPU Hop), used in the -DPX_AVX2 copy ----------------
+
+// Forward copy of 33..511 bytes that do not overlap (memcpy only)
+NB AVX2 static void copy_mid_avx2(unsigned char* d, const unsigned char* s, size_t n) {
+    v32 tail = ld32(s + n - 32);
+    size_t i = 0;
+    for (; i + 128 <= n - 32; i += 128) {
+        v32 a = ld32(s + i), b = ld32(s + i + 32), c = ld32(s + i + 64), e = ld32(s + i + 96);
+        st32(d + i, a); st32(d + i + 32, b); st32(d + i + 64, c); st32(d + i + 96, e);
+    }
+    for (; i < n - 32; i += 32) st32(d + i, ld32(s + i));
+    st32(d + n - 32, tail);
+}
+
+AVX2 static int cmp_avx2(const unsigned char* x, const unsigned char* y, size_t n) {
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        unsigned m = mask32(eq32(ld32(x + i), ld32(y + i)));
+        if (m != 0xFFFFFFFFu) {
+            unsigned k = (unsigned)__builtin_ctz(~m);
+            return x[i + k] < y[i + k] ? -1 : 1;
+        }
+    }
+    if (i + 16 <= n) {
+        unsigned m = mask(eq(ld(x + i), ld(y + i)));
+        if (m != 0xFFFF) {
+            unsigned k = (unsigned)__builtin_ctz(~m);
+            return x[i + k] < y[i + k] ? -1 : 1;
+        }
+        i += 16;
+    }
+    for (; i < n; i++)
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+
+// The scans load only 32-aligned blocks, which never cross a page
+AVX2 static void* chr_avx2(const unsigned char* p, int c, size_t n) {
+    v32 cv = splat32(c);
+    uintptr_t off = (uintptr_t)p & 31;
+    const unsigned char* blk = p - off;
+    unsigned m = mask32(eq32(lda32(blk), cv)) >> off;
+    if (m) {
+        unsigned k = (unsigned)__builtin_ctz(m);
+        return k < n ? (void*)(p + k) : NULL;
+    }
+    size_t seen = 32 - off;
+    for (blk += 32; seen < n; blk += 32, seen += 32) {
+        m = mask32(eq32(lda32(blk), cv));
+        if (m) {
+            unsigned k = (unsigned)__builtin_ctz(m);
+            return seen + k < n ? (void*)(blk + k) : NULL;
+        }
+    }
+    return NULL;
+}
+
+AVX2 static size_t len_avx2(const char* s) {
+    v32 z = splat32(0);
+    uintptr_t off = (uintptr_t)s & 31;
+    const char* blk = s - off;
+    unsigned m = mask32(eq32(lda32(blk), z)) >> off;
+    if (m) return __builtin_ctz(m);
+    for (;;) {
+        blk += 32;
+        m = mask32(eq32(lda32(blk), z));
+        if (m) return (size_t)(blk - s) + __builtin_ctz(m);
+    }
+}
+
+AVX2 static char* strchr_avx2(const char* s, int c) {
+    v32 z = splat32(0), cv = splat32(c);
+    uintptr_t off = (uintptr_t)s & 31;
+    const char* blk = s - off;
+    v32 v = lda32(blk);
+    unsigned m = mask32(eq32(v, z) | eq32(v, cv)) >> off;
+    const char* base = s;
+    while (!m) {
+        blk += 32;
+        v = lda32(blk);
+        m = mask32(eq32(v, z) | eq32(v, cv));
+        base = blk;
+    }
+    const char* hit = base + __builtin_ctz(m);
+    return *hit == (char)c ? (char*)hit : NULL;
+}
+
+NB API void* NAME(memcpy)(void* restrict dest, const void* restrict src, size_t n) {
     unsigned char* d = dest;
     const unsigned char* s = src;
     if (n <= 32) { copy_small(d, s, n); return dest; }
+    if (USE_AVX2 && n < 512) { copy_mid_avx2(d, s, n); return dest; }
     copy_fwd(d, s, n);
     return dest;
 }
 
-NB void* NAME(memmove)(void* dest, const void* src, size_t n) {
+NB API void* NAME(memmove)(void* dest, const void* src, size_t n) {
     unsigned char* d = dest;
     const unsigned char* s = src;
     if (n <= 32) { copy_small(d, s, n); return dest; }
@@ -114,7 +260,7 @@ NB void* NAME(memmove)(void* dest, const void* src, size_t n) {
     return dest;
 }
 
-NB void* NAME(memset)(void* dest, int c, size_t n) {
+NB API void* NAME(memset)(void* dest, int c, size_t n) {
     unsigned char* d = dest;
     unsigned char b = (unsigned char)c;
     if (n < 16) {
@@ -133,9 +279,10 @@ NB void* NAME(memset)(void* dest, int c, size_t n) {
     return dest;
 }
 
-int NAME(memcmp)(const void* a, const void* b, size_t n) {
+API int NAME(memcmp)(const void* a, const void* b, size_t n) {
     const unsigned char* x = a;
     const unsigned char* y = b;
+    if (USE_AVX2 && n >= 32) return cmp_avx2(x, y, n);
     size_t i = 0;
     for (; i + 16 <= n; i += 16) {
         unsigned m = mask(eq(ld(x + i), ld(y + i)));
@@ -149,9 +296,10 @@ int NAME(memcmp)(const void* a, const void* b, size_t n) {
     return 0;
 }
 
-void* NAME(memchr)(const void* s, int c, size_t n) {
+API void* NAME(memchr)(const void* s, int c, size_t n) {
     if (!n) return NULL;
     const unsigned char* p = s;
+    if (USE_AVX2) return chr_avx2(p, c, n);
     v16 cv = splat(c);
     uintptr_t off = (uintptr_t)p & 15;
     const unsigned char* blk = p - off;        // aligned: stays in its page
@@ -171,7 +319,8 @@ void* NAME(memchr)(const void* s, int c, size_t n) {
     return NULL;
 }
 
-size_t NAME(strlen)(const char* s) {
+API size_t NAME(strlen)(const char* s) {
+    if (USE_AVX2) return len_avx2(s);
     v16 z = splat(0);
     uintptr_t off = (uintptr_t)s & 15;
     const char* blk = s - off;
@@ -184,7 +333,8 @@ size_t NAME(strlen)(const char* s) {
     }
 }
 
-char* NAME(strchr)(const char* s, int c) {
+API char* NAME(strchr)(const char* s, int c) {
+    if (USE_AVX2) return strchr_avx2(s, c);
     v16 z = splat(0), cv = splat(c);
     uintptr_t off = (uintptr_t)s & 15;
     const char* blk = s - off;
@@ -201,7 +351,7 @@ char* NAME(strchr)(const char* s, int c) {
     return *hit == (char)c ? (char*)hit : NULL;
 }
 
-int NAME(strcmp)(const char* a, const char* b) {
+API int NAME(strcmp)(const char* a, const char* b) {
     const unsigned char* x = (const unsigned char*)a;
     const unsigned char* y = (const unsigned char*)b;
     v16 z = splat(0);

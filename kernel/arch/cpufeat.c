@@ -3,6 +3,7 @@
 // and fall back on older CPUs and emulators.
 #include "cpu.h"
 #include "serial.h"
+#include "px_cold.h"
 
 uint32_t cpu_features;
 
@@ -61,6 +62,41 @@ uint32_t fpu_area_size = 512;
 
 static inline void xsetbv0(uint64_t v) {
     __asm__ volatile("xsetbv" : : "c"(0), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)) : "memory");
+}
+
+// 0 until first asked; in .bss.px so no other kernel variable moves
+PX_BSS static int isa_level;
+
+// The psABI levels, from CPUID and what XCR0 has on (a CPU with AVX the
+// kernel did not turn on is below v3 for programs). Worked out the first
+// time a program carrying a level note is loaded, and kept PX_COLD
+// (see px_cold.h) so this feature moves no other kernel code.
+PX_COLD int cpu_isa_level(void) {
+    if (isa_level) return isa_level;
+    uint32_t r[4], c1, b7 = 0, ce = 0;
+    cpuid(0, 0, r);
+    uint32_t max = r[0];
+    cpuid(1, 0, r);
+    c1 = r[2];
+    if (max >= 7) { cpuid(7, 0, r); b7 = r[1]; }
+    cpuid(0x80000000, 0, r);
+    if (r[0] >= 0x80000001) { cpuid(0x80000001, 0, r); ce = r[2]; }
+    int lvl = 1;
+    const uint32_t v2c1 = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
+    if ((c1 & v2c1) == v2c1 && (ce & 1)) lvl = 2;    // SSE3 SSSE3 CX16 SSE4.1/4.2 POPCNT LAHF
+    const uint32_t v3c1 = (1u << 12) | (1u << 22) | (1u << 28) | (1u << 29);   // FMA MOVBE AVX F16C
+    const uint32_t v3b7 = (1u << 3) | (1u << 5) | (1u << 8);                  // BMI1 AVX2 BMI2
+    if (lvl == 2 && (c1 & v3c1) == v3c1 && (b7 & v3b7) == v3b7 && (ce & (1u << 5)) &&
+        (fpu_xcr0 & 0x6) == 0x6)
+        lvl = 3;                                                              // + LZCNT, YMM on
+    const uint32_t v4b7 = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+    if (lvl == 3 && (b7 & v4b7) == v4b7 && (fpu_xcr0 & 0xE6) == 0xE6)
+        lvl = 4;                                                              // AVX-512 F DQ CD BW VL
+    isa_level = lvl;
+    write_serial(PX_STR("[CPU] programs can use x86-64 level "));
+    write_serial_hex((uint64_t)lvl);
+    write_serial("\n");
+    return lvl;
 }
 
 void fpu_cpu_init(int first) {

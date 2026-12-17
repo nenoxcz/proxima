@@ -23,6 +23,10 @@ ifeq ($(LTO),1)
 KERNEL_LTO := -flto
 KERNEL_LDFLAGS := --lto-O2
 endif
+# Functions and variables are laid out in the order measured at the last
+# stage (kernel/layout.order, see tools/kernel_layout.sh); anything new goes
+# after them, so adding a feature does not move the hot paths.
+KERNEL_LDFLAGS += --symbol-ordering-file=kernel/layout.order --no-warn-symbol-ordering
 
 KERNEL_CFLAGS := -target x86_64-none-elf -ffreestanding -mcmodel=kernel \
                  -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra \
@@ -41,7 +45,43 @@ KERNEL_COLD := kernel/gui/% kernel/main.c kernel/arch/acpi.c kernel/arch/cpufeat
                kernel/drivers/pci.c kernel/drivers/rtc.c \
                kernel/lib/printk.c kernel/lib/lockstat.c
 
-USER_CFLAGS := -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra
+# Programs built for one CPU level: make CPU=v2, CPU=v3, CPU=v4, or any
+# -march name (CPU=znver4, CPU=alderlake, CPU=native for the build machine).
+# The kernel and the libraries stay generic; programs get -march and a note
+# with the level they need, and the kernel refuses to start one on an older
+# CPU. The default, CPU=base, runs on every x86-64 CPU.
+CPU ?= base
+.DEFAULT_GOAL := all
+ifeq ($(CPU),base)
+CPU_FLAGS :=
+else ifneq ($(filter v2 v3 v4,$(CPU)),)
+CPU_FLAGS := -march=x86-64-$(CPU)
+else
+CPU_FLAGS := -march=$(CPU)
+endif
+ISA_LEVEL := $(if $(CPU_FLAGS),$(shell sh tools/isa_level.sh $(CC) $(CPU_FLAGS)),1)
+# Objects remember which CPU they were built for: changing CPU rebuilds them
+CPU_STAMP := $(BUILD)/cpu-$(CPU).stamp
+$(CPU_STAMP):
+	@mkdir -p $(BUILD)
+	@find $(BUILD) -maxdepth 1 -name 'cpu-*.stamp' -delete
+	@touch $@
+ISA_NOTE := $(if $(filter-out 1,$(ISA_LEVEL)),$(BUILD)/user/isa_note.o)
+$(BUILD)/user/isa_note.o: user/isa_note.c $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) -target x86_64-none-elf -ffreestanding -O2 -DISA_LEVEL=$(ISA_LEVEL) -c $< -o $@
+
+USER_CFLAGS := -target x86_64-none-elf -ffreestanding -O2 -Wall -Wextra $(CPU_FLAGS)
+# Programs for level 3 or newer get the C library's 32-byte string functions:
+# the same file built with -DPX_AVX2, linked ahead of libc.a (whose copies
+# are weak). The default build links nothing extra and runs no CPU check.
+STRING_SRC := third_party/mlibc-proxima/sysdeps/proxima/string-x86_64.c
+STRING_AVX2 := $(if $(filter 3 4,$(ISA_LEVEL)),$(BUILD)/user/string_avx2.o)
+$(BUILD)/user/string_avx2.o: $(STRING_SRC) $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) -target x86_64-none-elf -ffreestanding -fno-builtin -nostdinc \
+	      -isystem $(shell $(CC) -print-resource-dir)/include -O3 -Wall -Wextra -fno-pic \
+	      -mno-red-zone $(CPU_FLAGS) -DPX_AVX2 -c $< -o $@
 
 .PHONY: all image run run-headless clean test
 
@@ -54,17 +94,17 @@ $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) $(if $(filter $(KERNEL_COLD),$<),-Os) -c $< -o $@
 
-kernel.elf: $(KERNEL_OBJS) linker.ld
+kernel.elf: $(KERNEL_OBJS) linker.ld kernel/layout.order
 	$(LD) $(KERNEL_LDFLAGS) -T linker.ld -o $@ $(KERNEL_OBJS)
 
 USER_PROGS := hello.elf spin.elf nap.elf bench.elf storm.elf perm.elf udp.elf netwait.elf tcp.elf tcpb.elf httpd.elf matmul.elf pages.elf vmtest.elf
 
-$(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h
+$(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-%.elf: $(BUILD)/user/%.o
-	$(LD) -Ttext 0x400000 -o $@ $<
+%.elf: $(BUILD)/user/%.o $(ISA_NOTE)
+	$(LD) -Ttext 0x400000 -o $@ $< $(ISA_NOTE)
 
 # Programs on mlibc (build it first: third_party/mlibc-proxima/build.sh).
 # Skipped when the sysroot is not there.
@@ -74,12 +114,12 @@ LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbi
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \
-               -fno-stack-protector -mno-red-zone -fno-pic
-$(BUILD)/user/libc/%.o: user/libc/%.c
+               -fno-stack-protector -mno-red-zone -fno-pic $(CPU_FLAGS)
+$(BUILD)/user/libc/%.o: user/libc/%.c $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(LIBC_CFLAGS) -c $< -o $@
-$(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o
-	$(LD) -static -Ttext 0x400000 -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< \
+$(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2)
+	$(LD) -static -Ttext 0x400000 -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
 	      $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
 
 # C++ programs: LLVM libc++ on mlibc, when third_party/libcxx-proxima/build.sh
@@ -89,13 +129,13 @@ LIBCXX_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc++.a),cxxtest.elf)
 LIBCXX_CXX ?= clang++-20
 LIBCXX_FLAGS := --target=x86_64-unknown-none-elf --sysroot=$(SYSROOT) -nostdinc++ \
                 -isystem $(LIBC_DIR)/include/c++/v1 -D_GNU_SOURCE \
-                -O2 -Wall -Wextra -fno-stack-protector -fno-pic -std=c++20
+                -O2 -Wall -Wextra -fno-stack-protector -fno-pic -std=c++20 $(CPU_FLAGS)
 CLANG_RT := $(shell $(LIBC_CC) --rtlib=compiler-rt --target=x86_64-linux-gnu -print-libgcc-file-name)
-$(BUILD)/user/libcxx/%.o: user/libcxx/%.cpp
+$(BUILD)/user/libcxx/%.o: user/libcxx/%.cpp $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(LIBCXX_CXX) $(LIBCXX_FLAGS) -c $< -o $@
-$(LIBCXX_PROGS): %.elf: $(BUILD)/user/libcxx/%.o
-	$(LD) -static --eh-frame-hdr -Ttext 0x400000 -L$(LIBC_DIR)/lib -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< \
+$(LIBCXX_PROGS): %.elf: $(BUILD)/user/libcxx/%.o $(ISA_NOTE) $(STRING_AVX2)
+	$(LD) -static --eh-frame-hdr -Ttext 0x400000 -L$(LIBC_DIR)/lib -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
 	      $(LIBC_DIR)/lib/libc++.a $(LIBC_DIR)/lib/libc++abi.a $(LIBC_DIR)/lib/libunwind.a \
 	      $(LIBC_DIR)/lib/libc.a $(CLANG_RT) $(LIBC_DIR)/lib/crtn.o
 
@@ -112,11 +152,11 @@ VK_LIBS = $(VK_BUILD)/src/Vulkan/libvk_swiftshader.a $(VK_BUILD)/src/Pipeline/li
           $(VK_BUILD)/third_party/marl/libmarl.a \
           $(VK_BUILD)/third_party/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a \
           $(VK_BUILD)/third_party/SPIRV-Tools/source/libSPIRV-Tools.a
-$(BUILD)/user/vulkan/%.o: user/vulkan/%.cpp $(wildcard user/vulkan/*.h)
+$(BUILD)/user/vulkan/%.o: user/vulkan/%.cpp $(wildcard user/vulkan/*.h) $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(LIBCXX_CXX) $(LIBCXX_FLAGS) -Wno-missing-field-initializers -I$(VK_SRC)/include -Iuser/vulkan -c $< -o $@
-$(VK_PROGS): %.elf: $(BUILD)/user/vulkan/%.o $(VK_LIBS)
-	$(LD) -static --eh-frame-hdr -Ttext 0x400000 -L$(LIBC_DIR)/lib -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< \
+$(VK_PROGS): %.elf: $(BUILD)/user/vulkan/%.o $(VK_LIBS) $(ISA_NOTE) $(STRING_AVX2)
+	$(LD) -static --eh-frame-hdr -Ttext 0x400000 -L$(LIBC_DIR)/lib -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
 	      --start-group $(VK_LIBS) $(LIBC_DIR)/lib/libc++.a $(LIBC_DIR)/lib/libc++abi.a \
 	      $(LIBC_DIR)/lib/libunwind.a $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/libm.a $(CLANG_RT) --end-group \
 	      $(LIBC_DIR)/lib/crtn.o
@@ -141,10 +181,16 @@ run-headless: proxima.img
 
 # Host unit tests for pure kernel code (built with the host compiler)
 HOSTCC ?= cc
-test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test
+test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test
 	$(BUILD)/sched_plan_test
 	$(BUILD)/hailmary_test
 	$(BUILD)/fatname_test
+	$(BUILD)/string_test
+
+# The C library's string functions (SSE2 and AVX2 versions) against the host's
+$(BUILD)/string_test: tests/string_test.c $(STRING_SRC)
+	@mkdir -p $(BUILD)
+	$(LIBC_CC) -O2 -Wall -Wextra -DPX_HOST_TEST tests/string_test.c $(STRING_SRC) -o $@
 
 $(BUILD)/fatname_test: tests/fatname_test.c kernel/fs/fatname.c kernel/include/fatname.h
 	@mkdir -p $(BUILD)

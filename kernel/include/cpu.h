@@ -51,4 +51,9 @@ extern uint64_t fpu_xcr0;                // register sets on, 0: fxsave only
 extern uint32_t fpu_area_size;           // bytes xsave writes for fpu_xcr0
 void fpu_cpu_init(int first);
 
+// x86-64 feature level (1 to 4, the psABI's x86-64, -v2, -v3, -v4) this CPU
+// gives programs, counting only register sets the kernel turned on (call
+// after fpu_cpu_init(1)). A program built for a higher level is refused at load.
+int cpu_isa_level(void);
+
 #endif

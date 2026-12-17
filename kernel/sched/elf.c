@@ -9,10 +9,14 @@
 #include "sched.h"
 #include "fcache.h"
 #include "smp.h"
+#include "cpu.h"
+#include "px_cold.h"
+#include "terminal.h"
 
 // --- ELF64 Structures ---
 #define EI_NIDENT 16
 #define PT_LOAD 1
+#define PT_NOTE 4
 
 typedef struct {
     uint8_t  e_ident[EI_NIDENT];
@@ -140,6 +144,87 @@ static inline uint64_t elf_rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
+// A program built for a CPU level (make CPU=...) carries a note: owner
+// "Proxima", type 1, four bytes with the level (2, 3 or 4). Returns the level
+// it asks for, 1 when it carries none.
+#define ISA_NOTE_TYPE 1
+// Kept out of the hot code (PX_COLD, see px_cold.h), so adding them moves no
+// system call path to a new address
+PX_COLD static int name_is_proxima(const uint8_t* p) {
+    static const char want[8] __attribute__((section(".rodata.px"))) = "Proxima";
+    for (int i = 0; i < 8; i++) if (p[i] != (uint8_t)want[i]) return 0;
+    return 1;
+}
+PX_COLD static int needed_isa_level(const elf_src_t* src, const Elf64_Phdr* phdr, int n) {
+    int need = 1;
+    for (int i = 0; i < n; i++) {
+        if (phdr[i].p_type != PT_NOTE || phdr[i].p_filesz > 256) continue;
+        uint8_t buf[256];
+        if (!src_copy(src, phdr[i].p_offset, buf, phdr[i].p_filesz)) continue;
+        uint64_t at = 0, len = phdr[i].p_filesz;
+        while (at + 12 <= len) {
+            uint32_t namesz, descsz, type;
+            memcpy(&namesz, buf + at, 4);
+            memcpy(&descsz, buf + at + 4, 4);
+            memcpy(&type, buf + at + 8, 4);
+            uint64_t name_at = at + 12, desc_at = name_at + ((namesz + 3) & ~3u);
+            uint64_t next = desc_at + ((descsz + 3) & ~3u);
+            if (next > len) break;
+            if (namesz == 8 && name_is_proxima(buf + name_at) &&
+                type == ISA_NOTE_TYPE && descsz == 4) {
+                uint32_t lvl;
+                memcpy(&lvl, buf + desc_at, 4);
+                if ((int)lvl > need) need = (int)lvl;
+            }
+            at = next;
+        }
+    }
+    return need;
+}
+
+// Refuses (returns 1, and lets go of src) a program built for a newer CPU
+// than this one, rather than let it stop on its first instruction this CPU
+// lacks. The reason goes
+// to the terminal (the shell then adds "Failed to load program.") and to
+// serial; the shell's own code stays as it was, so nothing hot moves.
+PX_COLD static int isa_refused(const elf_src_t* src, const Elf64_Phdr* phdr, int n) {
+    int need = needed_isa_level(src, phdr, n);
+    if (need <= 1 || need <= cpu_isa_level()) return 0;
+    if (need == 2) terminal_puts(PX_STR("This program needs an x86-64-v2 CPU (SSE4.2, POPCNT).\n"));
+    else if (need == 3) terminal_puts(PX_STR("This program needs an x86-64-v3 CPU (AVX2, FMA, BMI2).\n"));
+    else terminal_puts(PX_STR("This program needs an x86-64-v4 CPU (AVX-512).\n"));
+    write_serial(PX_STR("[ELF] Refused: built for x86-64 level "));
+    write_serial_hex((uint64_t)need);
+    write_serial(PX_STR(", this CPU gives programs level "));
+    write_serial_hex((uint64_t)cpu_isa_level());
+    write_serial("\n");
+    kfree(src->buf);
+    fcache_put(src->fc);
+    return 1;
+}
+
+// Stage 37 made spawn_elf_process 48 bytes shorter (its serial log line went
+// to log_loaded). This filler, listed right after it in kernel/layout.order,
+// keeps the scheduler and system call code after it where stage 36 had it:
+// under QEMU the cmp open+read item moves by about 5% with that placement.
+// Change the size together with spawn_elf_process (tools/kernel_layout.sh).
+__attribute__((naked, used, section(".text.elf_loader_pad"))) static void elf_loader_pad(void) {
+    __asm__ volatile(".fill 48, 1, 0xcc");
+}
+
+// The line in the serial log for each program started (taken out of
+// spawn_elf_process in stage 37, so the CPU check could go in without the
+// loader growing and moving the code after it)
+PX_COLD static void log_loaded(const char* full, uint64_t entry, uint64_t t_start) {
+    write_serial("[ELF] Successfully loaded ");
+    write_serial(full);
+    write_serial(" at entry point ");
+    write_serial_hex(entry);
+    write_serial(" in cycles ");
+    write_serial_hex(elf_rdtsc() - t_start);
+    write_serial("\n");
+}
+
 process_t* spawn_elf_process(const char* path, const char* cwd) {
     uint64_t t_start = elf_rdtsc();
     // Its name is the last part of the path
@@ -194,6 +279,9 @@ process_t* spawn_elf_process(const char* path, const char* cwd) {
         fcache_put(src.fc);
         return NULL;
     }
+    // Built for a newer CPU than this one: refuse here with a reason, rather
+    // than let it stop on its first instruction this CPU lacks
+    if (isa_refused(&src, phdr, eh.e_phnum)) return NULL;   // (it lets go of src)
 
     // Create new process PML4 page tables
     uint64_t pml4_phys = create_process_pml4();
@@ -319,13 +407,7 @@ process_t* spawn_elf_process(const char* path, const char* cwd) {
     proc->rsp = (uint64_t)r;
     
     kfree(elf_buf);
-    write_serial("[ELF] Successfully loaded ");
-    write_serial(full);
-    write_serial(" at entry point ");
-    write_serial_hex(ehdr->e_entry);
-    write_serial(" in cycles ");
-    write_serial_hex(elf_rdtsc() - t_start);
-    write_serial("\n");
+    log_loaded(full, r->rip, t_start);
     
     return proc;
 }

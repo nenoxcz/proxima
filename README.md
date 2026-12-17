@@ -25,7 +25,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | FPU·벡터 | XSAVE로 AVX/AVX2 상태까지 저장 (CPU가 되면 AVX-512도), 프로그램이 벡터 레지스터를 처음 쓸 때만 상태를 불러옴 |
 | 스레드 | 한 프로세스 안에 스레드 256개까지 (주소 공간, 파일, 권한 공유), futex로 기다리기·깨우기 (해시 버킷, 기다리는 스레드가 없으면 잠금 없이 끝남), 스레드마다 TLS 포인터 (FS). 일이 떨어진 코어는 50 µs 동안 깨어 있어서, 그 사이 넘어온 스레드는 IPI 없이 바로 돎 |
 | 프로그램 메모리 | 원하는 주소에 받기, 돌려주기, 읽기 전용으로 바꾸기 (mmap·munmap·mprotect에 해당). 프로세스당 1GB, 2MB 넘는 블록은 2MB 페이지로, 2MB 페이지 한가운데를 돌려줘도 나머지는 그대로. 다른 코어의 TLB는 IPI로 비움. 받을 때는 자리만 잡고 처음 쓸 때 채움 |
-| C 라이브러리 | [mlibc](https://github.com/managarm/mlibc) (MIT)를 Proxima용으로 옮김: printf, malloc, stdio 파일, 시각, TLS, pthread(뮤텍스, 조건 변수)가 돎. 시계는 시스템 콜 없이 읽고, memcpy·strlen 등 8개는 SSE2로 바꿈. malloc/free 앞에 스레드별 캐시를 둠 (작은 블록은 함수 호출 없이, 큰 블록은 매핑 없이 재사용). 다투는 뮤텍스는 잠들기 전 잠깐 돌아서 4스레드 잠금 덧셈이 거의 2배 빠름 ([third_party/mlibc-proxima](third_party/mlibc-proxima)) |
+| C 라이브러리 | [mlibc](https://github.com/managarm/mlibc) (MIT)를 Proxima용으로 옮김: printf, malloc, stdio 파일, 시각, TLS, pthread(뮤텍스, 조건 변수)가 돎. 시계는 시스템 콜 없이 읽고, memcpy·strlen 등 8개는 SSE2로 바꿈 (`make CPU=v3` 이상으로 빌드한 프로그램은 그중 5개가 AVX2 판). malloc/free 앞에 스레드별 캐시를 둠 (작은 블록은 함수 호출 없이, 큰 블록은 매핑 없이 재사용). 다투는 뮤텍스는 잠들기 전 잠깐 돌아서 4스레드 잠금 덧셈이 거의 2배 빠름 ([third_party/mlibc-proxima](third_party/mlibc-proxima)) |
 | C++ 라이브러리 | LLVM [libc++](https://libcxx.llvm.org/), libc++abi, libunwind (Apache 2.0 + LLVM 예외): 컨테이너, 문자열, 스트림, 예외, std::thread가 돎 ([third_party/libcxx-proxima](third_party/libcxx-proxima)) |
 | Vulkan | Google [SwiftShader](https://github.com/google/swiftshader) (Apache 2.0): Vulkan 1.3을 CPU에서 돌림. 셰이더는 Subzero JIT가 x86-64 기계어로 바꿈. 연산 셰이더와 삼각형 렌더링이 리눅스 위 같은 코드와 같은 결과를 냄 ([third_party/swiftshader-proxima](third_party/swiftshader-proxima)) |
 
@@ -56,7 +56,8 @@ git clone --recursive https://github.com/nenoxcz/proxima
 cd proxima
 make            # bootloader.efi, kernel.elf, 사용자 프로그램, proxima.img
 make run        # QEMU로 실행 (코어 4개, 시리얼은 터미널로)
-make test       # 스케줄러 계획 코드 단위 시험 (호스트에서)
+make test       # 스케줄러 계획, 파일 이름, C 라이브러리 문자열 함수 단위 시험 (호스트에서)
+make CPU=v3     # 프로그램을 x86-64-v3 CPU에 맞춰 빌드 (아래)
 ```
 
 C 라이브러리로 만든 프로그램(`chello`)까지 넣으려면 먼저 mlibc를 빌드한다 (clang 19 이상, meson, ninja 필요):
@@ -82,6 +83,24 @@ qemu-system-x86_64 -M q35 -m 512M -smp 4 \
 ```
 
 x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2APIC를 흉내 내지 못한다).
+
+### CPU에 맞춰 빌드하기
+
+기본 빌드는 모든 x86-64 CPU에서 돈다. 돌릴 PC가 정해져 있으면 프로그램을 그 CPU에 맞춰 만들 수 있다:
+
+```
+make CPU=v2        # x86-64-v2 (SSE4.2, POPCNT: 2009년 이후 거의 모든 CPU)
+make CPU=v3        # x86-64-v3 (AVX2, FMA, BMI2: 인텔 하스웰, AMD 젠 이후)
+make CPU=v4        # x86-64-v4 (AVX-512)
+make CPU=znver4    # 그 밖에 clang의 -march 이름 아무거나 (alderlake, native 등)
+```
+
+맞춤 빌드한 프로그램에는 필요한 등급을 적은 ELF 노트가 들어가고, 커널은 부팅 때 CPU 등급을 읽어 둔다 (커널이 켠
+레지스터만 셈: AVX가 있어도 커널이 YMM을 저장하지 않으면 v3가 아님). 등급이 모자란 CPU에서 실행하면 첫 명령에서
+죽는 대신 "This program needs an x86-64-v3 CPU" 같은 이유를 보여 주고 시작하지 않는다. 커널과 라이브러리는
+맞춤 빌드와 상관없이 늘 기본으로 빌드된다. v3 이상으로 빌드한 C 라이브러리 프로그램은 memcpy, memcmp,
+memchr, strlen, strchr을 AVX2 32바이트 판으로 링크한다 (고르는 검사 없이 바로). 기본 빌드는 예전 SSE2 코드
+그대로라 아무것도 느려지지 않는다.
 
 ## 터미널 명령
 
