@@ -30,6 +30,8 @@ void net_wait_step(int sleeper, uint64_t deadline_ms, int may_yield);
 // tcp.c, called by net.c with net_lock held
 void tcp_in(uint32_t src, const uint8_t* seg, uint32_t len);
 void tcp_tick_locked(uint64_t now_ms);
+void tcp_flush_acks_locked(void);  // end of a batch of frames: send held-back ACKs
+extern volatile int tcp_acks_waiting;
 void tcp_forget_locked(struct process* p);
 
 #endif

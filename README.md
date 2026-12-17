@@ -20,7 +20,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 권한 (Rabbit Gate) | 프로그램마다 uid와 능력 비트 (읽기, 쓰기, 실행, 네트워크, 종료, 관리), 시스템 콜마다 AND 한 번으로 확인 |
 | 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보내고 디렉터리 항목 앞에서만 기다림, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, NCQ로 명령 32개까지 한꺼번에, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
-| 네트워크 | 이더넷, ARP, IPv4, ICMP (ping), UDP, DHCP, TCP (연결, 듣기, 재전송, 혼잡 창, 순서 바뀐 조각 보관) |
+| 네트워크 | 이더넷, ARP, IPv4, ICMP (ping), UDP, DHCP, TCP (연결, 듣기, 재전송, 혼잡 창, 순서 바뀐 조각 보관, 창 크기 확장, SACK, ACK 묶기, 256 KB 링). 랜카드는 받는 칸 256개, 보낼 것을 모아 한 번에 알림. 같은 QEMU에서 Linux보다 빠름 (4코어 8 MB 올리기 104~129 대 94~106 MB/s, 내려받기 134~170 대 107~122) |
 | 화면 | GOP 프레임버퍼, 창 관리자, 터미널. 배경은 한 번만 그리고, 창·독·커서가 있던 자리만 다시 그려 화면에는 바뀐 픽셀만 씀 |
 | FPU·벡터 | XSAVE로 AVX/AVX2 상태까지 저장 (CPU가 되면 AVX-512도), 프로그램이 벡터 레지스터를 처음 쓸 때만 상태를 불러옴 |
 | 스레드 | 한 프로세스 안에 스레드 256개까지 (주소 공간, 파일, 권한 공유), futex로 기다리기·깨우기 (해시 버킷, 기다리는 스레드가 없으면 잠금 없이 끝남), 스레드마다 TLS 포인터 (FS). 일이 떨어진 코어는 50 µs 동안 깨어 있어서, 그 사이 넘어온 스레드는 IPI 없이 바로 돎 |
@@ -132,6 +132,7 @@ x2APIC를 쓰려면 QEMU 9.0 이상에서 `-cpu max`를 준다 (8.x TCG는 x2API
 | `cmp` (`user/libc/`) | Linux와 같은 소스로 재는 백엔드 비교: 시스템 호출, 스레드, 잠금, 조건 변수, malloc, 페이지 처음 쓰기, 64MB 풀기, memset·memcpy 16MB, 파일 쓰기·읽기, 열기·stat, 만들기·지우기, 잠자기. Linux 쪽은 `tools/linux-compare/cmp.sh` |
 | `cdir` (`user/libc/`) | 폴더와 긴 이름 시험 49개: 중첩 mkdir, 한글·대소문자 섞인 긴 이름, 한 폴더에 긴 이름 40개 (폴더가 여러 클러스터로 자람), rename (대소문자만, 덮어쓰기, 폴더 옮기기), chdir·getcwd·상대 경로, 오류 코드 (EEXIST, ENOTEMPTY, ENOTDIR), 지운 파일·옮긴 폴더의 옛 경로가 이름 캐시에서 되살아나지 않는지. 루트에 `CDKEEP`이 있으면 만든 파일을 남겨 `tools/fatcheck.py`로 볼 수 있음 |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
+| `tcpb` | TCP 벤치: 호스트(`tools/linux-compare/tcphost.py`)와 8 MB 올리기·내려받기 (바이트 확인), 256 KB 에코, 64 B 왕복 200번. Linux판은 `tools/linux-compare/ltcp.sh`, 창 확장·SACK 있는 상대가 필요하면 `lsrv.sh` |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
 
 `user/proxima.h`가 시스템 콜 래퍼다. 스레드는 `px_thread_start` / `px_thread_join`, 메모리는 `px_mem_map`,
@@ -188,6 +189,6 @@ docs/        설계와 측정 기록
 
 ## 아직 없는 것
 
-TCP의 SACK·창 크기 확장·타임스탬프, 섹터 캐시 채우기의 디스크 대기 중 잠들기 (파일 읽기와 저장은 잠듦),
+TCP 타임스탬프와 CUBIC, 섹터 캐시 채우기의 디스크 대기 중 잠들기 (파일 읽기와 저장은 잠듦),
 PCID (에뮬레이터에서 시험할 수 없어 보류), 스레드별 TCP 연결 정리, 파일을 메모리에 매핑하는 mmap,
 끝난 스레드의 스택 돌려주기.

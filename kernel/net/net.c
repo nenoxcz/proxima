@@ -331,7 +331,17 @@ static void deliver_locked(const uint8_t* f, uint32_t len) {
 }
 
 int net_poll(void) {
-    return e1000_poll(deliver_locked);
+    if (!e1000_rx_ready() && !tcp_acks_waiting) return 0;   // the common case: nothing
+    // What the frames cause (ACKs, more data) goes to the card in one go
+    e1000_tx_hold();
+    int n = e1000_poll(deliver_locked);
+    if (tcp_acks_waiting) {                  // ACKs held for the end of the batch
+        uint64_t fl = spin_lock_irqsave(&net_lock);
+        tcp_flush_acks_locked();
+        spin_unlock_irqrestore(&net_lock, fl);
+    }
+    e1000_tx_release();
+    return n;
 }
 
 // --- Timer work (core 0) ------------------------------------------------------

@@ -37,8 +37,10 @@
 #define REG_RAL    0x5400
 #define REG_RAH    0x5404
 
-#define RX_N 32
-#define TX_N 16
+// 256 receive slots (one page of descriptors): a 256 KB TCP window arrives
+// as up to 180 frames in one burst, and a full ring drops frames
+#define RX_N 256
+#define TX_N 64
 #define BUF_SZ 2048
 
 typedef struct {
@@ -71,7 +73,7 @@ static volatile uint32_t rx_busy;
 static struct pci_device nic;
 uint8_t e1000_mac[6];
 int e1000_ready;
-uint64_t e1000_rx_count, e1000_tx_count, e1000_rx_drop;
+uint64_t e1000_rx_count, e1000_tx_count, e1000_rx_drop, e1000_missed;
 int e1000_irq_line;          // PIC line, 0: none (stay polled)
 uint64_t e1000_irqs;         // interrupts taken
 
@@ -195,10 +197,36 @@ int e1000_link_up(void) {
     return e1000_ready && (rd(REG_STATUS) & 2);
 }
 
+// Doorbell batching: each write of TDT is a trip through the device model
+// (in a VM an exit, on a real card a bus write). While someone holds the
+// queue (a burst of TCP segments, or a batch of received frames and the ACKs
+// they cause), frames are put in the ring and the card is told once at the
+// end, or every TX_RING_BATCH frames so it can start on a long burst.
+#define TX_RING_BATCH 16
+static int tx_hold;
+static uint32_t tx_unrung;
+static void ring_locked(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    wr(REG_TDT, tx_cur);
+    tx_unrung = 0;
+}
+void e1000_tx_hold(void) {
+    uint64_t fl = spin_lock_irqsave(&tx_lock);
+    tx_hold++;
+    spin_unlock_irqrestore(&tx_lock, fl);
+}
+void e1000_tx_release(void) {
+    uint64_t fl = spin_lock_irqsave(&tx_lock);
+    if (--tx_hold <= 0) { tx_hold = 0; if (tx_unrung) ring_locked(); }
+    spin_unlock_irqrestore(&tx_lock, fl);
+}
+
 int e1000_send(const void* frame, uint32_t len) {
     if (!e1000_ready || len > BUF_SZ) return 0;
     uint64_t fl = spin_lock_irqsave(&tx_lock);
     uint32_t i = tx_cur;
+    // The card can't free a slot it was never told about
+    if (!(tx[i].status & 1) && tx_unrung) ring_locked();
     // Wait for the card to finish with this slot (it frees them in order)
     int spin = 0;
     while (!(tx[i].status & 1) && spin++ < 1000000) __asm__ volatile("pause");
@@ -212,8 +240,8 @@ int e1000_send(const void* frame, uint32_t len) {
     tx[i].cmd = 0x01 | 0x02 | 0x08;      // end of packet, add the CRC, report status
     tx[i].status = 0;
     tx_cur = (i + 1) % TX_N;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    wr(REG_TDT, tx_cur);
+    if (tx_hold && ++tx_unrung < TX_RING_BATCH) { /* told at release */ }
+    else ring_locked();
     spin_unlock_irqrestore(&tx_lock, fl);
     __atomic_add_fetch(&e1000_tx_count, 1, __ATOMIC_RELAXED);
     return 1;
@@ -222,6 +250,9 @@ int e1000_send(const void* frame, uint32_t len) {
 // Hand every frame that has arrived to deliver. Only one core takes frames
 // at a time; another core that asks meanwhile just returns (the first one
 // is already taking them). Returns frames handed over.
+// Anything waiting? (memory only, no trip to the card)
+int e1000_rx_ready(void) { return e1000_ready && (rx[rx_cur].status & 1); }
+
 int e1000_poll(void (*deliver)(const uint8_t* frame, uint32_t len)) {
     if (!e1000_ready) return 0;
     if (!(rx[rx_cur].status & 1)) return 0;     // the cheap check: memory, not the card
@@ -234,9 +265,12 @@ int e1000_poll(void (*deliver)(const uint8_t* frame, uint32_t len)) {
         else __atomic_add_fetch(&e1000_rx_drop, 1, __ATOMIC_RELAXED);
         rx[i].status = 0;
         rx_cur = (i + 1) % RX_N;
-        wr(REG_RDT, i);                          // give the slot back
         n++;
+        // Give slots back in groups: each write to the card is a trip
+        // through the device model, so one per 32 frames and one at the end
+        if ((n & 31) == 0) wr(REG_RDT, i);
     }
+    if (n & 31) wr(REG_RDT, (rx_cur + RX_N - 1) % RX_N);
     irq_restore(fl);
     __atomic_store_n(&rx_busy, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&e1000_rx_count, (uint64_t)n, __ATOMIC_RELAXED);
@@ -254,6 +288,14 @@ void e1000_irq_enable(void) {
 }
 
 // Read and clear the cause (this also lowers the line). Returns the causes.
+// Frames the card had to drop because every receive slot was full (its
+// Missed Packets Count, which clears when read)
+uint64_t e1000_missed_frames(void) {
+    if (!e1000_ready) return 0;
+    __atomic_add_fetch(&e1000_missed, rd(0x4010), __ATOMIC_RELAXED);
+    return e1000_missed;
+}
+
 uint32_t e1000_irq_ack(void) {
     if (!e1000_ready) return 0;
     __atomic_add_fetch(&e1000_irqs, 1, __ATOMIC_RELAXED);

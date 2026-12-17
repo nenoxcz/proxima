@@ -512,7 +512,9 @@ static int c_net(const char* a) {
     terminal_puts(e1000_link_up() ? "  link up\n" : "  link down\n");
     terminal_puts("Frames in "); terminal_putnum(e1000_rx_count);
     terminal_puts(", out "); terminal_putnum(e1000_tx_count);
-    terminal_puts(", dropped "); terminal_putnum(e1000_rx_drop); terminal_putc('\n');
+    uint64_t missed = e1000_missed_frames();
+    terminal_puts(", dropped "); terminal_putnum(e1000_rx_drop);
+    terminal_puts(", missed (ring full) "); terminal_putnum(missed); terminal_putc('\n');
     terminal_puts("Interrupts "); terminal_putnum(e1000_irqs);
     terminal_puts(", sleeps "); terminal_putnum(net_sleeps);
     terminal_puts(", wakeups "); terminal_putnum(net_wakeups); terminal_putc('\n');
@@ -524,12 +526,22 @@ static int c_net(const char* a) {
       terminal_puts(", out "); terminal_putnum(tcp_seg_out);
       terminal_puts(", resent "); terminal_putnum(tcp_retrans);
       terminal_puts(", past a hole "); terminal_putnum(tcp_dropped_ooo); terminal_putc('\n');
+      { extern uint64_t tcp_sack_rtx, tcp_fast_rtx, tcp_timeouts;
+        terminal_puts("TCP fast resends "); terminal_putnum(tcp_fast_rtx);
+        terminal_puts(", holes from SACK "); terminal_putnum(tcp_sack_rtx);
+        terminal_puts(", timeouts "); terminal_putnum(tcp_timeouts); terminal_putc('\n'); }
       write_serial("[TCPSTAT] in "); write_serial_hex(tcp_seg_in);
       write_serial(" out "); write_serial_hex(tcp_seg_out);
       write_serial(" resent "); write_serial_hex(tcp_retrans);
       write_serial(" ooo "); write_serial_hex(tcp_dropped_ooo);
       write_serial(" rx "); write_serial_hex(e1000_rx_count);
-      write_serial(" rxdrop "); write_serial_hex(e1000_rx_drop); write_serial("\n"); }
+      write_serial(" rxdrop "); write_serial_hex(e1000_rx_drop);
+      write_serial(" missed "); write_serial_hex(missed);
+      { extern uint64_t tcp_sack_rtx, tcp_fast_rtx, tcp_timeouts;
+        write_serial(" fast "); write_serial_hex(tcp_fast_rtx);
+        write_serial(" sack "); write_serial_hex(tcp_sack_rtx);
+        write_serial(" timeouts "); write_serial_hex(tcp_timeouts); }
+      write_serial("\n"); }
     return 1;
 }
 
