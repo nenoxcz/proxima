@@ -28,6 +28,8 @@ void pmm_free_2m(void* addr);      // idle loop: zero one spare page; 0 when ful
 void pmm_rebase_bitmap(uint64_t old_offset, uint64_t new_offset);
 size_t pmm_total_page_count(void);
 size_t pmm_free_page_count(void);
+int pmm_drain_local(void);        // another core asked for this core's cached pages
+extern uint64_t pmm_reclaims, pmm_reclaimed;   // times memory ran out, pages got back
 
 // Virtual memory manager (mm/vmm.c)
 extern uint64_t* volatile kernel_pml4;

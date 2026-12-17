@@ -13,6 +13,7 @@
 #include "cpu.h"
 #include "kstring.h"
 #include "limine.h"
+#include "px_cold.h"
 #include "syscall.h"
 #include "sched.h"
 
@@ -221,13 +222,21 @@ static inline void reload_cr3(void) {
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" : : : "rax", "memory");
 }
 
-void smp_tlb_service(void) {
-    struct cpu* c = this_cpu();
-    if (__atomic_load_n(&c->tlb_flush_req, __ATOMIC_ACQUIRE)) {
+// What another core asked of this one (cpu.svc_req), out of line so that the
+// check below stays a load and a branch in every caller
+PX_COLD static void smp_serve(struct cpu* c, uint32_t req) {
+    if ((req & SMP_SVC_DRAIN) && !pmm_drain_local()) req &= ~SMP_SVC_DRAIN;
+    if (req & SMP_SVC_TLB) {
         reload_cr3();
         c->tlb_flushes++;
-        __atomic_store_n(&c->tlb_flush_req, 0, __ATOMIC_RELEASE);
     }
+    __atomic_fetch_and(&c->svc_req, ~req, __ATOMIC_RELEASE);   // only what was done
+}
+
+void smp_tlb_service(void) {
+    struct cpu* c = this_cpu();
+    uint32_t req = __atomic_load_n(&c->svc_req, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(req != 0, 0)) smp_serve(c, req);
 }
 
 void smp_tlb_shootdown(uint64_t cr3) {
@@ -239,14 +248,14 @@ void smp_tlb_shootdown(uint64_t cr3) {
         struct cpu* c = &cpus[i];
         if (c == me || !c->online) continue;
         if ((__atomic_load_n(&c->live_cr3, __ATOMIC_ACQUIRE) & ~0xFFFULL) != cr3) continue;
-        __atomic_store_n(&c->tlb_flush_req, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&c->svc_req, SMP_SVC_TLB, __ATOMIC_RELEASE);
         lapic_send_ipi(c->lapic_id, LAPIC_RESCHED_VECTOR);
         waiting |= 1ULL << i;
     }
     while (waiting) {
         for (int i = 0; i < 64; i++) {
             if (!(waiting & (1ULL << i))) continue;
-            if (!__atomic_load_n(&cpus[i].tlb_flush_req, __ATOMIC_ACQUIRE)) waiting &= ~(1ULL << i);
+            if (!(__atomic_load_n(&cpus[i].svc_req, __ATOMIC_ACQUIRE) & SMP_SVC_TLB)) waiting &= ~(1ULL << i);
         }
         smp_tlb_service();             // someone may be waiting on us too
         __asm__ volatile("pause");
@@ -469,4 +478,10 @@ void smp_init(uint64_t rsdp_phys) {
 
     write_serial("[SMP] CPUs online: "); write_serial_hex(cpus_online);
     write_serial(" of "); write_serial_hex(cpu_count); write_serial("\n");
+}
+
+// Filler: smp_tlb_shootdown and smp_tlb_service got smaller in stage 38 (the service work moved to smp_serve). It keeps the code after it where stage 37 had it, as
+// elf_loader_pad does (kernel/sched/elf.c, tools/kernel_layout.sh).
+__attribute__((naked, used, section(".text.smp_pad"))) static void smp_pad(void) {
+    __asm__ volatile(".fill 16, 1, 0xcc");
 }

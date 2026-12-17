@@ -440,3 +440,11 @@ void idt_init() {
 }
 
 // --- MSR Helper Functions ---
+
+// Filler: interrupt_handler got smaller in stage 38 (the terminal's newline,
+// inlined here from the keyboard path, now stays out of line). It keeps the
+// code after it where stage 37 had it, as elf_loader_pad does
+// (kernel/sched/elf.c, tools/kernel_layout.sh).
+__attribute__((naked, used, section(".text.ih_pad"))) static void ih_pad(void) {
+    __asm__ volatile(".fill 464, 1, 0xcc");
+}

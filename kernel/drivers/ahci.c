@@ -468,7 +468,7 @@ static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
     if (write && wb_mask && !ahci_write_drain()) return 0;
     wait_overlap(lba, count);
     int slot = take_slot();
-    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
+    if (LOCKSTAT_ON) __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
     fill_slot(slot, lba, count, prd_phys, prd_bytes, nprd, write, 0);
     process_t* me = NULL;
     if (may_sleep && ahci_irq_ok && smp_percpu_ready) me = current_process;
@@ -502,7 +502,7 @@ int ahci_write_async(uint64_t lba, uint32_t count, const uint64_t* phys,
     }
     wait_overlap(lba, count);
     int slot = take_slot();
-    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
+    if (LOCKSTAT_ON) __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
     slot_lba[slot] = lba;
     slot_cnt[slot] = count;
     fill_slot(slot, lba, count, phys, bytes, n, 1, 0);
@@ -543,7 +543,7 @@ int ahci_batch_read(ahci_batch_t* b, uint64_t lba, uint32_t count, const uint64_
     }
     wait_overlap(lba, count);
     int slot = take_slot();
-    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
+    if (LOCKSTAT_ON) __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
     fill_slot(slot, lba, count, phys, bytes, n, 0, 0);
     b->mask |= 1U << slot;
     issue(slot, ahci_ncq);

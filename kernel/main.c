@@ -21,6 +21,7 @@
 #include "gui.h"
 #include "sched.h"
 #include "syscall.h"
+#include "headless.h"
 
 // Ensure Limine knows we support its base revision (version 3)
 __attribute__((used, section(".limine_reqs")))
@@ -90,11 +91,14 @@ void kmain(void) {
         halt();
     }
 
-    if (framebuffer_request.response == NULL || framebuffer_request.response->framebuffer_count < 1) {
-        write_serial("[PROXIMA OS] [ERROR] Framebuffer request failed!\r\n");
-        halt();
+    struct limine_framebuffer_response* fbr = framebuffer_request.response;
+    if (fbr == NULL || fbr->framebuffer_count < 1 || fbr->framebuffers[0]->width == 0) {
+        // No screen (or Limine's empty one, as under QEMU -vga none): carry
+        // on headless, with the shell on the serial port
+        headless_start();
+    } else {
+        fb = fbr->framebuffers[0];
     }
-    fb = framebuffer_request.response->framebuffers[0];
     
     if (memmap_request.response == NULL) {
         write_serial("[PROXIMA OS] [ERROR] Memory map request failed!\r\n");
@@ -224,6 +228,9 @@ void kmain(void) {
     // Initialize PS/2 Mouse auxiliary device
     mouse_init();
     keyboard_init();
+    // Behind a test: an unconditional call to a cold function marks the rest
+    // of kmain cold, and LTO then stops inlining fat32_init and net_init here
+    if (__builtin_expect(px_headless, 0)) headless_input_init();   // shell on serial
 
     start_first_programs();
 

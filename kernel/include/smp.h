@@ -10,6 +10,8 @@ struct process;
 #define SMP_PAGE_MAG     32   // free pages a core keeps for itself
 #define SMP_ZERO_MAG     32   // pages an idle core has already zeroed
 #define SMP_PAGE_BATCH   16   // pages moved to or from the shared pool at once
+#define SMP_SVC_TLB    1u     // cpu.svc_req: flush the TLB
+#define SMP_SVC_DRAIN  2u     // cpu.svc_req: give cached free pages back
 #define SMP_HEAP_CLASSES 10   // blocks of 32, 64, ... 16384 bytes (a kernel stack)
 #define SMP_HEAP_KEEP    32   // freed blocks a core keeps per size class
 
@@ -79,7 +81,9 @@ struct cpu {
     // kernel's). A core that unmaps a program's memory asks every core with
     // the same tables loaded to flush its TLB and waits for the answer.
     volatile uint64_t live_cr3;
-    volatile uint32_t tlb_flush_req;
+    // Requests from other cores, served in smp_tlb_service: SMP_SVC_TLB
+    // (that flush), SMP_SVC_DRAIN (hand cached free pages back, mm/pmm.c)
+    volatile uint32_t svc_req;
     uint64_t tlb_flushes;          // flushes done for other cores
     uint64_t fs_live;              // FS base in this core's MSR (thread pointer)
 } __attribute__((aligned(64)));   // each core's block starts its own cache line

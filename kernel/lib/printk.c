@@ -4,6 +4,7 @@
 #include "limine.h"
 #include "fb.h"
 #include "console.h"
+#include "headless.h"
 
 // --- Scrolling Terminal Console & printk ---
 static uint32_t term_x = 0;
@@ -43,7 +44,10 @@ void term_scroll() {
 }
 
 void term_putc(char c) {
-    if (!fb) return;
+    if (!fb) {
+        headless_echo(c);   // no screen (headless): boot messages on serial
+        return;
+    }
     if (c == '\n') {
         term_x = 0;
         term_y += char_height;

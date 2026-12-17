@@ -16,4 +16,9 @@
 #  - a function that changes size moves everything after it; put new code in
 #    PX_COLD (kernel/include/px_cold.h), or pad (elf_loader_pad in
 #    kernel/sched/elf.c) so the next function starts where it did.
+#  - an unconditional call to a PX_COLD function marks the code after it
+#    cold, and LTO then inlines less there; put such a call behind a test.
+#  - compare against a clean build of the last stage (a fresh worktree):
+#    stage 37's measured kernel came from an incremental build whose layout
+#    a clean build of the same commit does not give.
 nm -n "$1" | awk '$2 ~ /^[tTbBdD]$/ { print $3 }'

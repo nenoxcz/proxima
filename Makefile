@@ -32,6 +32,19 @@ KERNEL_CFLAGS := -target x86_64-none-elf -ffreestanding -mcmodel=kernel \
                  -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra \
                  -Ikernel/include -MMD -MP $(KERNEL_LTO)
 
+# Lock counters for `locks` (taken, waited, wait cycles). make LOCKSTAT=0
+# leaves them out: spin_lock is then the bare exchange. Changing it rebuilds
+# the kernel.
+LOCKSTAT ?= 1
+ifeq ($(LOCKSTAT),0)
+KERNEL_CFLAGS += -DPX_NO_LOCKSTAT
+endif
+LOCKSTAT_STAMP := $(BUILD)/lockstat-$(LOCKSTAT).stamp
+$(LOCKSTAT_STAMP):
+	@mkdir -p $(BUILD)
+	@find $(BUILD) -maxdepth 1 -name 'lockstat-*.stamp' -delete
+	@touch $@
+
 BOOT_CFLAGS := -target x86_64-unknown-windows-coff -nostdlib -fuse-ld=lld \
                -Wl,-entry:efi_main -Wl,-subsystem:efi_application -Wl,/opt:ref \
                -O2 -flto -mno-sse -mno-avx
@@ -90,7 +103,7 @@ all: image
 bootloader.efi: boot/bootloader.c
 	$(CC) $(BOOT_CFLAGS) $< -o $@
 
-$(BUILD)/%.o: %.c
+$(BUILD)/%.o: %.c $(LOCKSTAT_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) $(if $(filter $(KERNEL_COLD),$<),-Os) -c $< -o $@
 
@@ -110,7 +123,7 @@ $(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h $(CPU_STAMP)
 # Skipped when the sysroot is not there.
 SYSROOT ?= build/sysroot
 LIBC_DIR := $(SYSROOT)/usr
-LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf)
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf)
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \
@@ -176,8 +189,10 @@ QEMU_FLAGS := -M q35 -m 512M -smp $(SMP) -drive if=pflash,format=raw,readonly=on
 run: proxima.img
 	$(QEMU) $(QEMU_FLAGS) -serial stdio -vga std
 
+# No screen at all (-vga none): the kernel boots headless and the shell is
+# on this terminal, over the serial port.
 run-headless: proxima.img
-	$(QEMU) $(QEMU_FLAGS) -serial stdio -display none
+	$(QEMU) $(QEMU_FLAGS) -serial stdio -display none -vga none
 
 # Host unit tests for pure kernel code (built with the host compiler)
 HOSTCC ?= cc

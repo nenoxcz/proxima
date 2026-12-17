@@ -4,6 +4,8 @@
 #include "kstring.h"
 #include "mm.h"
 #include "fb.h"
+#include "headless.h"
+#include "px_cold.h"
 #include "fat32.h"
 #include "fatname.h"
 #include "idt.h"
@@ -37,7 +39,21 @@ static int term_col = 0;
 static char term_input[TERM_INPUT_MAX + 1];
 static int term_input_len = 0;
 
-static void term_newline(void) {
+// No screen (headless): what the screen would show goes out on the serial
+// port a row at a time, as each row ends, and the row being typed after
+// each key (term_headless_flush). Kept out of terminal_putc, which is
+// inlined into every command, so a build with a screen lays out the same.
+PX_BSS static int headless_col;   // chars of the current row already sent
+PX_COLD static void term_headless_flush(int newline) {
+    while (headless_col > term_col) { headless_echo('\b'); headless_col--; }
+    for (; headless_col < term_col; headless_col++) headless_echo(term_buf[term_row][headless_col]);
+    if (newline) { headless_echo('\n'); headless_col = 0; }
+}
+PX_COLD void terminal_headless_flush(void) { term_headless_flush(0); }
+PX_COLD static void term_headless_nl(void) { term_headless_flush(1); }
+
+__attribute__((noinline)) static void term_newline(void) {
+    if (__builtin_expect(px_headless, 0)) term_headless_nl();
     term_col = 0;
     term_row++;
     if (term_row >= TERM_ROWS) {
@@ -868,6 +884,10 @@ static void cmd_locks(const char* arg) {
     }
     const lockstat_entry_t* e;
     int n = lockstat_list(&e);
+#ifdef PX_NO_LOCKSTAT
+    locks_out("Lock counting is off in this build (make LOCKSTAT=0).\n");
+    n = 0;
+#endif
     locks_out("LOCK      TAKEN   WAITED  AVG WAIT\n");
     for (int i = 0; i < n; i++) {
         spinlock_t* l = e[i].lock;

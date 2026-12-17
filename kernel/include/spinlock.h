@@ -19,6 +19,17 @@ typedef struct {
 
 #define SPINLOCK_INIT { 0, 0, 0, 0, 0 }
 
+// `make LOCKSTAT=0` builds a kernel that keeps no counts: taking a free lock
+// is then the exchange alone, and a busy one skips the two TSC reads. The
+// fields stay, so the layout and `locks` (which then says counting is off)
+// are the same in both builds.
+#ifdef PX_NO_LOCKSTAT
+#define LOCKSTAT_ON 0
+#else
+#define LOCKSTAT_ON 1
+#endif
+#define LOCKSTAT_ADD(field, n) do { if (LOCKSTAT_ON) (field) += (n); } while (0)
+
 static inline uint64_t spin_rdtsc(void) {
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -26,21 +37,21 @@ static inline uint64_t spin_rdtsc(void) {
 }
 
 static inline __attribute__((noinline)) void spin_lock_slow(spinlock_t* l) {
-    uint64_t t0 = spin_rdtsc();
+    uint64_t t0 = LOCKSTAT_ON ? spin_rdtsc() : 0;
     do {
         while (__atomic_load_n(&l->locked, __ATOMIC_RELAXED)) {
             __asm__ volatile("pause");
         }
     } while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE));
-    l->contended++;
-    l->wait_cycles += spin_rdtsc() - t0;
+    LOCKSTAT_ADD(l->contended, 1);
+    LOCKSTAT_ADD(l->wait_cycles, spin_rdtsc() - t0);
 }
 
 static inline void spin_lock(spinlock_t* l) {
     if (__builtin_expect(__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE), 0)) {
         spin_lock_slow(l);
     }
-    l->acquired++;
+    LOCKSTAT_ADD(l->acquired, 1);
 }
 
 static inline void spin_unlock(spinlock_t* l) {

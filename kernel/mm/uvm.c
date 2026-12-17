@@ -35,13 +35,13 @@ uint64_t anon_faults;                         // first touches that filled memor
 
 void uvm_lock(process_t* g) {
     while (__atomic_exchange_n(&g->mm_lock.locked, 1, __ATOMIC_ACQUIRE)) {
-        g->mm_lock.contended++;
+        LOCKSTAT_ADD(g->mm_lock.contended, 1);
         while (__atomic_load_n(&g->mm_lock.locked, __ATOMIC_RELAXED)) {
             smp_tlb_service();   // the holder may be waiting for our TLB flush
             __asm__ volatile("pause");
         }
     }
-    g->mm_lock.acquired++;
+    LOCKSTAT_ADD(g->mm_lock.acquired, 1);
     g->mm_owner = this_cpu()->index + 1;
 }
 
