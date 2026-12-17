@@ -16,6 +16,19 @@ int ahci_write(uint64_t lba, uint32_t count, const uint16_t* buf);
 int ahci_rw_pieces(uint64_t lba, uint32_t count, const uint64_t* phys,
                    const uint32_t* bytes, int n, int write);
 extern uint64_t ahci_writes, ahci_cmds;
+// Overlap Hop (see ahci.c): the file system writer sends writes without
+// waiting and drains them before anything that must come after them. The
+// memory of an unfinished write must stay put until the drain.
+int ahci_write_async(uint64_t lba, uint32_t count, const uint64_t* phys,
+                     const uint32_t* bytes, int n);
+int ahci_write_drain(void);
+// Batched reads: send several, then wait for all (slots stay taken meanwhile)
+typedef struct { uint32_t mask; int ok; } ahci_batch_t;
+void ahci_batch_init(ahci_batch_t* b);
+int ahci_batch_read(ahci_batch_t* b, uint64_t lba, uint32_t count, const uint64_t* phys,
+                    const uint32_t* bytes, int n);
+int ahci_batch_wait(ahci_batch_t* b);
+extern uint64_t ahci_async, ahci_overlap_waits;
 // Completion interrupts (after the PIC is set up). A read through
 // ahci_rw_pieces sleeps instead of spinning when the calling program has
 // disk_sleep set (see Disk Hop in ahci.c).

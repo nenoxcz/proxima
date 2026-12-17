@@ -110,6 +110,9 @@ typedef struct {
 
 static HBA_mem_t* hba = NULL;
 static int ahci_slots = 1;
+static int ahci_ncq;                  // queued commands (NCQ) in use
+static void ahci_identify(void);
+static int may_sleep_now(void);
 
 void stop_port(HBA_port_t* port) {
     port->cmd &= ~0x0001;
@@ -202,6 +205,7 @@ void ahci_init() {
     write_serial("[AHCI] Command slots: "); write_serial_hex((uint64_t)ahci_slots); write_serial("\n");
     
     start_port(port);
+    ahci_identify();
     write_serial("[AHCI] Port 0 initialized.\n");
 }
 
@@ -248,17 +252,27 @@ static void give_slot(int s) {
 static int ahci_irq(void) {
     if (!hba || !(hba->is & 1)) return 0;     // not port 0 (the line may be shared)
     HBA_port_t* port = &hba->ports[0];
-    uint32_t is = port->is;
-    port->is = is;                            // write 1 to clear
+    // Clear until nothing is left: with queued commands another one can end
+    // while we are here, and a status bit left set keeps the line high, so
+    // the controller (behind the edge-triggered PIC) would never raise a
+    // new edge and every later end would go unnoticed
+    uint32_t is = 0;
+    for (int k = 0; k < 16; k++) {
+        uint32_t now = port->is;
+        if (!now) break;
+        port->is = now;                       // write 1 to clear
+        is |= now;
+    }
     hba->is = 1;
+    if (port->is) { uint32_t now = port->is; port->is = now; is |= now; hba->is = 1; }
     __atomic_add_fetch(&ahci_irqs, 1, __ATOMIC_RELAXED);
     if (is & (1U << 30)) ahci_failed = 1;
     ahci_irq_ok = 1;
-    uint32_t ci = port->ci;
+    uint32_t busy = port->ci | port->sact;
     int woke = 0;
     for (int s = 0; s < ahci_slots; s++) {
         process_t* w = slot_waiter[s];
-        if (!w || ((ci & (1U << s)) && !ahci_failed)) continue;
+        if (!w || ((busy & (1U << s)) && !ahci_failed)) continue;
         if (__atomic_compare_exchange_n(&slot_waiter[s], &w, NULL, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             sched_wake(w);
@@ -279,23 +293,20 @@ void ahci_irq_enable(void) {
     HBA_port_t* port = &hba->ports[0];
     port->is = 0xFFFFFFFFu;
     hba->is = 0xFFFFFFFFu;
-    port->ie = (1U << 0) | (1U << 30);        // D2H register FIS, task file error
+    port->ie = (1U << 0) | (1U << 3) | (1U << 30);   // D2H register FIS, set device bits (NCQ done), task file error
     hba->ghc |= 2;                            // interrupts on
     write_serial("[AHCI] Completion interrupts on line ");
     write_serial_hex(line);
     write_serial("\n");
 }
 
-// One command: READ DMA EXT or WRITE DMA EXT of count sectors, gathered
-// from (or scattered to) nprd physical pieces, each an even number of
-// bytes. Every slot's command table has room for AHCI_MAX_PRD pieces
-// (AHCI_CT_BYTES: 128 of header, 16 per piece). may_sleep: nothing that cannot sleep
-// spins waiting on this command (see Disk Hop above, fat32.c Writer Hop).
-static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
-                    const uint32_t* prd_bytes, int nprd, int write, int may_sleep) {
-    if (hba == NULL || count == 0 || count > 8192 || nprd < 1 || nprd > AHCI_MAX_PRD) return 0;
-    int slot = take_slot();
-    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
+// Fill slot's command header and table: READ/WRITE DMA EXT of count sectors,
+// or with NCQ the queued READ/WRITE FPDMA (the slot is the tag), gathered
+// from (or scattered to) nprd physical pieces, each an even number of bytes.
+// Every slot's command table has room for AHCI_MAX_PRD pieces (AHCI_CT_BYTES:
+// 128 of header, 16 per piece).
+static void fill_slot(int slot, uint64_t lba, uint32_t count, const uint64_t* prd_phys,
+                      const uint32_t* prd_bytes, int nprd, int write, uint8_t command) {
     HBA_port_t* port = &hba->ports[0];
     uint64_t cl_phys = ((uint64_t)port->clbu << 32) | port->clb;
     HBA_cmd_header_t* cmd_hdr = &((HBA_cmd_header_t*)(cl_phys + HHDM_OFFSET))[slot];
@@ -319,7 +330,6 @@ static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
     for (size_t i = 0; i < sizeof(FIS_REG_H2D_t); i++) fis_bytes[i] = 0;
     fis->fis_type = 0x27;
     fis->c = 1;
-    fis->command = write ? 0x35 : 0x25;   // WRITE / READ DMA EXT
     fis->lba0 = (uint8_t)lba;
     fis->lba1 = (uint8_t)(lba >> 8);
     fis->lba2 = (uint8_t)(lba >> 16);
@@ -327,46 +337,143 @@ static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
     fis->lba3 = (uint8_t)(lba >> 24);
     fis->lba4 = (uint8_t)(lba >> 32);
     fis->lba5 = (uint8_t)(lba >> 40);
-    fis->countl = (uint8_t)count;
-    fis->counth = (uint8_t)(count >> 8);
-
-    process_t* me = NULL;
-    if (may_sleep && ahci_irq_ok && smp_percpu_ready) {
-        me = current_process;
-        if (me) {
-            __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&slot_waiter[slot], me, __ATOMIC_SEQ_CST);
-        }
+    if (command) {                        // anything else (IDENTIFY)
+        fis->command = command;
+        fis->device = 0;
+    } else if (ahci_ncq) {
+        fis->command = write ? 0x61 : 0x60;   // WRITE / READ FPDMA QUEUED
+        fis->features = (uint8_t)count;       // the count moves to features
+        fis->featuresh = (uint8_t)(count >> 8);
+        fis->countl = (uint8_t)(slot << 3);   // the tag
+    } else {
+        fis->command = write ? 0x35 : 0x25;   // WRITE / READ DMA EXT
+        fis->countl = (uint8_t)count;
+        fis->counth = (uint8_t)(count >> 8);
     }
+}
 
+static void issue(int slot, int queued) {
+    HBA_port_t* port = &hba->ports[0];
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    port->ci = 1U << slot;        // write-1-to-set: other slots are untouched
+    if (queued) port->sact = 1U << slot;  // write-1-to-set, before the command
+    port->ci = 1U << slot;                // write-1-to-set: other slots are untouched
+}
 
-    int ok = 1;
-    while (port->ci & (1U << slot)) {
-        if (ahci_failed || (port->is & (1U << 30))) {   // task file error
-            write_serial(write ? "[AHCI] Disk write error!\n" : "[AHCI] Disk read error!\n");
-            port->is = 1U << 30;
-            ahci_failed = 1;
-            ok = 0;
-            break;
-        }
-        // Sleep only when another program wants this core; alone, polling
-        // sees the end sooner than a wake from the idle loop
+// Slots of mask still running (with NCQ a slot stays in SACT until the
+// drive reports it done, after it has left CI)
+static inline uint32_t running(uint32_t mask) {
+    HBA_port_t* port = &hba->ports[0];
+    return mask & (port->ci | port->sact);
+}
+
+static int port_failed(int write) {
+    HBA_port_t* port = &hba->ports[0];
+    if (!ahci_failed && !(port->is & (1U << 30))) return 0;
+    if (!ahci_failed) {
+        write_serial(write ? "[AHCI] Disk write error!\n" : "[AHCI] Disk read error!\n");
+        port->is = 1U << 30;
+        ahci_failed = 1;
+    }
+    return 1;
+}
+
+// Wait until no slot of mask runs. me: the program may sleep meanwhile
+// (only when another program wants this core; alone, polling sees the end
+// sooner than a wake from the idle loop). The handler wakes us when any of
+// the slots ends; every sleep is capped at DISK_WAIT_CAP_MS.
+static int wait_slots(uint32_t mask, process_t* me, int write) {
+    for (;;) {
+        uint32_t left = running(mask);
+        if (!left) return 1;
+        if (port_failed(write)) return 0;
         if (me && sched_core_wanted()) {
-            __atomic_add_fetch(&ahci_sleeps, 1, __ATOMIC_RELAXED);
-            sched_wait(DISK_WAIT_CAP_MS);
             __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
-            // A wake that came early (or none): wait again only while the
-            // handler can still find us
-            if (!__atomic_load_n(&slot_waiter[slot], __ATOMIC_ACQUIRE) &&
-                (port->ci & (1U << slot)))
-                __atomic_store_n(&slot_waiter[slot], me, __ATOMIC_SEQ_CST);
+            for (uint32_t m = left; m; m &= m - 1)
+                __atomic_store_n(&slot_waiter[__builtin_ctz(m)], me, __ATOMIC_SEQ_CST);
+            if (running(left)) {
+                __atomic_add_fetch(&ahci_sleeps, 1, __ATOMIC_RELAXED);
+                sched_wait(DISK_WAIT_CAP_MS);
+            }
+            for (uint32_t m = left; m; m &= m - 1) {
+                process_t* w = me;
+                __atomic_compare_exchange_n(&slot_waiter[__builtin_ctz(m)], &w, NULL, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            }
         } else {
             __asm__ volatile("pause");
         }
     }
-    if (me) __atomic_store_n(&slot_waiter[slot], NULL, __ATOMIC_RELEASE);
+}
+
+// Overlap Hop: writes that do not wait. The file system writer (one at a
+// time, under the fs lock) sends a file's data runs and both FAT copies
+// without waiting for each; they run side by side (NCQ: the drive takes
+// them all at once; without it the HBA still starts the next one with no
+// gap). Their slots are wb_mask. Anything that must come after them (the
+// directory entry that points at the new clusters, an old chain's frees)
+// is a plain write, and a plain write first waits for all of them. Every
+// command first waits for an unfinished write to the sectors it touches,
+// so nothing reads half-written sectors and two writes to one sector never
+// race. Async commands (these and batched reads) hold at most async_cap
+// slots between them, so plain commands always find a slot.
+static uint32_t wb_mask;              // writer's slots in flight
+static int wb_ok = 1;
+static uint64_t slot_lba[32];
+static uint32_t slot_cnt[32];
+static int async_cap, async_used;
+uint64_t ahci_async, ahci_overlap_waits;   // for `locks`
+
+static void wait_overlap(uint64_t lba, uint32_t count) {
+    uint32_t m = __atomic_load_n(&wb_mask, __ATOMIC_ACQUIRE);
+    for (; m; m &= m - 1) {
+        int s = __builtin_ctz(m);
+        if (slot_lba[s] < lba + count && lba < slot_lba[s] + slot_cnt[s]) {
+            __atomic_add_fetch(&ahci_overlap_waits, 1, __ATOMIC_RELAXED);
+            while ((__atomic_load_n(&wb_mask, __ATOMIC_ACQUIRE) & (1U << s)) && running(1U << s))
+                __asm__ volatile("pause");
+        }
+    }
+}
+
+static int take_async(void) {
+    int u = __atomic_load_n(&async_used, __ATOMIC_RELAXED);
+    while (u < async_cap)
+        if (__atomic_compare_exchange_n(&async_used, &u, u + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return 1;
+    return 0;
+}
+
+static void give_async(int n) {
+    if (n) __atomic_sub_fetch(&async_used, n, __ATOMIC_RELEASE);
+}
+
+// The writer's async writes are all on the disk: their slots go back.
+// 0 if any failed (or failed before, since the last drain).
+int ahci_write_drain(void) {
+    uint32_t m = wb_mask;
+    if (!m) { int ok = wb_ok; wb_ok = 1; return ok; }
+    process_t* me = may_sleep_now() && ahci_irq_ok ? current_process : NULL;
+    int ok = wait_slots(m, me, 1) && wb_ok;
+    __atomic_store_n(&wb_mask, 0, __ATOMIC_RELEASE);
+    for (uint32_t k = m; k; k &= k - 1) give_slot(__builtin_ctz(k));
+    give_async(__builtin_popcount(m));
+    wb_ok = 1;
+    return ok;
+}
+
+// A plain command: waits for its own end
+static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,
+                    const uint32_t* prd_bytes, int nprd, int write, int may_sleep) {
+    if (hba == NULL || count == 0 || count > 8192 || nprd < 1 || nprd > AHCI_MAX_PRD) return 0;
+    if (write && wb_mask && !ahci_write_drain()) return 0;
+    wait_overlap(lba, count);
+    int slot = take_slot();
+    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
+    fill_slot(slot, lba, count, prd_phys, prd_bytes, nprd, write, 0);
+    process_t* me = NULL;
+    if (may_sleep && ahci_irq_ok && smp_percpu_ready) me = current_process;
+    issue(slot, ahci_ncq);
+    int ok = wait_slots(1U << slot, me, write);
     give_slot(slot);
     return ok;
 }
@@ -382,6 +489,70 @@ static int may_sleep_now(void) {
     process_t* p = current_process;
     return p && p->in_sys && p->disk_sleep;
 }
+
+// Send a write and go on. Its memory must stay as it is until
+// ahci_write_drain (or a plain write) returns.
+int ahci_write_async(uint64_t lba, uint32_t count, const uint64_t* phys,
+                     const uint32_t* bytes, int n) {
+    if (hba == NULL || count == 0 || count > 8192 || n < 1 || n > AHCI_MAX_PRD) return 0;
+    if (!take_async()) {
+        // All async slots in use: ours (drain them) or batched reads (wait)
+        if (wb_mask) { if (!ahci_write_drain()) return 0; }
+        if (!take_async()) return ahci_rw_pieces(lba, count, phys, bytes, n, 1);
+    }
+    wait_overlap(lba, count);
+    int slot = take_slot();
+    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
+    slot_lba[slot] = lba;
+    slot_cnt[slot] = count;
+    fill_slot(slot, lba, count, phys, bytes, n, 1, 0);
+    __atomic_or_fetch(&wb_mask, 1U << slot, __ATOMIC_RELEASE);
+    issue(slot, ahci_ncq);
+    __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ahci_async, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
+    return 1;
+}
+
+// Batched reads: a caller sends several reads, then waits for them all.
+// Each batch holds at most AHCI_BATCH_MAX slots; one that would hold more
+// first waits for the ones it has.
+#define AHCI_BATCH_MAX 12
+void ahci_batch_init(ahci_batch_t* b) { b->mask = 0; b->ok = 1; }
+
+static int batch_settle(ahci_batch_t* b) {
+    if (!b->mask) return b->ok;
+    process_t* me = may_sleep_now() && ahci_irq_ok ? current_process : NULL;
+    if (!wait_slots(b->mask, me, 0)) b->ok = 0;
+    for (uint32_t k = b->mask; k; k &= k - 1) give_slot(__builtin_ctz(k));
+    give_async(__builtin_popcount(b->mask));
+    b->mask = 0;
+    return b->ok;
+}
+
+int ahci_batch_read(ahci_batch_t* b, uint64_t lba, uint32_t count, const uint64_t* phys,
+                    const uint32_t* bytes, int n) {
+    if (!b->ok) return 0;
+    if (__builtin_popcount(b->mask) >= AHCI_BATCH_MAX && !batch_settle(b)) return 0;
+    if (!take_async()) {
+        if (!batch_settle(b)) return 0;
+        if (!take_async()) {           // others hold them: read it plainly
+            b->ok = ahci_rw_pieces(lba, count, phys, bytes, n, 0);
+            return b->ok;
+        }
+    }
+    wait_overlap(lba, count);
+    int slot = take_slot();
+    __atomic_add_fetch(&ahci_lock.acquired, 1, __ATOMIC_RELAXED);
+    fill_slot(slot, lba, count, phys, bytes, n, 0, 0);
+    b->mask |= 1U << slot;
+    issue(slot, ahci_ncq);
+    __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ahci_async, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+int ahci_batch_wait(ahci_batch_t* b) { return batch_settle(b); }
 
 static int ahci_rw(uint64_t lba, uint32_t count, uint16_t* buf, int write) {
     uint64_t phys = (uint64_t)buf - HHDM_OFFSET;
@@ -406,6 +577,40 @@ int ahci_rw_pieces(uint64_t lba, uint32_t count, const uint64_t* phys,
     __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
     if (ok && write) __atomic_add_fetch(&ahci_writes, count, __ATOMIC_RELAXED);
     return ok;
+}
+
+// IDENTIFY DEVICE at start-up: does the drive queue commands (NCQ), and how
+// deep. Polled, before interrupts are on.
+static void ahci_identify(void) {
+    void* ph = pmm_alloc_page();
+    if (!ph) return;
+    uint16_t* id = (uint16_t*)((uint64_t)ph + HHDM_OFFSET);
+    for (int i = 0; i < 256; i++) id[i] = 0;
+    uint64_t p = (uint64_t)ph;
+    uint32_t b = 512;
+    int slot = take_slot();
+    fill_slot(slot, 0, 1, &p, &b, 1, 0, 0xEC);
+    issue(slot, 0);
+    int ok = 1;
+    for (uint64_t spin = 0; running(1U << slot); spin++) {
+        if (port_failed(0) || spin > 200000000ull) { ok = 0; break; }
+        __asm__ volatile("pause");
+    }
+    give_slot(slot);
+    if (!ok) {                            // no answer: plain commands only
+        hba->ports[0].is = 1U << 30;
+        ahci_failed = 0;
+    }
+    if (ok && (hba->cap & (1U << 30)) && (id[76] & (1U << 8))) {
+        int depth = (id[75] & 31) + 1;
+        if (depth < ahci_slots) ahci_slots = depth;
+        ahci_ncq = 1;
+    }
+    async_cap = ahci_slots >= 16 ? ahci_slots - 8 : ahci_slots / 2;
+    write_serial(ahci_ncq ? "[AHCI] NCQ on, depth " : "[AHCI] No NCQ, slots ");
+    write_serial_hex((uint64_t)ahci_slots);
+    write_serial("\n");
+    pmm_free_page(ph);
 }
 
 

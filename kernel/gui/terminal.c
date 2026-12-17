@@ -920,6 +920,9 @@ static void cmd_locks(const char* arg) {
     locks_out("disk interrupts: ");
     locks_num(ahci_irqs, 1); locks_out(", program waits slept: ");
     locks_num(ahci_sleeps, 1); locks_out("\n");
+    locks_out("disk commands sent without waiting: ");
+    locks_num(ahci_async, 1); locks_out(", waits for a write to the same sectors: ");
+    locks_num(ahci_overlap_waits, 1); locks_out("\n");
     locks_out("file system lock waits slept: ");
     locks_num(fs_lock_sleeps, 1); locks_out(", shell gave up: ");
     locks_num(fs_lock_busy, 1); locks_out("\n");

@@ -359,7 +359,8 @@ int fat32_init() {
 // Sectors k0 .. k0+n-1 of a list of pages (sector k at phys[k / 8] +
 // (k % 8) * 512) to or from the disk at lba, as one command with one piece
 // per page touched
-static int run_pages(uint64_t lba, uint32_t k0, uint32_t n, const uint64_t* phys, int write) {
+static int run_pages(uint64_t lba, uint32_t k0, uint32_t n, const uint64_t* phys, int write,
+                     ahci_batch_t* b) {
     uint64_t pp[AHCI_MAX_PRD];
     uint32_t pb[AHCI_MAX_PRD];
     int np = 0;
@@ -371,6 +372,7 @@ static int run_pages(uint64_t lba, uint32_t k0, uint32_t n, const uint64_t* phys
         np++;
         k += take;
     }
+    if (b) return ahci_batch_read(b, lba, n, pp, pb, np);
     return ahci_rw_pieces(lba, n, pp, pb, np, write);
 }
 
@@ -378,25 +380,29 @@ static int run_pages(uint64_t lba, uint32_t k0, uint32_t n, const uint64_t* phys
 // tail of the last page is zeroed). Sectors that sit next to each other on
 // the disk go as one command across up to AHCI_MAX_PRD pages (224 KB), so
 // a file on unfragmented clusters costs one command per 224 KB instead of
-// one per page.
+// one per page. The commands all go out before the first is waited for
+// (Overlap Hop), so the drive works on them side by side.
 int fat32_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys) {
     if (!fat32_ready) return 0;
     uint32_t sectors = (file_size + 511) / 512;
     uint32_t cluster = start_cluster;
     uint64_t run_lba = 0;
     uint32_t run_n = 0, run_k0 = 0;
+    ahci_batch_t b;
+    ahci_batch_init(&b);
     for (uint32_t k = 0; k < sectors; k++) {
         if (k && k % fat32_spc == 0) cluster = fat32_next_cluster(cluster);
-        if (cluster < 2 || cluster >= 0x0FFFFFF8) return 0;
+        if (cluster < 2 || cluster >= 0x0FFFFFF8) { ahci_batch_wait(&b); return 0; }
         uint64_t lba = cluster_to_lba(cluster) + k % fat32_spc;
         if (run_n && lba == run_lba + run_n && k / 8 - run_k0 / 8 < AHCI_MAX_PRD) {
             run_n++;
             continue;
         }
-        if (run_n && !run_pages(run_lba, run_k0, run_n, phys, 0)) return 0;
+        if (run_n && !run_pages(run_lba, run_k0, run_n, phys, 0, &b)) { ahci_batch_wait(&b); return 0; }
         run_lba = lba; run_n = 1; run_k0 = k;
     }
-    if (run_n && !run_pages(run_lba, run_k0, run_n, phys, 0)) return 0;
+    if (run_n && !run_pages(run_lba, run_k0, run_n, phys, 0, &b)) { ahci_batch_wait(&b); return 0; }
+    if (!ahci_batch_wait(&b)) return 0;
     uint32_t tail = file_size % 4096;
     if (tail) memset((uint8_t*)(phys[(file_size - 1) / 4096] + HHDM_OFFSET) + tail, 0, 4096 - tail);
     return 1;
@@ -494,8 +500,13 @@ static const uint8_t* fat_dirty_data[FAT_DIRTY_MAX];
 static int fat_dirty_n;
 uint64_t fat32_fat_marks, fat32_fat_sectors_out;   // for `df`
 
-// buf: room for up to max_run sectors, to send neighbours in one command
+// Neighbouring dirty sectors go out as one command, straight from their
+// sector cache memory (one piece per run of memory, up to AHCI_MAX_PRD), to
+// every FAT copy at once without waiting (Overlap Hop): the plain write of
+// the directory entry that comes after waits for them. buf and max_run are
+// no longer needed (the sectors are not copied).
 static int fat_flush(uint8_t* buf, uint32_t max_run) {
+    (void)buf; (void)max_run;
     int n = fat_dirty_n, ok = 1;
     if (!n) return 1;
     // Sort by sector (insertion sort, at most FAT_DIRTY_MAX entries)
@@ -512,11 +523,24 @@ static int fat_flush(uint8_t* buf, uint32_t max_run) {
         fat_dirty_data[j + 1] = d;
     }
     for (int i = 0; i < n && ok;) {
-        uint32_t run = 1;
-        while (i + (int)run < n && run < max_run && fat_dirty[i + run] == fat_dirty[i] + run) run++;
-        for (uint32_t k = 0; k < run; k++) memcpy(buf + k * 512, fat_dirty_data[i + k], 512);
+        uint64_t pp[AHCI_MAX_PRD];
+        uint32_t pb[AHCI_MAX_PRD];
+        int np = 0;
+        uint32_t run = 0;
+        while (i + (int)run < n && (!run || fat_dirty[i + run] == fat_dirty[i] + run)) {
+            uint64_t ph = (uint64_t)fat_dirty_data[i + run] - HHDM_OFFSET;
+            if (np && pp[np - 1] + pb[np - 1] == ph) {
+                pb[np - 1] += 512;
+            } else {
+                if (np == AHCI_MAX_PRD) break;
+                pp[np] = ph;
+                pb[np] = 512;
+                np++;
+            }
+            run++;
+        }
         for (uint32_t f = 0; f < fat32_num_fats && ok; f++)
-            ok = ahci_write(fat_dirty[i] + (uint64_t)f * fat32_fat_size, run, (const uint16_t*)buf);
+            ok = ahci_write_async(fat_dirty[i] + (uint64_t)f * fat32_fat_size, run, pp, pb, np);
         __atomic_add_fetch(&fat32_fat_sectors_out, (uint64_t)run * fat32_num_fats, __ATOMIC_RELAXED);
         i += (int)run;
     }
@@ -554,32 +578,47 @@ static int fat_set(uint32_t c, uint32_t v, uint8_t* scratch) {
 }
 
 // Count free clusters once, the first time a write needs to know. The FAT
-// is read straight from the disk 8 sectors per command (a page at a time)
-// instead of one sector per cache miss: 16 commands for a 64 MB disk's
-// FAT instead of 128. Dirty FAT sectors are always flushed by the time a
-// writer gets here, so the disk copy is current.
+// is read straight from the disk into up to AHCI_MAX_PRD pages, one page a
+// piece, so one command brings 448 sectors (57344 entries): 3 commands for
+// a 64 MB disk's FAT instead of 124 a page at a time (the first save after
+// start-up went from about 23 million cycles to about 12). Dirty FAT sectors
+// are always flushed by the time a writer gets here, so the disk copy is
+// current.
 static void count_free(uint8_t* scratch) {
     if (free_count >= 0) return;
-    void* pg = pmm_alloc_page();
-    if (pg) {
-        uint32_t* buf = (uint32_t*)((uint64_t)pg + HHDM_OFFSET);
-        uint32_t per = 4096 / 4;                     // entries per page
+    uint64_t pp[AHCI_MAX_PRD];
+    uint32_t pb[AHCI_MAX_PRD];
+    int np = 0;
+    while (np < AHCI_MAX_PRD) {
+        void* p = pmm_alloc_page();
+        if (!p) break;
+        pp[np] = (uint64_t)p;
+        pb[np] = 4096;
+        np++;
+    }
+    if (np) {
+        uint32_t per = (uint32_t)np * 1024;          // entries per command
         int64_t n = 0;
         int ok = 1;
         uint32_t lowest = 0;                         // first free cluster from 3
         for (uint32_t base = 0; ok && base < fat32_clusters; base += per) {
             uint32_t entries = fat32_clusters - base < per ? fat32_clusters - base : per;
             uint32_t secs = (entries * 4 + 511) / 512;
-            ok = ahci_read(fat32_fat_lba + base / 128, secs, (uint16_t*)buf);
+            int used = (int)((secs + 7) / 8);
+            uint32_t last = pb[used - 1];
+            pb[used - 1] = (secs - (uint32_t)(used - 1) * 8) * 512;   // a short last piece
+            ok = ahci_rw_pieces(fat32_fat_lba + base / 128, secs, pp, pb, used, 0);
+            pb[used - 1] = last;
             for (uint32_t i = 0; ok && i < entries; i++) {
+                const uint32_t* e = (const uint32_t*)(pp[i / 1024] + HHDM_OFFSET);
                 uint32_t c = base + i;
-                if (c >= 2 && (buf[i] & 0x0FFFFFFF) == FAT_FREE) {
+                if (c >= 2 && (e[i % 1024] & 0x0FFFFFFF) == FAT_FREE) {
                     n++;
                     if (!lowest && c >= 3) lowest = c;
                 }
             }
         }
-        pmm_free_page(pg);
+        for (int i = 0; i < np; i++) pmm_free_page((void*)pp[i]);
         if (ok) {
             free_count = n;
             // The first search starts at the first free cluster instead of
@@ -656,6 +695,9 @@ static uint32_t alloc_chain(uint32_t n, uint8_t* scratch) {
 
 // Free a chain, a FAT sector at a time while it stays in one sector
 static void free_chain(uint32_t c, uint8_t* scratch) {
+    // A free must not reach the disk inside a FAT write still in flight,
+    // ahead of the entry that stops pointing at the chain
+    ahci_write_drain();
     uint32_t guard = 0;
     uint32_t first = c;
     while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard < fat32_clusters) {
@@ -717,7 +759,7 @@ static int write_chain_staged(uint32_t first, const uint8_t* data, uint32_t len,
         if (c < 2 || c >= 0x0FFFFFF8) { ok = 0; break; }
         uint64_t lba = cluster_to_lba(c) + k % fat32_spc;
         if (run_n && (lba != run_lba + run_n || run_n == cap)) {
-            ok = run_pages(run_lba, 0, run_n, stage, 1);
+            ok = run_pages(run_lba, 0, run_n, stage, 1, NULL);
             run_n = 0;
         }
         if (!run_n) run_lba = lba;
@@ -728,7 +770,7 @@ static int write_chain_staged(uint32_t first, const uint8_t* data, uint32_t len,
         if (n < 512) memset(dst + n, 0, 512 - n);
         run_n++;
     }
-    if (ok && run_n) ok = run_pages(run_lba, 0, run_n, stage, 1);
+    if (ok && run_n) ok = run_pages(run_lba, 0, run_n, stage, 1, NULL);
     for (int i = 0; i < pages; i++) pmm_free_page((void*)stage[i]);
     return ok;
 }
@@ -743,7 +785,7 @@ struct wcmd {
 };
 
 static int wcmd_flush(struct wcmd* w) {
-    int ok = !w->n || ahci_rw_pieces(w->lba, w->n, w->pp, w->pb, w->np, 1);
+    int ok = !w->n || ahci_write_async(w->lba, w->n, w->pp, w->pb, w->np);
     w->n = 0;
     w->np = 0;
     return ok;
@@ -1547,6 +1589,9 @@ static int wbegin(wctx_t* c) {
 
 static int wend(wctx_t* c, int rc) {
     if (!fat_flush(c->page, 8) && rc == FSE_OK) rc = FSE_IO;
+    // Everything sent without waiting is on the disk before the lock goes
+    // and before the caller's memory may change
+    if (!ahci_write_drain() && rc == FSE_OK) rc = FSE_IO;
     end_write(c->how);
     pmm_free_page(c->pg);
     kfree(c->w);
