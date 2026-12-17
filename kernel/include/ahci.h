@@ -22,6 +22,11 @@ extern uint64_t ahci_writes, ahci_cmds;
 int ahci_write_async(uint64_t lba, uint32_t count, const uint64_t* phys,
                      const uint32_t* bytes, int n);
 int ahci_write_drain(void);
+// Order Hop: make every finished write safe from a power cut (FLUSH CACHE);
+// 1 at once when the drive has no write cache
+int ahci_flush(void);
+extern int ahci_wcache;
+extern uint64_t ahci_flushes, ahci_flush_cycles;
 // Batched reads: send several, then wait for all (slots stay taken meanwhile)
 typedef struct { uint32_t mask; int ok; } ahci_batch_t;
 void ahci_batch_init(ahci_batch_t* b);

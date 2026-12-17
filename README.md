@@ -18,7 +18,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 인터럽트·타이머 | x2APIC (없으면 xAPIC), TSC 마감 타이머 (부팅 때 스스로 시험해서 될 때만), 노는 코어는 타이머 꺼짐 |
 | 시스템 콜 | `syscall` 점프 테이블, 자주 쓰는 3개는 어셈블리 즉답, `SYS_BATCH`로 64개까지 한 번에, 호출 링 (넣어 두면 쉴 때 처리), 시간은 공유 페이지에서 시스템 콜 없이 |
 | 권한 (Rabbit Gate) | 프로그램마다 uid와 능력 비트 (읽기, 쓰기, 실행, 네트워크, 종료, 관리), 시스템 콜마다 AND 한 번으로 확인 |
-| 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보내고 디렉터리 항목 앞에서만 기다림, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
+| 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보냄. 디렉터리 항목은 기다리지 않고 메모리에 모았다가 쉴 때 정해진 순서 (데이터·FAT → 디스크 캐시 비우기 → 항목 → 캐시 비우기 → 지운 공간 반납)로 내보내서, 전원이 나가도 파일 시스템이 깨지지 않음 (`tools/crashcheck.py`로 끊길 수 있는 상태 수천 개를 확인), 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, NCQ로 명령 32개까지 한꺼번에, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
 | 네트워크 | 이더넷, ARP, IPv4, ICMP (ping), UDP, DHCP, TCP (연결, 듣기, 재전송, 혼잡 창, 순서 바뀐 조각 보관, 창 크기 확장, SACK, ACK 묶기, 256 KB 링). 랜카드는 받는 칸 256개, 보낼 것을 모아 한 번에 알림. 같은 QEMU에서 Linux보다 빠름 (4코어 8 MB 올리기 104~129 대 94~106 MB/s, 내려받기 134~170 대 107~122) |
 | 화면 | GOP 프레임버퍼, 창 관리자, 터미널. 배경은 한 번만 그리고, 창·독·커서가 있던 자리만 다시 그려 화면에는 바뀐 픽셀만 씀. 화면이 없으면 (서버, 연산 전용 기계, QEMU `-vga none`) 멈추지 않고 화면 없이 부팅해서, 셸과 커널 메시지를 시리얼 선으로 주고받음 |
@@ -46,6 +46,7 @@ GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 | SwiftShader에 딸린 [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) (Khronos) | Apache 2.0, MIT 형식 | SPIR-V 검사기와 문법 헤더. `LICENSE.spirv-tools`, `LICENSE.spirv-headers` |
 | LLVM compiler-rt builtins | Apache 2.0 + LLVM 예외 | 설치된 clang에 딸린 `libclang_rt.builtins`를 C++ 프로그램에 함께 묶음 |
 | [Limine](https://github.com/limine-bootloader/limine) 부트로더 바이너리 | BSD-2 | 서브모듈로 받아 디스크 이미지에만 넣음 |
+| [QEMU](https://www.qemu.org/) `blklogwrites` 블록 드라이버 | GPL-2.0 | 코드는 넣지 않음. 정전 시험 때 QEMU가 디스크 쓰기와 캐시 비우기를 차례대로 기록하게 하는 데만 씀 (`tools/crashcheck.py`가 그 기록을 읽음) |
 
 ## 빌드
 
@@ -119,7 +120,7 @@ memchr, strlen, strchr을 AVX2 32바이트 판으로 링크한다 (고르는 검
 | `mkdir` / `rmdir` / `mv 원래 새것` | `md` / `rd` / `mv` | 폴더 만들기 / 빈 폴더 지우기 / 이름 바꾸기·옮기기 (새것이 폴더면 그 안으로) |
 | `write 파일 글` / `append` | `w` / `a` | 파일 쓰기 / 덧붙이기 (`\n`은 줄바꿈) |
 | `touch` / `rm` / `attr` | `t` / `x` / `at` | 빈 파일 만들기 / 지우기 / 속성 (`+r -r +s +h`) |
-| `df` | `df` | 디스크 공간 |
+| `df` / `sync` | `df` / `sy` | 디스크 공간과 쓰기 통계 / 기다리는 디렉터리 항목을 지금 디스크로 (끄기와 재시작은 알아서 함) |
 | `mem` / `cpus` / `locks` | `m` / `cp` / `lk` | 메모리 / 코어별 사용률 / 락과 캐시 통계 |
 | `uptime` / `echo` / `clear` | `u` / `e` / `cl` | 켜진 시간 / 글 출력 / 화면 지우기 |
 | `serial on` / `alias` / `history` | `se` / `al` / `h` | 시리얼 출력 / 별칭 / 명령 기록 |
@@ -154,6 +155,7 @@ memchr, strlen, strchr을 AVX2 32바이트 판으로 링크한다 (고르는 검
 | `cdir` (`user/libc/`) | 폴더와 긴 이름 시험 49개: 중첩 mkdir, 한글·대소문자 섞인 긴 이름, 한 폴더에 긴 이름 40개 (폴더가 여러 클러스터로 자람), rename (대소문자만, 덮어쓰기, 폴더 옮기기), chdir·getcwd·상대 경로, 오류 코드 (EEXIST, ENOTEMPTY, ENOTDIR), 지운 파일·옮긴 폴더의 옛 경로가 이름 캐시에서 되살아나지 않는지. 루트에 `CDKEEP`이 있으면 만든 파일을 남겨 `tools/fatcheck.py`로 볼 수 있음 |
 | `chello` (`user/libc/`) | mlibc 위에서 도는 첫 C 프로그램: printf, malloc 8MB, fopen·fread·fseek, stat, clock_gettime, nanosleep, strftime, `_Thread_local` |
 | `tcpb` | TCP 벤치: 호스트(`tools/linux-compare/tcphost.py`)와 8 MB 올리기·내려받기 (바이트 확인), 256 KB 에코, 64 B 왕복 200번. Linux판은 `tools/linux-compare/ltcp.sh`, 창 확장·SACK 있는 상대가 필요하면 `lsrv.sh` |
+| `ccrash` (`user/libc/`) | 정전 시험용 일거리: 스스로 검사합(FNV)을 품은 파일을 만들고 덮어쓰고, 긴 이름 파일과 폴더를 옮기고 지움. `tools/crashcheck.py`가 이 프로그램을 돌린 디스크 기록으로 전원이 끊긴 상태들을 만들어 검사 |
 | `cmem` (`user/libc/`) | 메모리가 바닥날 때까지 1 MB씩 받아 페이지마다 씀 (`MEM=128M SMP=4`로 돌리면 다른 코어 매거진에서 페이지를 되찾는지 봄) |
 | `httpd` | 80번 포트 웹서버, 요청 5개에 답함 (QEMU에 `hostfwd=tcp::8080-:80`을 주면 호스트에서 `curl 127.0.0.1:8080`) |
 
@@ -204,7 +206,7 @@ kernel/
   gui/       프레임버퍼, 창, 터미널
 user/        사용자 프로그램 (user/libc/는 mlibc, user/libcxx/는 libc++, user/vulkan/은 SwiftShader로 빌드)
 third_party/ 바깥 코드의 Proxima 연결부 (mlibc, libc++, SwiftShader)
-tools/       디스크 이미지 만들기, FAT 검사 (fatcheck.py, 모든 폴더와 긴 이름), 리눅스 비교
+tools/       디스크 이미지 만들기, FAT 검사 (fatcheck.py, 모든 폴더와 긴 이름), 정전 기록과 검사 (crashlog.py, crashcheck.py), 리눅스 비교
 tests/       호스트 단위 시험
 docs/        설계와 측정 기록
 ```

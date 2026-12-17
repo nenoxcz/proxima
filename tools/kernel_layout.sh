@@ -15,7 +15,9 @@
 #    numbers for one place.
 #  - a function that changes size moves everything after it; put new code in
 #    PX_COLD (kernel/include/px_cold.h), or pad (elf_loader_pad in
-#    kernel/sched/elf.c) so the next function starts where it did.
+#    kernel/sched/elf.c) so the next function starts where it did. A rare
+#    function that grew can move beside the cold code with PX_SIDE and leave
+#    a PX_PAD of its old size in its place (fat32_rename_pad, stage 39).
 #  - an unconditional call to a PX_COLD function marks the code after it
 #    cold, and LTO then inlines less there; put such a call behind a test.
 #  - compare against a clean build of the last stage (a fresh worktree):

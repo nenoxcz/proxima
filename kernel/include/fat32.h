@@ -88,4 +88,11 @@ extern uint64_t fat32_fat_marks, fat32_fat_sectors_out;   // FAT entries changed
 // Name cache hits and misses (lookups by readers), for the locks command
 void fat32_name_cache_stats(uint64_t* hits, uint64_t* misses);
 
+// Order Hop: changed directory sectors wait in memory and go out in order
+// (data and FAT, cache flush, entries, cache flush, freed space back)
+extern volatile int fat32_commit_due;
+extern uint64_t fat32_commits, fat32_held_out;
+int fat32_idle_commit(void);   // core 0's idle loop, 1 if it ran
+int fat32_sync(void);          // everything on the disk now
+
 #endif

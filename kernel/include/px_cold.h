@@ -5,6 +5,15 @@
 // no hot code, table or variable. Under QEMU the cmp
 // open+read item swings by 5% with where its code and data land.
 #define PX_COLD __attribute__((cold, noinline, section(".text.px_cold")))
+// New code that runs often (on every save, say) but is kept out of .text
+// the same way, without telling the compiler that it is rare
+#define PX_SIDE __attribute__((noinline, section(".text.px_cold")))
+// Filler in the place of code that moved or changed size, so the code after
+// it stays where the last measured stage had it (kernel/layout.order lists
+// it by name; tools/kernel_layout.sh)
+#define PX_PAD(name, n) \
+    __attribute__((naked, used, section(".text." #name))) static void name(void) { \
+        __asm__ volatile(".fill " #n ", 1, 0xcc"); }
 // A string literal kept in .rodata.px
 #define PX_STR(s) ({ static const char px_str_[] __attribute__((section(".rodata.px"))) = s; px_str_; })
 // A variable kept in .bss.px (last in .bss)

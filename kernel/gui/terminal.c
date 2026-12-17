@@ -358,6 +358,9 @@ static int c_pwd(const char* a) {
 }
 
 // at FILE +r -s +h: read-only, system, hidden (admin only)
+// Filler after c_attr (kernel/layout.order): keeps the commands after it
+// where stage 38 had them
+PX_PAD(c_attr_pad, 76)
 static int c_attr(const char* a) {
     if (!need(CAP_ADMIN)) return 0;
     char path[FS_PATH_MAX];
@@ -378,6 +381,21 @@ static int c_attr(const char* a) {
     return fs_report(fat32_set_attr(path, set, clear), "Done.");
 }
 
+// Order Hop counters: commits, held sectors written, cache flushes
+PX_COLD static void df_order(void) {
+    terminal_puts(PX_STR("Order: ")); terminal_putnum(fat32_commits);
+    terminal_puts(PX_STR(" commits, ")); terminal_putnum(fat32_held_out);
+    terminal_puts(PX_STR(" entry sectors, ")); terminal_putnum(ahci_flushes);
+    terminal_puts(PX_STR(" cache flushes")); terminal_puts(fat32_commit_due ? PX_STR(", some waiting\n") : PX_STR("\n"));
+}
+
+PX_COLD static int c_sync(const char* a) {
+    (void)a;
+    if (fat32_sync()) terminal_puts(PX_STR("On the disk.\n"));
+    else terminal_puts(PX_STR("Disk error while saving.\n"));
+    return 1;
+}
+
 static int c_df(const char* a) {
     (void)a;
     uint64_t fr, total;
@@ -390,6 +408,7 @@ static int c_df(const char* a) {
     terminal_putnum(ahci_writes); terminal_puts(" sectors\n");
     terminal_puts("FAT: "); terminal_putnum(fat32_fat_marks); terminal_puts(" entries changed, ");
     terminal_putnum(fat32_fat_sectors_out); terminal_puts(" sectors written\n");
+    df_order();
     return 1;
 }
 
@@ -644,19 +663,23 @@ static int c_udp(const char* a) {
     return 1;
 }
 
-static int c_off(const char* a) {
+PX_PAD(c_off_pad, 144)
+PX_SIDE static int c_off(const char* a) {
     (void)a;
     if (!need(CAP_ADMIN)) return 0;
     write_serial("[Term] power off\n");
+    fat32_sync();
     acpi_poweroff();
     terminal_puts("Power off did not work.\n");
     return 0;
 }
 
-static int c_reboot(const char* a) {
+PX_PAD(c_reboot_pad, 57)
+PX_SIDE static int c_reboot(const char* a) {
     (void)a;
     if (!need(CAP_ADMIN)) return 0;
     write_serial("[Term] reboot\n");
+    fat32_sync();
     acpi_reboot();
     return 0;
 }
@@ -1045,6 +1068,7 @@ static const sh_cmd_t sh_cmds[] = {
     { "rm",      "x",  "FILE  delete files",      c_rm,        SH_EACH | SH_FILES },
     { "attr",    "at", "FILE +r-r+s-s+h-h",      c_attr,      0 },
     { "df",      "df", "disk space",              c_df,        0 },
+    { "sync",    "sy", "save waiting changes",    c_sync,      0 },
     { "kbench",  "kb", "kernel step costs",       c_kb,        0 },
     { "id",      "i",  "user and abilities",      c_id,        0 },
     { "su",      "su", "UID  act as a user",      c_su,        0 },
@@ -1061,7 +1085,8 @@ static const sh_cmd_t sh_cmds[] = {
 #define SH_NCMDS ((int)(sizeof(sh_cmds) / sizeof(sh_cmds[0])))
 
 // `?` lists every command three to a line; `? NAME` explains one
-static int cmd_help(const char* arg) {
+PX_PAD(cmd_help_pad, 613)
+PX_SIDE static int cmd_help(const char* arg) {
     while (*arg == ' ') arg++;
     if (*arg) {
         for (int i = 0; i < SH_NCMDS; i++) {

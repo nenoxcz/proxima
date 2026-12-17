@@ -17,6 +17,7 @@
 #include "futex.h"
 #include "uvm.h"
 #include "rtc.h"
+#include "px_cold.h"
 
 
 // --- Rabbit Gate --------------------------------------------------------
@@ -760,7 +761,10 @@ static void sys_dropcap(struct regs* r) {
 // that maps the same file shares the same memory.
 #define MAP_BASE 0x10000000ULL
 #define MAP_TOP  0x40000000ULL
-static void sys_map_file(struct regs* r) {
+// Mapping a file is done once per program: beside the cold code, with a
+// filler in its old place so the system calls after it stay put
+PX_PAD(sys_map_file_pad, 1152)
+PX_SIDE static void sys_map_file(struct regs* r) {
     int fd = (int)r->rdi;
     process_t* p = proc_group(current_process);
     if (!p || fd < 0 || fd >= MAX_FD || !p->fds[fd].is_open) {

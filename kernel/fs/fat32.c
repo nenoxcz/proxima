@@ -13,6 +13,7 @@
 #include "smp.h"
 #include "sched.h"
 #include "fatname.h"
+#include "px_cold.h"
 
 
 typedef struct {
@@ -735,6 +736,212 @@ static void free_chain(uint32_t c, uint8_t* scratch) {
     fcache_forget_cluster(first);
 }
 
+// Order Hop: directory entries without waiting, in an order a power cut
+// cannot break.
+//
+// A drive with a write cache may lose any write that no FLUSH CACHE has
+// covered yet, in any order. So a save's data and FAT entries (level 0) go
+// out at once, without waiting, but a changed directory sector, the only
+// thing that makes them reachable, stays in the sector cache on the hold list
+// (readers see it there at once). A commit then writes, in this order:
+//   level 0 finished, FLUSH; held sectors of level 1, FLUSH; level 2, FLUSH;
+//   then the clusters of deleted or replaced files go back to the FAT, FLUSH.
+// A cut at any point leaves the old entry or the new one, each pointing at a
+// whole chain; at worst clusters nobody points at (fsck: lost clusters).
+// Freed clusters are not handed out again before their entry is gone from
+// the disk, so an old file's contents never change under its old entry.
+// Level 2 is for a move: the new entry must not be on the disk while the old
+// one still is (two entries on one chain), so the old one goes first.
+// Commits run from core 0's idle loop once saves pause (COMMIT_QUIET_MS), at
+// the next save after COMMIT_LATE_MS, when a list fills, on `sync` and before
+// power-off and restart.
+#define HOLD_MAX   64
+#define PFREE_MAX  128
+#define COMMIT_QUIET_MS 2
+#define COMMIT_LATE_MS  1000
+PX_BSS static uint64_t hold_lba[HOLD_MAX];
+PX_BSS static const uint8_t* hold_data[HOLD_MAX];
+PX_BSS static uint8_t hold_lvl[HOLD_MAX];
+PX_BSS static int hold_n;
+PX_BSS static uint32_t pfree[PFREE_MAX];
+PX_BSS static int pfree_n;
+PX_BSS volatile int fat32_commit_due;          // held sectors or frees wait
+PX_BSS static uint64_t commit_first, commit_last;
+PX_BSS static uint8_t* commit_page;
+PX_BSS uint64_t fat32_commits, fat32_held_out;
+// Names dropped since the last commit (two keys each: the name as given and
+// the entry's 8.3 name). A new entry with one of them waits for a commit:
+// else a power cut could keep the new entry and lose the drop, two files
+// with one name.
+#define GONE_MAX 256     // 128 names (a name and its 8.3 alias each)
+PX_BSS static uint32_t gone_key[GONE_MAX];
+PX_BSS static int gone_n;
+
+static inline void commit_mark(void) {
+    uint64_t now = fs_rdtsc();
+    if (!fat32_commit_due) commit_first = now;
+    commit_last = now;
+    __atomic_store_n(&fat32_commit_due, 1, __ATOMIC_RELEASE);
+}
+
+// The held sectors of one level out, neighbours together, without waiting
+PX_COLD static int held_out(int lvl) {
+    int ok = 1;
+    for (int i = 0; i < hold_n && ok;) {
+        if (hold_lvl[i] != lvl) { i++; continue; }
+        uint64_t pp[AHCI_MAX_PRD];
+        uint32_t pb[AHCI_MAX_PRD];
+        int np = 0, j = i;
+        uint32_t run = 0;
+        // hold_lba is kept sorted, so a run is consecutive entries
+        while (j < hold_n && hold_lvl[j] == lvl && (!run || hold_lba[j] == hold_lba[i] + run)) {
+            uint64_t ph = (uint64_t)hold_data[j] - HHDM_OFFSET;
+            if (np && pp[np - 1] + pb[np - 1] == ph) pb[np - 1] += 512;
+            else {
+                if (np == AHCI_MAX_PRD) break;
+                pp[np] = ph; pb[np] = 512; np++;
+            }
+            run++; j++;
+        }
+        ok = ahci_write_async(hold_lba[i], run, pp, pb, np);
+        fat32_held_out += run;
+        i = j;
+    }
+    return ok;
+}
+
+// Everything held goes to the disk, in order. The fs lock is held.
+PX_COLD static int commit_run(void) {
+    if (!commit_page) {
+        void* p = pmm_alloc_page();
+        if (!p) return 0;
+        commit_page = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
+    }
+    int ok = fat_flush(commit_page, 8);
+    ok &= ahci_write_drain();
+    if (hold_n || pfree_n) {
+        ok = ok && ahci_flush();                         // level 0 is safe
+        for (int lvl = 1; lvl <= 3 && ok; lvl++) {
+            int any = 0;
+            for (int i = 0; i < hold_n; i++) any |= hold_lvl[i] == lvl;
+            if (!any) continue;
+            ok = held_out(lvl) && ahci_write_drain() && ahci_flush();
+        }
+        if (ok && pfree_n) {
+            for (int i = 0; i < pfree_n; i++) free_chain(pfree[i], commit_page);
+            ok = fat_flush(commit_page, 8) && ahci_write_drain() && ahci_flush();
+        }
+        __atomic_add_fetch(&fat32_commits, 1, __ATOMIC_RELAXED);
+    }
+    hold_n = 0;
+    pfree_n = 0;
+    gone_n = 0;
+    __atomic_store_n(&fat32_commit_due, 0, __ATOMIC_RELEASE);
+    return ok;
+}
+
+// Before a directory sector at lba changes: put it on the hold list at level
+// lvl (0: any level, for a sector whose order does not matter). Returns 1, 0
+// on a disk error, or 2 when the sector is not in the sector cache (the
+// caller then writes it itself with hold_sync after changing it).
+PX_SIDE static int hold(uint64_t lba, const uint8_t* sec, int lvl, const uint8_t* scratch) {
+    if (sec == scratch) return commit_run() ? 2 : 0;      // all before it is safe first
+    int i = 0;
+    while (i < hold_n && hold_lba[i] < lba) i++;
+    if (i < hold_n && hold_lba[i] == lba) {
+        if (!lvl || hold_lvl[i] == lvl) return 1;
+        if (!commit_run()) return 0;                      // its order changes: earlier ones first
+        i = 0;
+    }
+    if (!lvl) lvl = 1;
+    if (hold_n == HOLD_MAX) {
+        if (!commit_run()) return 0;
+        i = 0;
+    }
+    while (i < hold_n && hold_lba[i] < lba) i++;
+    for (int k = hold_n; k > i; k--) {
+        hold_lba[k] = hold_lba[k - 1]; hold_data[k] = hold_data[k - 1]; hold_lvl[k] = hold_lvl[k - 1];
+    }
+    hold_lba[i] = lba; hold_data[i] = sec; hold_lvl[i] = (uint8_t)lvl;
+    hold_n++;
+    commit_mark();
+    return 1;
+}
+
+// A sector that could not be held (the sector cache is full): written now,
+// and made safe before anything that comes after it
+PX_COLD static int hold_sync(uint64_t lba, const uint8_t* sec) {
+    return ahci_write(lba, 1, (const uint16_t*)sec) && ahci_flush();
+}
+
+// The clusters of a chain that a directory entry stops pointing at go back
+// to the FAT at the next commit, after the entry's change is on the disk.
+// Lookups by cluster forget it now.
+PX_SIDE static void free_later(uint32_t c) {
+    uint32_t first = c, guard = 0;
+    while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard++ < fat32_clusters) {
+        mark_stale(c);
+        c = fat32_next_cluster(c);
+    }
+    fcache_forget_cluster(first);
+    if (pfree_n == PFREE_MAX) commit_run();
+    pfree[pfree_n++] = first;
+    commit_mark();
+}
+
+static uint32_t name_hash(const fat_name_t* nm, uint32_t dir);
+static uint32_t short_key(const uint8_t* s11, uint32_t dir) {
+    uint32_t h = 0x811C9DC5u ^ (dir * 0x85EBCA6Bu) ^ 0x5BD1E995u;
+    for (int i = 0; i < 11; i++) h = (h ^ s11[i]) * 16777619u;
+    return h;
+}
+
+PX_SIDE static void gone_note(const fat_name_t* nm, const uint8_t* s11, uint32_t dir) {
+    if (gone_n + 2 > GONE_MAX) commit_run();
+    gone_key[gone_n++] = name_hash(nm, dir);
+    gone_key[gone_n++] = short_key(s11, dir);
+}
+
+// Before a new entry: commit first when its name was dropped just now
+PX_COLD static int gone_check(const fat_name_t* nm, const uint8_t* s11, uint32_t dir) {
+    uint32_t a = name_hash(nm, dir), b = short_key(s11, dir);
+    for (int i = 0; i < gone_n; i++)
+        if (gone_key[i] == a || gone_key[i] == b) return commit_run();
+    return 1;
+}
+
+// After a write call: commit now when the first change has waited too long
+PX_COLD static int commit_late(void) {
+    if (!tsc_per_ms || fs_rdtsc() - commit_first < COMMIT_LATE_MS * tsc_per_ms) return 1;
+    return commit_run();
+}
+
+// Core 0's idle loop: commit once saves have paused. 1 if it ran.
+PX_COLD int fat32_idle_commit(void) {
+    if (!tsc_per_ms || fs_rdtsc() - commit_last < COMMIT_QUIET_MS * tsc_per_ms) return 0;
+    if (__atomic_load_n(&fs_lock_state, __ATOMIC_RELAXED) != FS_FREE) return 0;
+    uint64_t fl = irq_save();
+    int z = FS_FREE;
+    if (!__atomic_compare_exchange_n(&fs_lock_state, &z, FS_SPIN, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        irq_restore(fl);
+        return 0;
+    }
+    fs_spin_flags = fl;
+    if (fat32_commit_due) commit_run();
+    fs_unlock(FS_SPIN);
+    return 1;
+}
+
+// `sync`, power-off and restart: everything on the disk now
+PX_COLD int fat32_sync(void) {
+    if (!fat32_ready) return 1;
+    int how = fs_lock();
+    if (!how) return 0;
+    int ok = commit_run();
+    fs_unlock(how);
+    return ok;
+}
+
 // Write len bytes of data into the chain at first, the old way: the bytes
 // are copied into up to AHCI_MAX_PRD staging pages, and each run of
 // neighbouring sectors goes to the disk as one command. page is the
@@ -1008,6 +1215,9 @@ static int search_cb(uint32_t slot, const fat32_dirent_t* e, void* ctx) {
     }
     if (c0 == 0xE5) {
         s->m.active = 0;
+        // a free run stays in one sector when the entry fits in one (Order
+        // Hop: one sector write is all of the entry or none of it)
+        if (!(slot & 15) && s->need <= 16) s->cur_len = 0;
         if (!s->cur_len++) s->cur_start = slot;
         if (s->need && !s->run_found && s->cur_len >= s->need) {
             s->run_found = 1;
@@ -1470,32 +1680,54 @@ static uint8_t* slot_sector(uint32_t dir, uint32_t k, uint64_t* lba, uint8_t* sc
     return sec_ref(*lba, scratch);
 }
 
-// count entries at slots start.. of dir (ents NULL: mark them deleted),
-// each sector written once, in order: a long name's 8.3 entry goes last
+// count entries at slots start.. of dir (ents NULL: mark them deleted).
+// Each sector is held (Order Hop) at level lvl, the sector at one_lba at
+// one_lvl. Between sectors of one call the order is free: a long name's
+// parts without their 8.3 entry are only orphans (and, deleted first, a
+// short-named file).
 static int slots_put(uint32_t dir, uint32_t start, uint32_t count, const uint8_t (*ents)[32],
-                     uint8_t* scratch) {
+                     uint8_t* scratch, int lvl, uint64_t one_lba, int one_lvl) {
     uint32_t k = 0;
     while (k < count) {
         uint64_t lba;
         uint8_t* sec = slot_sector(dir, start + k, &lba, scratch);
         if (!sec) return 0;
+        int h = hold(lba, sec, lba == one_lba ? one_lvl : lvl, scratch);
+        if (!h) return 0;
         for (uint32_t i = (start + k) % 16; i < 16 && k < count; i++, k++) {
             if (ents) memcpy(sec + i * 32, ents[k], 32);
             else sec[i * 32] = 0xE5;
         }
-        if (!ahci_write(lba, 1, (const uint16_t*)sec)) return 0;
+        if (h == 2 && !hold_sync(lba, sec)) return 0;
     }
     return 1;
 }
 
-// Zero the sectors of a cluster on the disk
-static int zero_cluster(uint32_t c, uint8_t* scratch) {
+// A sector of a new cluster out without waiting when it lives in the sector
+// cache (its memory stays as it is), else now
+static int sec_out(uint64_t lba, const uint8_t* d, const uint8_t* scratch) {
+    if (d == scratch) return ahci_write(lba, 1, (const uint16_t*)d);
+    uint64_t ph = (uint64_t)d - HHDM_OFFSET;
+    uint32_t b = 512;
+    return ahci_write_async(lba, 1, &ph, &b, 1);
+}
+
+static void dot_entry(fat32_dirent_t* d, const char* name, uint32_t cluster, const fat32_dirent_t* t);
+
+// Zero the sectors of a new directory cluster on the disk, without waiting
+// (level 0: nothing points at it yet). With base, the first sector gets the
+// "." and ".." entries of a new folder whose parent is parent.
+static int zero_cluster(uint32_t c, uint8_t* scratch, const fat32_dirent_t* base, uint32_t parent) {
     uint64_t lba = cluster_to_lba(c);
     for (uint32_t s = 0; s < fat32_spc; s++) {
         uint8_t* d = sec_ref(lba + s, scratch);
         if (!d) return 0;
         memset(d, 0, 512);
-        if (!ahci_write(lba + s, 1, (const uint16_t*)d)) return 0;
+        if (base && !s) {
+            dot_entry((fat32_dirent_t*)d, ".", c, base);
+            dot_entry((fat32_dirent_t*)d + 1, "..", parent, base);
+        }
+        if (!sec_out(lba + s, d, scratch)) return 0;
     }
     return 1;
 }
@@ -1505,9 +1737,12 @@ static int dir_extend(uint32_t last, uint32_t n, uint8_t* scratch) {
     uint32_t c = alloc_chain(n, scratch);
     if (!c) return 0;
     for (uint32_t x = c, i = 0; i < n; i++) {
-        if (!zero_cluster(x, scratch)) return 0;
+        if (!zero_cluster(x, scratch, NULL, 0)) return 0;
         x = fat_get_w(x, scratch);
     }
+    // Order Hop: the zeroed clusters and their FAT entries are safe on the
+    // disk before the folder's chain points at them
+    if (!fat_flush(scratch, 1) || !ahci_write_drain() || !ahci_flush()) return 0;
     return fat_set(last, c, scratch);
 }
 
@@ -1546,7 +1781,7 @@ static int pick_short(const fnode_t* f, uint8_t out[11]) {
 // f's directory, in the free run the search found, growing the directory
 // when the run is short. FAT changes go out first. FSE_*.
 static int add_entry(fwork_t* w, fnode_t* f, const fat32_dirent_t* base, uint32_t last,
-                     uint32_t total, uint8_t* page, uint8_t* scratch) {
+                     uint32_t total, uint8_t* page, uint8_t* scratch, int lvl, uint64_t one_lba) {
     (void)total;
     uint8_t sh[11];
     if (!pick_short(f, sh)) return FSE_EXISTS;
@@ -1557,14 +1792,32 @@ static int add_entry(fwork_t* w, fnode_t* f, const fat32_dirent_t* base, uint32_
     memcpy(w->ents[L], sh, 11);
     w->ents[L][12] = f->nm.needs_lfn ? 0 : f->nm.ntcase;
     uint32_t n = (uint32_t)L + 1;
-    uint32_t start = f->s.run_start, have = f->s.run_len;
+    uint32_t start = f->s.run_start, have = f->s.run_len, pad = 0;
+    if (n <= 16 && start / 16 != (start + n - 1) / 16) {
+        // the run at the directory's end crosses a sector: start at the next
+        // one, the free slots before it turned into deleted ones (else the
+        // end marker would hide the new entry)
+        uint32_t b = (start | 15) + 1;
+        have = have > b - start ? have - (b - start) : 0;
+        pad = b - start;
+        start = b;
+    }
     if (start + n > DIR_MAX_SLOTS) return FSE_SPACE;
     if (have < n) {
         uint32_t per = dir_per_cluster();
         if (!dir_extend(last, (n - have + per - 1) / per, scratch)) return FSE_SPACE;
     }
     if (!fat_flush(page, 7)) return FSE_IO;
-    return slots_put(f->dir, start, n, (const uint8_t (*)[32])w->ents, scratch) ? FSE_OK : FSE_IO;
+    if (__builtin_expect(gone_n, 0) && !gone_check(&f->nm, sh, f->dir)) return FSE_IO;
+    const uint8_t (*e)[32] = (const uint8_t (*)[32])w->ents;
+    if (__builtin_expect(pad, 0) && !slots_put(f->dir, start - pad, pad, NULL, scratch, 0, 0, 1)) return FSE_IO;
+    if (__builtin_expect(n > 16, 0)) {
+        // too long for one sector: the long name first, on the disk, then
+        // its 8.3 entry (lost on the way, the parts are only orphans)
+        if (!slots_put(f->dir, start, n - 1, e, scratch, lvl, one_lba, 1) || !commit_run()) return FSE_IO;
+        return slots_put(f->dir, start + n - 1, 1, e + n - 1, scratch, lvl, one_lba, 1) ? FSE_OK : FSE_IO;
+    }
+    return slots_put(f->dir, start, n, e, scratch, lvl, one_lba, 1) ? FSE_OK : FSE_IO;
 }
 
 // Shared start of the writing calls: a page (7 sectors, then scratch), the
@@ -1592,6 +1845,7 @@ static int wend(wctx_t* c, int rc) {
     // Everything sent without waiting is on the disk before the lock goes
     // and before the caller's memory may change
     if (!ahci_write_drain() && rc == FSE_OK) rc = FSE_IO;
+    if (__builtin_expect(fat32_commit_due, 0)) commit_late();
     end_write(c->how);
     pmm_free_page(c->pg);
     kfree(c->w);
@@ -1649,12 +1903,14 @@ int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32
         uint64_t lba;
         uint8_t* sec = slot_sector(f->dir, f->s.slot, &lba, c.scratch);
         if (!sec) goto out;
+        int h = hold(lba, sec, 1, c.scratch);
+        if (!h) goto out;
         fat32_dirent_t* d = &((fat32_dirent_t*)sec)[f->s.slot % 16];
         d->attr = attr;
         set_cluster(d, first);
         d->file_size = len;
         stamp(d, 0);
-        if (!ahci_write(lba, 1, (const uint16_t*)sec)) goto out;
+        if (h == 2 && !hold_sync(lba, sec)) goto out;
     } else {
         fat32_dirent_t base;
         memset(&base, 0, sizeof base);
@@ -1662,14 +1918,14 @@ int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32
         set_cluster(&base, first);
         base.file_size = len;
         stamp(&base, 1);
-        rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch);
+        rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch, 1, 0);
         if (rc != FSE_OK) {
             if (first) free_chain(first, c.scratch);
             goto out;
         }
     }
 
-    if (old_cluster) free_chain(old_cluster, c.scratch);
+    if (old_cluster) free_later(old_cluster);
     // Keep the new contents in the file cache: reading back what was just
     // saved then needs no disk (as with any system's page cache)
     if (first) fcache_put_written(first, len, fat32_cluster_gen(first), data);
@@ -1683,8 +1939,16 @@ out:
 }
 
 // Remove f's entries (its long name too) from its directory
-static int drop_entry(const fnode_t* f, uint8_t* scratch) {
-    return slots_put(f->dir, f->s.first_slot, f->s.slot - f->s.first_slot + 1, NULL, scratch);
+static int drop_entry(const fnode_t* f, uint8_t* scratch, int lvl, uint64_t one_lba) {
+    uint32_t a = f->s.first_slot, b = f->s.slot;
+    gone_note(&f->nm, f->s.ent.name, f->dir);
+    if (__builtin_expect(a / 16 != b / 16, 0)) {
+        // over two sectors (a very long name, or made elsewhere): the 8.3
+        // entry goes first, on the disk, then the long name's parts
+        if (!slots_put(f->dir, b, 1, NULL, scratch, lvl, one_lba, 1) || !commit_run()) return 0;
+        return slots_put(f->dir, a, b - a, NULL, scratch, 1, 0, 1);
+    }
+    return slots_put(f->dir, a, b - a + 1, NULL, scratch, lvl, one_lba, 1);
 }
 
 int fat32_delete(const char* path, uint32_t flags) {
@@ -1699,9 +1963,9 @@ int fat32_delete(const char* path, uint32_t flags) {
     if (!f->s.found) { rc = FSE_NOENT; goto out; }
     if (entry_locked(&f->s.ent, flags)) { rc = FSE_PERM; goto out; }
     rc = FSE_IO;
-    if (!drop_entry(f, c.scratch)) goto out;
+    if (!drop_entry(f, c.scratch, 1, 0)) goto out;
     uint32_t cl = ent_cluster(&f->s.ent);
-    if (cl) free_chain(cl, c.scratch);
+    if (cl) free_later(cl);
     rc = FSE_OK;
 out:
     return wend(&c, rc);
@@ -1721,10 +1985,12 @@ int fat32_set_attr(const char* path, uint8_t set, uint8_t clear) {
     uint64_t lba;
     uint8_t* sec = slot_sector(f->dir, f->s.slot, &lba, c.scratch);
     if (!sec) goto out;
+    int h = hold(lba, sec, 1, c.scratch);
+    if (!h) goto out;
     fat32_dirent_t* d = &((fat32_dirent_t*)sec)[f->s.slot % 16];
     uint8_t keep = FAT_ATTR_RO | FAT_ATTR_HIDDEN | FAT_ATTR_SYS | FAT_ATTR_ARCHIVE;
     d->attr = (uint8_t)((d->attr & ~(clear & keep)) | (set & keep));
-    if (ahci_write(lba, 1, (const uint16_t*)sec)) rc = FSE_OK;
+    if (h == 1 || hold_sync(lba, sec)) rc = FSE_OK;
 out:
     return wend(&c, rc);
 }
@@ -1759,13 +2025,13 @@ int fat32_mkdir(const char* path, uint32_t flags) {
     base.attr = 0x10;
     set_cluster(&base, nc);
     stamp(&base, 1);
-    if (!zero_cluster(nc, c.scratch)) { free_chain(nc, c.scratch); goto out; }
-    uint8_t* sec = sec_ref(cluster_to_lba(nc), c.scratch);
-    if (!sec) { free_chain(nc, c.scratch); goto out; }
-    dot_entry((fat32_dirent_t*)sec, ".", nc, &base);
-    dot_entry((fat32_dirent_t*)sec + 1, "..", f->dir == fat32_root_cluster ? 0 : f->dir, &base);
-    if (!ahci_write(cluster_to_lba(nc), 1, (const uint16_t*)sec)) { free_chain(nc, c.scratch); goto out; }
-    rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch);
+    // The new folder's cluster goes out without waiting (level 0); its entry
+    // in the parent is held (Order Hop)
+    if (!zero_cluster(nc, c.scratch, &base, f->dir == fat32_root_cluster ? 0 : f->dir)) {
+        free_chain(nc, c.scratch);
+        goto out;
+    }
+    rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch, 1, 0);
     if (rc != FSE_OK) free_chain(nc, c.scratch);
 out:
     return wend(&c, rc);
@@ -1807,8 +2073,8 @@ int fat32_rmdir(const char* path, uint32_t flags) {
     int empty = 0;
     if (dc && !dir_empty(dc, c.scratch, &empty)) goto out;
     if (dc && !empty) { rc = FSE_NOTEMPTY; goto out; }
-    if (!drop_entry(f, c.scratch)) goto out;
-    if (dc) free_chain(dc, c.scratch);
+    if (!drop_entry(f, c.scratch, 1, 0)) goto out;
+    if (dc) free_later(dc);
     rc = FSE_OK;
 out:
     return wend(&c, rc);
@@ -1818,7 +2084,10 @@ out:
 // directory, a file by a file) by pointing its own entry at the moved
 // contents, so the target name never goes missing. The new entry goes on
 // the disk before the old one is taken away.
-int fat32_rename(const char* from, const char* to, uint32_t flags) {
+// Order Hop made renames longer; they are rare, so the code sits beside the
+// cold code and a filler keeps its old place (the path code after it stays put)
+PX_PAD(fat32_rename_pad, 1344)
+PX_SIDE int fat32_rename(const char* from, const char* to, uint32_t flags) {
     wctx_t c;
     int rc = wbegin(&c);
     if (rc != FSE_OK) return rc;
@@ -1854,38 +2123,77 @@ int fat32_rename(const char* from, const char* to, uint32_t flags) {
             if (!dir_empty(replaced, c.scratch, &empty)) goto out;
             if (!empty) { rc = FSE_NOTEMPTY; goto out; }
         }
-        uint64_t lba;
-        uint8_t* sec = slot_sector(b->dir, b->s.slot, &lba, c.scratch);
-        if (!sec) goto out;
-        fat32_dirent_t* d = &((fat32_dirent_t*)sec)[b->s.slot % 16];
-        const fat32_dirent_t* s = &a->s.ent;
-        d->attr = s->attr;
-        d->crt_time_tenth = s->crt_time_tenth;
-        d->crt_time = s->crt_time; d->crt_date = s->crt_date;
-        d->wrt_time = s->wrt_time; d->wrt_date = s->wrt_date;
-        d->lst_acc_date = s->lst_acc_date;
-        d->fst_clus_hi = s->fst_clus_hi; d->fst_clus_lo = s->fst_clus_lo;
-        d->file_size = s->file_size;
-        if (!ahci_write(lba, 1, (const uint16_t*)sec)) goto out;
-    } else {
-        rc = add_entry(c.w, b, &a->s.ent, last, total, c.page, c.scratch);
-        if (rc != FSE_OK) goto out;
-        rc = FSE_IO;
     }
-    if (!drop_entry(a, c.scratch)) goto out;
+    // Order Hop: the old entry leaves the disk first (level 1), a moved
+    // folder's ".." changes next (2), the new entry comes last (3); a cut in
+    // between leaves the old name, or nothing (lost clusters), never both.
+    // An entry in the old one's very sector goes with it in one write.
+    if (hold_n && !commit_run()) goto out;
+    uint64_t a8;
+    if (!slot_sector(a->dir, a->s.slot, &a8, c.scratch)) goto out;
+    uint32_t na = a->s.slot - a->s.first_slot + 1;
+    uint8_t (*olds)[32] = (uint8_t (*)[32])c.page;         // the page is free here: 7 sectors
+    if (na * 32 > 7 * 512) goto out;
+    for (uint32_t k = 0; k < na; k++) {
+        uint64_t l;
+        uint8_t* sec = slot_sector(a->dir, a->s.first_slot + k, &l, c.scratch);
+        if (!sec) goto out;
+        memcpy(olds[k], sec + ((a->s.first_slot + k) % 16) * 32, 32);
+    }
+    if (!drop_entry(a, c.scratch, 0, a8)) goto out;
+    uint32_t dd_old = 0, dc = 0;
+    uint64_t dd_lba = 0;
+    uint8_t* dd_sec = NULL;
     if (a_dir && a->dir != b->dir) {     // its ".." now names the new parent
-        uint32_t dc = ent_cluster(&a->s.ent);
-        uint64_t lba;
-        uint8_t* sec = dc ? slot_sector(dc, 1, &lba, c.scratch) : NULL;
-        if (sec) {
-            fat32_dirent_t* dd = (fat32_dirent_t*)sec + 1;
+        dc = ent_cluster(&a->s.ent);
+        dd_sec = dc ? slot_sector(dc, 1, &dd_lba, c.scratch) : NULL;
+        if (dd_sec) {
+            fat32_dirent_t* dd = (fat32_dirent_t*)dd_sec + 1;
             if (dd->name[0] == '.' && dd->name[1] == '.') {
+                int h = hold(dd_lba, dd_sec, 2, c.scratch);
+                if (!h) goto out;
+                dd_old = ent_cluster(dd);
                 set_cluster(dd, b->dir == fat32_root_cluster ? 0 : b->dir);
-                if (!ahci_write(lba, 1, (const uint16_t*)sec)) goto out;
+                if (h == 2 && !hold_sync(dd_lba, dd_sec)) goto out;
+            } else {
+                dd_sec = NULL;
             }
         }
     }
-    if (replaced) free_chain(replaced, c.scratch);
+    if (b->s.found && !same) {
+        uint64_t lba;
+        uint8_t* sec = slot_sector(b->dir, b->s.slot, &lba, c.scratch);
+        int h = sec ? hold(lba, sec, lba == a8 ? 1 : 3, c.scratch) : 0;
+        if (h) {
+            fat32_dirent_t* d = &((fat32_dirent_t*)sec)[b->s.slot % 16];
+            const fat32_dirent_t* s = &a->s.ent;
+            d->attr = s->attr;
+            d->crt_time_tenth = s->crt_time_tenth;
+            d->crt_time = s->crt_time; d->crt_date = s->crt_date;
+            d->wrt_time = s->wrt_time; d->wrt_date = s->wrt_date;
+            d->lst_acc_date = s->lst_acc_date;
+            d->fst_clus_hi = s->fst_clus_hi; d->fst_clus_lo = s->fst_clus_lo;
+            d->file_size = s->file_size;
+            if (h == 2 && !hold_sync(lba, sec)) h = 0;
+        }
+        rc = h ? FSE_OK : FSE_IO;
+    } else {
+        rc = add_entry(c.w, b, &a->s.ent, last, total, c.page, c.scratch, 3, a8);
+    }
+    if (rc != FSE_OK) {                  // put the old name back as it was
+        if (dd_sec) {
+            uint64_t l;
+            uint8_t* sec = slot_sector(dc, 1, &l, c.scratch);
+            if (sec) {
+                int h = hold(l, sec, 2, c.scratch);
+                set_cluster((fat32_dirent_t*)sec + 1, dd_old);
+                if (h == 2) hold_sync(l, sec);
+            }
+        }
+        slots_put(a->dir, a->s.first_slot, na, (const uint8_t (*)[32])olds, c.scratch, 0, a8, 1);
+        goto out;
+    }
+    if (replaced) free_later(replaced);
     rc = FSE_OK;
 out:
     return wend(&c, rc);

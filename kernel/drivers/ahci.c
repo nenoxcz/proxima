@@ -5,6 +5,7 @@
 #include "mm.h"
 #include "pci.h"
 #include "ahci.h"
+#include "px_cold.h"
 #include "spinlock.h"
 #include "smp.h"
 #include "sched.h"
@@ -514,6 +515,51 @@ int ahci_write_async(uint64_t lba, uint32_t count, const uint64_t* phys,
     return 1;
 }
 
+// Order Hop: everything the drive has finished so far is made safe from a
+// power cut (FLUSH CACHE). A drive that keeps finished writes in a cache may
+// otherwise lose any of them, in any order, when the power goes, so this is
+// the barrier between writes that must reach the platter in order. A drive
+// with its write cache off needs none (a finished write is already safe).
+// A flush is not a queued command, so it may only start once nothing else
+// runs: it takes every command slot first (a slot goes back only once its
+// command has ended), so the paths that issue commands carry no extra test.
+PX_BSS int ahci_wcache;                  // the drive's write cache is on
+PX_BSS static uint8_t ahci_flush_cmd;    // FLUSH CACHE EXT, or FLUSH CACHE
+PX_BSS uint64_t ahci_flushes, ahci_flush_cycles;
+
+PX_COLD int ahci_flush(void) {
+    if (hba == NULL) return 0;
+    if (!ahci_wcache) return 1;
+    int ok = wb_mask ? ahci_write_drain() : 1;
+    uint32_t all = ahci_slots >= 32 ? 0xFFFFFFFFu : (1u << ahci_slots) - 1;
+    uint32_t got = 0;
+    while (got != all) {
+        uint32_t busy = __atomic_load_n(&slot_busy, __ATOMIC_RELAXED);
+        uint32_t free = ~busy & all;
+        if (free && __atomic_compare_exchange_n(&slot_busy, &busy, busy | free, 0,
+                                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            got |= free;
+            continue;
+        }
+        if (may_sleep_now()) sched_yield(); else __asm__ volatile("pause");
+    }
+    uint64_t t0 = __builtin_ia32_rdtsc();
+    if (ok) {
+        fill_slot(0, 0, 0, NULL, NULL, 0, 0, ahci_flush_cmd);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        hba->ports[0].ci = 1U;
+        while (running(1U)) {
+            if (port_failed(1)) { ok = 0; break; }
+            __asm__ volatile("pause");
+        }
+    }
+    ahci_flush_cycles += __builtin_ia32_rdtsc() - t0;
+    __atomic_fetch_and(&slot_busy, ~all, __ATOMIC_RELEASE);
+    ahci_flushes++;
+    __atomic_add_fetch(&ahci_cmds, 1, __ATOMIC_RELAXED);
+    return ok;
+}
+
 // Batched reads: a caller sends several reads, then waits for them all.
 // Each batch holds at most AHCI_BATCH_MAX slots; one that would hold more
 // first waits for the ones it has.
@@ -579,6 +625,16 @@ int ahci_rw_pieces(uint64_t lba, uint32_t count, const uint64_t* phys,
     return ok;
 }
 
+// Is the drive's write cache on (word 85 bit 5), and which flush does it
+// take (word 83 bit 13: FLUSH CACHE EXT)? A drive that did not answer
+// IDENTIFY is taken to have its cache on with the plain FLUSH CACHE.
+PX_COLD static void ahci_identify_cache(int ok, const uint16_t* id) {
+    ahci_wcache = ok ? (id[85] & (1U << 5)) != 0 : 1;
+    ahci_flush_cmd = ok && (id[83] & (1U << 13)) ? 0xEA : 0xE7;
+    write_serial(ahci_wcache ? PX_STR("[AHCI] Write cache on: ordered saves flush it\n")
+                             : PX_STR("[AHCI] Write cache off\n"));
+}
+
 // IDENTIFY DEVICE at start-up: does the drive queue commands (NCQ), and how
 // deep. Polled, before interrupts are on.
 static void ahci_identify(void) {
@@ -607,6 +663,7 @@ static void ahci_identify(void) {
         ahci_ncq = 1;
     }
     async_cap = ahci_slots >= 16 ? ahci_slots - 8 : ahci_slots / 2;
+    ahci_identify_cache(ok, id);
     write_serial(ahci_ncq ? "[AHCI] NCQ on, depth " : "[AHCI] No NCQ, slots ");
     write_serial_hex((uint64_t)ahci_slots);
     write_serial("\n");
