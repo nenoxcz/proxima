@@ -24,6 +24,8 @@ typedef struct {
     uint32_t wlen, wcap;
     char* wpath;        // where it goes (kmalloc'd, freed at close)
     uint8_t is_dir;     // a directory opened for its entries (offset: next slot)
+    uint8_t wsynced;    // fsync saved wbuf when it was wsync_len long (writes
+    uint32_t wsync_len; // only append, so close need not save it again)
 } file_t;
 
 // --- Permissions (Rabbit Gate) ---

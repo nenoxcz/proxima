@@ -386,7 +386,8 @@ PX_COLD static void df_order(void) {
     terminal_puts(PX_STR("Order: ")); terminal_putnum(fat32_commits);
     terminal_puts(PX_STR(" commits, ")); terminal_putnum(fat32_held_out);
     terminal_puts(PX_STR(" entry sectors, ")); terminal_putnum(ahci_flushes);
-    terminal_puts(PX_STR(" cache flushes")); terminal_puts(fat32_commit_due ? PX_STR(", some waiting\n") : PX_STR("\n"));
+    terminal_puts(PX_STR(" cache flushes, ")); terminal_putnum(fat32_closes_quick);
+    terminal_puts(PX_STR(" saves without waiting")); terminal_puts(fat32_commit_due ? PX_STR(", some waiting\n") : PX_STR("\n"));
 }
 
 PX_COLD static int c_sync(const char* a) {

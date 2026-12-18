@@ -28,7 +28,7 @@ enum : long {
 	PX_NCPU = 34,
 	PX_SEEK = 39, PX_CLOCK = 40, PX_FSTAT = 41, PX_CONSOLE_WRITE = 42,
 	PX_UNLINK = 15, PX_MKDIR = 43, PX_RMDIR = 44, PX_RENAME = 45, PX_STAT = 46,
-	PX_READDIR = 47, PX_CHDIR = 48, PX_GETCWD = 49,
+	PX_READDIR = 47, PX_CHDIR = 48, PX_GETCWD = 49, PX_FSYNC = 50,
 };
 constexpr int PX_VM_WRITE = 1, PX_VM_FIXED = 2;
 constexpr int FIRST_FILE = 3;   // mlibc fd of kernel file 0
@@ -221,6 +221,19 @@ int Sysdeps<Close>::operator()(int fd) {
 	long r = sc(PX_CLOSE, fd - FIRST_FILE);
 	return r < 0 ? (int)-r : 0;
 }
+
+// Saves so far are safe from a power cut (close itself does not wait for
+// the disk). A file still open for writing is saved first.
+int Sysdeps<Fsync>::operator()(int fd) {
+	if (fd < 0) return EBADF;
+	if (fd < FIRST_FILE) return 0;    // the terminal
+	long r = sc(PX_FSYNC, fd - FIRST_FILE);
+	return r < 0 ? (int)-r : 0;
+}
+
+int Sysdeps<Fdatasync>::operator()(int fd) { return Sysdeps<Fsync>{}(fd); }
+
+void Sysdeps<Sync>::operator()() { sc(PX_FSYNC, -1); }
 
 int Sysdeps<Read>::operator()(int fd, void *buf, size_t count, ssize_t *bytes_read) {
 	if (fd == 0) { *bytes_read = 0; return 0; }    // no keyboard input yet

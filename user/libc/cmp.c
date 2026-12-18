@@ -51,7 +51,7 @@ static void escape(void* p) { __asm__ volatile("" : : "g"(p) : "memory"); }
 #define TESTFILE "/mnt/CMPTEST.BIN"
 #define SMALLFILE "/mnt/CMPSMALL.BIN"
 static long px_unlink(const char* p) { return unlink(p); }
-static int to_disk(FILE* f) { fflush(f); return fsync(fileno(f)); }
+static int to_disk(FILE* f) { (void)f; return 0; }   // saved later, from the page cache
 static long my_getpid(void) { return syscall(SYS_getpid); }   // the real system call, never cached
 #else
 #define TESTFILE "CMPTEST.BIN"
@@ -62,7 +62,7 @@ static long px_unlink(const char* path) {
     __asm__ volatile("syscall" : "=a"(r) : "a"(15L), "D"(path) : "rcx", "r11", "memory");
     return r;
 }
-static int to_disk(FILE* f) { (void)f; return 0; }   // close writes the file to the disk
+static int to_disk(FILE* f) { (void)f; return 0; }   // close sends the file to the disk
 static long my_getpid(void) { return getpid(); }
 #endif
 
@@ -113,6 +113,11 @@ static int write_file(const char* name, unsigned seed, unsigned size) {
 }
 
 static int fails;
+
+// The fsync items (stage 40) live after main, so that the code of every
+// older item stays byte for byte as it was (under QEMU a loop that moves
+// by a few bytes can time 5% apart)
+static void sync_items(int pass);
 
 static void one_pass(int pass) {
     double t;
@@ -219,7 +224,7 @@ static void one_pass(int pass) {
 
     t = now_ns();
     if (!write_file(TESTFILE, 3 + pass, FILESZ)) fails++;
-    mb_s("file write 4 MB (to disk)", FILESZ, now_ns() - t);
+    mb_s("file write 4 MB (close)", FILESZ, now_ns() - t);
 
     for (int r = 0; r < 2; r++) {
         t = now_ns();
@@ -250,7 +255,7 @@ static void one_pass(int pass) {
         snprintf(nm, sizeof nm, "%sCMPF%02d.BIN", TESTFILE[0] == '/' ? "/mnt/" : "", i);
         if (!write_file(nm, i, 4096)) fails++;
     }
-    per_op("create+write 4 KB+close (to disk)", now_ns() - t, 20);
+    per_op("create+write 4 KB+close", now_ns() - t, 20);
     t = now_ns();
     for (int i = 0; i < 20; i++) {
         char nm[32];
@@ -262,6 +267,7 @@ static void one_pass(int pass) {
     n = 100; t = now_ns();
     for (long i = 0; i < n; i++) { struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL); }
     per_op("nanosleep 1 ms (actual)", now_ns() - t, n);
+    sync_items(pass);
 }
 
 int main(void) {
@@ -301,3 +307,46 @@ int main(void) {
 #endif
     return fails != 0;
 }
+
+// fsync before close: when it returns, the file is safe from a power cut
+// (Linux: the same with its page cache, what the old "(to disk)" lines did)
+__attribute__((noinline)) static int write_file_sync(const char* name, unsigned seed, unsigned size) {
+    for (unsigned i = 0; i < size / 4; i++) ((unsigned*)big)[i] = i * 2654435761u + seed;
+    FILE* f = fopen(name, "wb");
+    if (!f) return 0;
+    size_t n = fwrite(big, 1, size, f);
+    fflush(f);
+    int ok = fsync(fileno(f)) == 0;
+    ok &= fclose(f) == 0 && n == size;
+    return ok;
+}
+
+__attribute__((noinline)) static void sync_items(int pass) {
+    double t = now_ns();
+    if (!write_file_sync(TESTFILE, 3 + pass, FILESZ)) fails++;
+    mb_s("file write 4 MB + fsync", FILESZ, now_ns() - t);
+    t = now_ns();
+    for (int i = 0; i < 20; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "%sCMPS%02d.BIN", TESTFILE[0] == '/' ? "/mnt/" : "", i);
+        if (!write_file_sync(nm, i, 4096)) fails++;
+    }
+    per_op("create+write 4 KB+fsync", now_ns() - t, 20);
+    for (int i = 0; i < 20; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "%sCMPS%02d.BIN", TESTFILE[0] == '/' ? "/mnt/" : "", i);
+        if (px_unlink(nm) != 0) fails++;
+    }
+}
+
+#ifndef CMP_LINUX
+// Filler: the code above made this file 0x440 bytes longer, which moved the
+// C library behind it by an odd amount: with an unchanged kernel,
+// malloc+free 256 KB timed 6% slower under QEMU (the old binary on the new
+// kernel was level). With these the library's code and variables land
+// whole pages further on, at the same place within their pages as before.
+__attribute__((naked, used)) static void cmp_layout_pad(void) {
+    __asm__ volatile(".fill 0xb40, 1, 0xcc");
+}
+__attribute__((used)) static const char cmp_rodata_pad[0x60] = { 1 };
+#endif

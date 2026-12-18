@@ -53,7 +53,8 @@
 #define SYS_READDIR   47   // fd of a directory, buf, len: bytes of px_dirent_t records (0 at the end)
 #define SYS_CHDIR     48   // path
 #define SYS_GETCWD    49   // buf, len: length of the path (without NUL)
-#define SYS_COUNT     50
+#define SYS_FSYNC     50   // fd (-1: every file): saves so far are safe from a power cut
+#define SYS_COUNT     51
 
 // prot bits for SYS_VM_MAP and SYS_VM_PROTECT (memory is always readable)
 #define PX_VM_WRITE   0x1

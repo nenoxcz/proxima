@@ -250,6 +250,9 @@ static void give_slot(int s) {
     __atomic_fetch_and(&slot_busy, ~(1u << s), __ATOMIC_RELEASE);
 }
 
+// (interrupt mitigation, below wait_slots)
+PX_SIDE static void ie_first(void);
+
 static int ahci_irq(void) {
     if (!hba || !(hba->is & 1)) return 0;     // not port 0 (the line may be shared)
     HBA_port_t* port = &hba->ports[0];
@@ -268,7 +271,7 @@ static int ahci_irq(void) {
     if (port->is) { uint32_t now = port->is; port->is = now; is |= now; hba->is = 1; }
     __atomic_add_fetch(&ahci_irqs, 1, __ATOMIC_RELAXED);
     if (is & (1U << 30)) ahci_failed = 1;
-    ahci_irq_ok = 1;
+    if (__builtin_expect(!ahci_irq_ok, 0)) ie_first();
     uint32_t busy = port->ci | port->sact;
     int woke = 0;
     for (int s = 0; s < ahci_slots; s++) {
@@ -378,6 +381,48 @@ static int port_failed(int write) {
     return 1;
 }
 
+// Interrupts only while someone sleeps on the disk (like NAPI's interrupt
+// mitigation): writes nobody waits for, the file system's save and close
+// writes above all, end without an interrupt each, which used to land on
+// whatever ran next. A sleeper turns the end-of-command interrupts on before
+// its last look at the slots (a status bit already set raises one at once)
+// and the last sleeper out turns them off again; task file errors always
+// interrupt. Until the first interrupt shows that they work, all stay on.
+#define PORT_IE_DONE ((1U << 0) | (1U << 3) | (1U << 30))
+#define PORT_IE_IDLE (1U << 30)
+PX_BSS static int ie_sleepers;
+PX_SIDE static void ie_enter(void) {
+    if (__atomic_add_fetch(&ie_sleepers, 1, __ATOMIC_SEQ_CST) == 1)
+        hba->ports[0].ie = PORT_IE_DONE;
+}
+PX_SIDE static void ie_exit(void) {
+    if (__atomic_sub_fetch(&ie_sleepers, 1, __ATOMIC_SEQ_CST) == 0) {
+        hba->ports[0].ie = PORT_IE_IDLE;
+        // someone came in meanwhile and may have turned them on before we
+        // turned them off: on again
+        if (__atomic_load_n(&ie_sleepers, __ATOMIC_SEQ_CST)) hba->ports[0].ie = PORT_IE_DONE;
+    }
+}
+
+// The first interrupt shows they work: from then on, only sleepers want them
+PX_SIDE static void ie_first(void) {
+    ahci_irq_ok = 1;
+    if (!__atomic_load_n(&ie_sleepers, __ATOMIC_SEQ_CST)) {
+        hba->ports[0].ie = PORT_IE_IDLE;
+        if (__atomic_load_n(&ie_sleepers, __ATOMIC_SEQ_CST)) hba->ports[0].ie = PORT_IE_DONE;
+    }
+}
+
+// Sleep until a slot of left ends (or the cap), interrupts on meanwhile
+PX_SIDE static void sleep_on(uint32_t left) {
+    ie_enter();
+    if (running(left)) {
+        __atomic_add_fetch(&ahci_sleeps, 1, __ATOMIC_RELAXED);
+        sched_wait(DISK_WAIT_CAP_MS);
+    }
+    ie_exit();
+}
+
 // Wait until no slot of mask runs. me: the program may sleep meanwhile
 // (only when another program wants this core; alone, polling sees the end
 // sooner than a wake from the idle loop). The handler wakes us when any of
@@ -391,10 +436,7 @@ static int wait_slots(uint32_t mask, process_t* me, int write) {
             __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
             for (uint32_t m = left; m; m &= m - 1)
                 __atomic_store_n(&slot_waiter[__builtin_ctz(m)], me, __ATOMIC_SEQ_CST);
-            if (running(left)) {
-                __atomic_add_fetch(&ahci_sleeps, 1, __ATOMIC_RELAXED);
-                sched_wait(DISK_WAIT_CAP_MS);
-            }
+            sleep_on(left);
             for (uint32_t m = left; m; m &= m - 1) {
                 process_t* w = me;
                 __atomic_compare_exchange_n(&slot_waiter[__builtin_ctz(m)], &w, NULL, 0,
@@ -405,6 +447,9 @@ static int wait_slots(uint32_t mask, process_t* me, int write) {
         }
     }
 }
+
+// wait_slots's sleep moved to sleep_on (ahci_irq grew by 32); this keeps what follows in place
+PX_PAD(wait_slots_pad, 128)
 
 // Overlap Hop: writes that do not wait. The file system writer (one at a
 // time, under the fs lock) sends a file's data runs and both FAT copies
@@ -461,6 +506,16 @@ int ahci_write_drain(void) {
     wb_ok = 1;
     return ok;
 }
+
+// Nothing sent without waiting is in flight or has failed: a drain would
+// have nothing to do (small enough to be inlined where it is asked)
+int ahci_write_idle(void) {
+    return !__atomic_load_n(&wb_mask, __ATOMIC_ACQUIRE) && wb_ok;
+}
+
+// ahci_write_drain is now inlined where it is used; this keeps the code
+// after it where it was (kernel/layout.order)
+PX_PAD(ahci_write_drain_pad, 240)
 
 // A plain command: waits for its own end
 static int ahci_cmd(uint64_t lba, uint32_t count, const uint64_t* prd_phys,

@@ -513,20 +513,30 @@ static long fs_error(int rc) {
     }
 }
 
-// Close one descriptor; a file opened for writing goes to the disk now
-static long close_fd(process_t* p, int fd) {
+// A file opened for writing goes to the disk at close
+PX_SIDE static long close_save(process_t* p, file_t* f) {
+    long ret = 0;
+    uint32_t fl = (f->append ? FSW_APPEND : 0) | ((p->caps & CAP_ADMIN) ? FSW_ROOT : 0);
+    if (f->wsynced && f->wlen == f->wsync_len) {
+        kfree(f->wbuf);           // fsync already saved it as it is
+    } else {
+        // The buffer is the file system's now: it frees it once the
+        // writes from it have ended, so close need not wait for them
+        ret = fs_error(fat32_write_file(f->wpath, f->wbuf, f->wlen, fl | FSW_GIFT));
+        if (ret == -PX_EPERM) p->denied++;
+    }
+    f->wbuf = NULL;
+    kfree(f->wpath);
+    f->wpath = NULL;
+    f->writing = 0;
+    return ret;
+}
+
+// Close one descriptor
+__attribute__((noinline)) static long close_fd(process_t* p, int fd) {
     file_t* f = &p->fds[fd];
     long ret = 0;
-    if (f->writing) {
-        uint32_t fl = (f->append ? FSW_APPEND : 0) | ((p->caps & CAP_ADMIN) ? FSW_ROOT : 0);
-        ret = fs_error(fat32_write_file(f->wpath, f->wbuf, f->wlen, fl));
-        if (ret == -PX_EPERM) p->denied++;
-        kfree(f->wbuf);
-        f->wbuf = NULL;
-        kfree(f->wpath);
-        f->wpath = NULL;
-        f->writing = 0;
-    }
+    if (f->writing) ret = close_save(p, f);
     f->is_open = 0;
     kfree(f->data);
     f->data = NULL;
@@ -534,6 +544,10 @@ static long close_fd(process_t* p, int fd) {
     f->fc = NULL;
     return ret;
 }
+
+// close_fd's saving part moved to close_save; this keeps what follows
+// where it was (kernel/layout.order)
+PX_PAD(close_fd_pad, 192)
 
 void syscall_close_all(process_t* p) {
     for (int i = 0; i < MAX_FD; i++)
@@ -743,6 +757,33 @@ static void sys_getcwd(struct regs* r) {
     r->rax = n;
 }
 
+// fsync (fd) and sync (fd -1): saves so far are on the disk, safe from a
+// power cut. A file open for writing is saved first, as it is now (an
+// appended part then leaves the buffer: it is in the file).
+// (px_ name: its error jump table, .rodata.px_sys_fsync, goes to the cold
+// segment with it rather than moving every table after it in .rodata)
+PX_SIDE static void px_sys_fsync(struct regs* r) {
+    process_t* p = proc_group(current_process);
+    long fd = (long)r->rdi;
+    long ret = 0;
+    if (fd >= 0) {
+        if (fd >= MAX_FD || !p->fds[fd].is_open) { r->rax = (uint64_t)-PX_EBADF; return; }
+        file_t* f = &p->fds[fd];
+        if (f->writing && !(f->wsynced && f->wlen == f->wsync_len)) {
+            uint32_t fl = (f->append ? FSW_APPEND : 0) | ((p->caps & CAP_ADMIN) ? FSW_ROOT : 0);
+            ret = fs_error(fat32_write_file(f->wpath, f->wbuf, f->wlen, fl));
+            if (ret == -PX_EPERM) p->denied++;
+            if (!ret) {
+                if (f->append) f->wlen = 0;
+                f->wsynced = 1;
+                f->wsync_len = f->wlen;
+            }
+        }
+    }
+    if (!fat32_fsync() && !ret) ret = -PX_EIO;
+    r->rax = (uint64_t)ret;
+}
+
 static void sys_whoami(struct regs* r) {
     process_t* p = proc_group(current_process);
     r->rax = (uint64_t)p->uid | ((uint64_t)p->caps << 32);
@@ -937,6 +978,7 @@ static const syscall_fn syscall_table[SYS_COUNT] = {
     [SYS_READDIR]   = sys_readdir,
     [SYS_CHDIR]     = sys_chdir,
     [SYS_GETCWD]    = sys_getcwd,
+    [SYS_FSYNC]     = px_sys_fsync,
 };
 
 // One byte per call: the abilities it needs (Rabbit Gate, the low bits)

@@ -22,6 +22,7 @@ extern uint64_t ahci_writes, ahci_cmds;
 int ahci_write_async(uint64_t lba, uint32_t count, const uint64_t* phys,
                      const uint32_t* bytes, int n);
 int ahci_write_drain(void);
+int ahci_write_idle(void);
 // Order Hop: make every finished write safe from a power cut (FLUSH CACHE);
 // 1 at once when the drive has no write cache
 int ahci_flush(void);

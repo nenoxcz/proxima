@@ -487,6 +487,39 @@ static uint32_t fat_get_w(uint32_t c, uint8_t* scratch) {
     return ((uint32_t*)s)[(c * 4 % 512) / 4] & 0x0FFFFFFF;
 }
 
+// Close Hop: a save does not wait for its own data and FAT writes. The
+// memory they are sent from (the program's buffer, handed over at close,
+// and the call's work page) waits here until the writes have ended: the
+// next drain frees it (a commit drains before any directory sector goes
+// out, so the power-cut order of Order Hop stays as it was). A failed write
+// that nobody waited for is kept for fsync and sync.
+#define WPEND_MAX   64
+#define WPEND_BYTES (32u << 20)
+PX_BSS static void* wpend_pg[WPEND_MAX];
+PX_BSS static void* wpend_buf[WPEND_MAX];
+PX_BSS static int wpend_n;
+PX_BSS static uint64_t wpend_bytes;
+PX_BSS int fat32_wb_err;
+PX_BSS uint64_t fat32_closes_quick;   // for `df`
+
+PX_SIDE static void wpend_free(void) {
+    for (int i = 0; i < wpend_n; i++) {
+        pmm_free_page(wpend_pg[i]);
+        if (wpend_buf[i]) kfree(wpend_buf[i]);
+    }
+    wpend_n = 0;
+    wpend_bytes = 0;
+}
+
+// Every async write has ended (waiting for them): their memory goes back
+PX_SIDE static int wdrain(void) {
+    int ok = ahci_write_drain();
+    if (!ok) fat32_wb_err = 1;
+    if (wpend_n) wpend_free();
+    return ok;
+}
+
+
 // Write-back for the FAT. Linking a 64 KB file used to write its FAT
 // sector to both FAT copies once per entry it touched: 511 single-sector
 // commands for 128 sectors of data. Now a change only marks the sector
@@ -698,7 +731,7 @@ static uint32_t alloc_chain(uint32_t n, uint8_t* scratch) {
 static void free_chain(uint32_t c, uint8_t* scratch) {
     // A free must not reach the disk inside a FAT write still in flight,
     // ahead of the entry that stops pointing at the chain
-    ahci_write_drain();
+    wdrain();
     uint32_t guard = 0;
     uint32_t first = c;
     while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard < fat32_clusters) {
@@ -818,18 +851,18 @@ PX_COLD static int commit_run(void) {
         commit_page = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
     }
     int ok = fat_flush(commit_page, 8);
-    ok &= ahci_write_drain();
+    ok &= wdrain();
     if (hold_n || pfree_n) {
         ok = ok && ahci_flush();                         // level 0 is safe
         for (int lvl = 1; lvl <= 3 && ok; lvl++) {
             int any = 0;
             for (int i = 0; i < hold_n; i++) any |= hold_lvl[i] == lvl;
             if (!any) continue;
-            ok = held_out(lvl) && ahci_write_drain() && ahci_flush();
+            ok = held_out(lvl) && wdrain() && ahci_flush();
         }
         if (ok && pfree_n) {
             for (int i = 0; i < pfree_n; i++) free_chain(pfree[i], commit_page);
-            ok = fat_flush(commit_page, 8) && ahci_write_drain() && ahci_flush();
+            ok = fat_flush(commit_page, 8) && wdrain() && ahci_flush();
         }
         __atomic_add_fetch(&fat32_commits, 1, __ATOMIC_RELAXED);
     }
@@ -938,6 +971,20 @@ PX_COLD int fat32_sync(void) {
     int how = fs_lock();
     if (!how) return 0;
     int ok = commit_run();
+    fs_unlock(how);
+    return ok;
+}
+
+// fsync and fdatasync: every save so far is on the disk, safe from a power
+// cut (a commit: data and FAT, a cache flush, then the held directory
+// sectors in order, each followed by a flush). 0 when it fails or when a
+// write that nobody waited for failed since the last fsync.
+PX_COLD int fat32_fsync(void) {
+    if (!fat32_ready) return 1;
+    int how = fs_lock();
+    if (!how) return 0;
+    int ok = commit_run() && !fat32_wb_err;
+    fat32_wb_err = 0;
     fs_unlock(how);
     return ok;
 }
@@ -1066,16 +1113,19 @@ static int write_chain(uint32_t first, const uint8_t* data, uint32_t len, uint8_
 }
 
 // Returns how the lock was taken (for end_write), 0 when it can't be had
+// Once, at the first save (cold, so the save's start stays small)
+PX_COLD static void gen_map_make(void) {
+    uint8_t* m = (uint8_t*)kmalloc(fat32_clusters);
+    if (m) {
+        memset(m, 0, fat32_clusters);
+        __atomic_store_n(&gen_map, m, __ATOMIC_RELEASE);
+    }
+}
+
 static int begin_write(void) {
     int how = fs_lock();
     if (!how) return 0;
-    if (!gen_map) {
-        uint8_t* m = (uint8_t*)kmalloc(fat32_clusters);
-        if (m) {
-            memset(m, 0, fat32_clusters);
-            __atomic_store_n(&gen_map, m, __ATOMIC_RELEASE);
-        }
-    }
+    if (__builtin_expect(!gen_map, 0)) gen_map_make();
     __atomic_add_fetch(&fs_seq, 1, __ATOMIC_ACQ_REL);   // odd: changing
     return how;
 }
@@ -1742,7 +1792,7 @@ static int dir_extend(uint32_t last, uint32_t n, uint8_t* scratch) {
     }
     // Order Hop: the zeroed clusters and their FAT entries are safe on the
     // disk before the folder's chain points at them
-    if (!fat_flush(scratch, 1) || !ahci_write_drain() || !ahci_flush()) return 0;
+    if (!fat_flush(scratch, 1) || !wdrain() || !ahci_flush()) return 0;
     return fat_set(last, c, scratch);
 }
 
@@ -1822,7 +1872,13 @@ static int add_entry(fwork_t* w, fnode_t* f, const fat32_dirent_t* base, uint32_
 
 // Shared start of the writing calls: a page (7 sectors, then scratch), the
 // work area and the writer lock
-typedef struct { void* pg; uint8_t* page; uint8_t* scratch; fwork_t* w; int how; } wctx_t;
+// own: a kmalloc'd buffer the call sent data from, freed once its writes
+// end. waits: 1 when data went out from the caller's own memory (the call
+// then waits, because that memory may change once it returns).
+typedef struct {
+    void* pg; uint8_t* page; uint8_t* scratch; fwork_t* w; int how;
+    void* own; uint32_t own_len; int waits;
+} wctx_t;
 
 static int wbegin(wctx_t* c) {
     if (!fat32_ready) return FSE_IO;
@@ -1835,29 +1891,86 @@ static int wbegin(wctx_t* c) {
     }
     c->page = (uint8_t*)((uint64_t)c->pg + HHDM_OFFSET);
     c->scratch = c->page + 7 * 512;
+    c->own = NULL;
+    c->own_len = 0;
+    c->waits = 0;
     c->how = begin_write();
     if (!c->how) { pmm_free_page(c->pg); kfree(c->w); return FSE_BUSY; }
     return FSE_OK;
 }
 
+// Close Hop: the writes still run; their memory waits for a drain (the
+// commit within COMMIT_QUIET_MS of quiet, or a full list). Nothing is freed
+// or polled here: a call that comes right after saves (an unlink, say) does
+// not pay for their memory. 0 when the list is full.
+PX_SIDE static int wgift(wctx_t* c) {
+    if (wpend_n >= WPEND_MAX || wpend_bytes + c->own_len > WPEND_BYTES) return 0;
+    wpend_pg[wpend_n] = c->pg;
+    wpend_buf[wpend_n] = c->own;
+    wpend_n++;
+    wpend_bytes += c->own_len;
+    commit_mark();
+    fat32_closes_quick++;
+    return 1;
+}
+
 static int wend(wctx_t* c, int rc) {
     if (!fat_flush(c->page, 8) && rc == FSE_OK) rc = FSE_IO;
-    // Everything sent without waiting is on the disk before the lock goes
-    // and before the caller's memory may change
-    if (!ahci_write_drain() && rc == FSE_OK) rc = FSE_IO;
+    // Nothing in flight and nothing waiting (an unlink or rename after a
+    // commit): no call out of line at all. Otherwise the page joins the
+    // pending list, and the next commit frees it
+    int idle = !wpend_n && ahci_write_idle();
+    if (idle || rc != FSE_OK || c->waits || !wgift(c)) {
+        // Everything sent without waiting has ended before the lock goes
+        // and before the caller's memory may change
+        if (!idle && !wdrain() && rc == FSE_OK) rc = FSE_IO;
+        pmm_free_page(c->pg);
+        if (c->own) kfree(c->own);
+    }
     if (__builtin_expect(fat32_commit_due, 0)) commit_late();
     end_write(c->how);
-    pmm_free_page(c->pg);
     kfree(c->w);
     return rc;
 }
 
+// Close Hop's parts of a save sit beside the cold code, so the save keeps
+// the size and place it had (kernel/layout.order)
+PX_SIDE static int give_back(void* given, int rc) {
+    if (given) kfree(given);
+    return rc;
+}
+
+// The data's memory: handed over (freed when its writes end), or the
+// caller's (the call waits for its writes)
+PX_SIDE static void own_set(wctx_t* c, void* given, uint32_t len) {
+    c->own = given;
+    c->own_len = given ? len : 0;
+    c->waits = !given && len;
+}
+
+// Appending writes the old contents and the new bytes to new clusters, from
+// memory the save owns (freed when its writes end). NULL with *rc set if not.
+PX_SIDE static uint8_t* join_old(wctx_t* c, uint32_t old_cluster, uint32_t old_size,
+                                 const uint8_t* data, uint32_t len, void* given, int* rc) {
+    if ((uint64_t)old_size + len > FAT32_WRITE_MAX) { *rc = FSE_SPACE; return NULL; }
+    uint8_t* joined = (uint8_t*)kmalloc(old_size + len);
+    if (!joined) { *rc = FSE_SPACE; return NULL; }
+    if (fat32_read_file(old_cluster, old_size, joined) != old_size) { kfree(joined); return NULL; }
+    memcpy(joined + old_size, data, len);
+    if (given) kfree(given);
+    c->own = joined;
+    c->own_len = old_size + len;
+    c->waits = 0;
+    return joined;
+}
+
 int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
-    if (len > FAT32_WRITE_MAX) return FSE_SPACE;
+    void* given = (flags & FSW_GIFT) ? (void*)data : NULL;
+    if (len > FAT32_WRITE_MAX) return give_back(given, FSE_SPACE);
     wctx_t c;
     int rc = wbegin(&c);
-    if (rc != FSE_OK) return rc;
-    uint8_t* joined = NULL;
+    if (rc != FSE_OK) return give_back(given, rc);
+    own_set(&c, given, len);
     fnode_t* f = &c.w->a;
     dio_t io = { .scratch = c.scratch };
     uint32_t last = 0, total = 0;
@@ -1878,13 +1991,9 @@ int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32
         if (!(flags & FSW_ATTR_SET)) attr = d->attr | FAT_ATTR_ARCHIVE;
     }
 
-    // Appending writes the old contents and the new bytes to new clusters
     if ((flags & FSW_APPEND) && old_size) {
-        if ((uint64_t)old_size + len > FAT32_WRITE_MAX) { rc = FSE_SPACE; goto out; }
-        joined = (uint8_t*)kmalloc(old_size + len);
-        if (!joined) { rc = FSE_SPACE; goto out; }
-        if (fat32_read_file(old_cluster, old_size, joined) != old_size) goto out;
-        memcpy(joined + old_size, data, len);
+        const uint8_t* joined = join_old(&c, old_cluster, old_size, data, len, given, &rc);
+        if (!joined) goto out;
         data = joined;
         len += old_size;
     }
@@ -1933,10 +2042,16 @@ int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32
     __atomic_add_fetch(&fat32_bytes_written, len, __ATOMIC_RELAXED);
     rc = FSE_OK;
 out:
-    rc = wend(&c, rc);
-    if (joined) kfree(joined);
-    return rc;
+    return wend(&c, rc);
 }
+
+// Close Hop moved parts of these out (beside the cold code): fillers keep
+// the code after each where stage 39 had it (kernel/layout.order)
+PX_PAD(fat32_write_file_pad, 16)
+PX_PAD(wbegin_pad, 64)
+PX_PAD(wend_pad, 112)
+PX_PAD(add_entry_pad, 224)
+PX_PAD(free_chain_pad, 208)
 
 // Remove f's entries (its long name too) from its directory
 static int drop_entry(const fnode_t* f, uint8_t* scratch, int lvl, uint64_t one_lba) {

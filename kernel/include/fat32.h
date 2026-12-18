@@ -53,6 +53,7 @@ extern uint64_t fs_lock_sleeps, fs_lock_busy;   // for `locks`
 #define FSW_APPEND   0x02   // add to the end instead of replacing
 #define FSW_EXCL     0x04   // fail if the file is already there
 #define FSW_ATTR_SET 0x08   // attribute byte in bits 24-31
+#define FSW_GIFT     0x10   // data is kmalloc'd and now the file system's (freed when written)
 #define FAT32_WRITE_MAX (4u << 20)
 
 // Files only (0 for a directory or nothing)
@@ -91,7 +92,9 @@ void fat32_name_cache_stats(uint64_t* hits, uint64_t* misses);
 // Order Hop: changed directory sectors wait in memory and go out in order
 // (data and FAT, cache flush, entries, cache flush, freed space back)
 extern volatile int fat32_commit_due;
-extern uint64_t fat32_commits, fat32_held_out;
+extern uint64_t fat32_commits, fat32_held_out, fat32_closes_quick;
+extern int fat32_wb_err;
+int fat32_fsync(void);
 int fat32_idle_commit(void);   // core 0's idle loop, 1 if it ran
 int fat32_sync(void);          // everything on the disk now
 
