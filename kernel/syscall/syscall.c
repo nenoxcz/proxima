@@ -18,6 +18,7 @@
 #include "uvm.h"
 #include "rtc.h"
 #include "px_cold.h"
+#include "harden.h"
 
 
 // --- Rabbit Gate --------------------------------------------------------
@@ -162,6 +163,7 @@ int user_range_ok(uint64_t addr, uint64_t len, int write) {
     for (uint64_t va = addr & ~0xFFFULL; va < end; va += PAGE_SIZE) {
         if (!user_page_ok(pml4, va, write)) return 0;
     }
+    harden_stac();   // checked: the kernel may touch it until it returns to the program
     return 1;
 }
 
@@ -174,6 +176,7 @@ static long copy_user_string(char* dst, const char* src, long max) {
     uint64_t* pml4 = user_pml4();
     uint64_t checked_page = 1;   // not a page address
     long n = 0;
+    harden_stac();               // each page is checked below before it is read
     while (n < max - 1) {
         uint64_t va = a + (uint64_t)n;
         if (va >= USER_TOP) return -1;
@@ -252,7 +255,7 @@ static void sys_mem_map(struct regs* r) {
 }
 static void sys_vm_map(struct regs* r) {
     int prot = (r->rdx & PX_VM_WRITE ? UVM_WRITE : 0) | (r->rdx & PX_VM_FIXED ? UVM_FIXED : 0) |
-               (r->rdx & PX_VM_SMALL ? UVM_SMALL : 0);
+               (r->rdx & PX_VM_SMALL ? UVM_SMALL : 0) | (r->rdx & PX_VM_EXEC ? UVM_EXEC : 0);
     r->rax = (uint64_t)uvm_map(proc_group(current_process), r->rdi, r->rsi, prot);
 }
 static void sys_vm_unmap(struct regs* r) {
@@ -260,7 +263,8 @@ static void sys_vm_unmap(struct regs* r) {
 }
 static void sys_vm_protect(struct regs* r) {
     r->rax = (uint64_t)uvm_protect(proc_group(current_process), r->rdi, r->rsi,
-                                   r->rdx & PX_VM_WRITE ? UVM_WRITE : 0);
+                                   (r->rdx & PX_VM_WRITE ? UVM_WRITE : 0) |
+                                   (r->rdx & PX_VM_EXEC ? UVM_EXEC : 0));
 }
 
 // Thread pointer: mlibc keeps each thread's control block behind FS
@@ -844,7 +848,7 @@ PX_SIDE static void sys_map_file(struct regs* r) {
     uint64_t* pml4 = (uint64_t*)(p->cr3 + HHDM_OFFSET);
     for (uint32_t i = 0; i < f->fc->npages; i++)
         vmm_map_page(pml4, at + (uint64_t)i * PAGE_SIZE, f->fc->phys[i],
-                     PTE_PRESENT | PTE_USER | PTE_SHARED);
+                     PTE_PRESENT | PTE_USER | PTE_SHARED | pte_nx);
     fcache_hold(f->fc);              // the mapping outlives the open file
     p->maps[slot].fc = f->fc;
     p->maps[slot].at = at;
@@ -1159,6 +1163,9 @@ void syscall_init() {
     uint64_t star = ((uint64_t)0x0013 << 48) | ((uint64_t)0x0008 << 32);
     wrmsr(IA32_STAR, star);
     
-    wrmsr(IA32_FMASK, 0x200); // Mask IF (disable interrupts)
+    wrmsr(IA32_FMASK, 0x40200); // Mask IF (interrupts off) and AC (program memory closed)
     write_serial("[Syscall] MSRs initialized.\n");
 }
+
+PX_PAD(user_range_ok_pad, 16)
+PX_PAD(sys_thread_create_pad, 16)

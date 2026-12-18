@@ -30,7 +30,7 @@ enum : long {
 	PX_UNLINK = 15, PX_MKDIR = 43, PX_RMDIR = 44, PX_RENAME = 45, PX_STAT = 46,
 	PX_READDIR = 47, PX_CHDIR = 48, PX_GETCWD = 49, PX_FSYNC = 50,
 };
-constexpr int PX_VM_WRITE = 1, PX_VM_FIXED = 2;
+constexpr int PX_VM_WRITE = 1, PX_VM_FIXED = 2, PX_VM_EXEC = 8;
 constexpr int FIRST_FILE = 3;   // mlibc fd of kernel file 0
 
 struct px_stat { unsigned long size; unsigned int kind, attr; };
@@ -54,7 +54,11 @@ struct px_dirent {
 	char name[];
 };
 
-inline int vm_prot(int prot) { return (prot & PROT_WRITE) ? PX_VM_WRITE : 0; }
+// Memory is always readable; write and run are never granted together (W^X:
+// the kernel refuses PROT_WRITE|PROT_EXEC)
+inline int vm_prot(int prot) {
+	return ((prot & PROT_WRITE) ? PX_VM_WRITE : 0) | ((prot & PROT_EXEC) ? PX_VM_EXEC : 0);
+}
 
 void fill_stat(struct stat *st, unsigned long size, bool terminal, unsigned kind = 1, unsigned attr = 0) {
 	memset(st, 0, sizeof(*st));

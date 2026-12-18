@@ -5,13 +5,14 @@
 #include "fb.h"
 #include "mm.h"
 #include "cpu.h"
+#include "harden.h"
 
 // --- Virtual Memory Manager (VMM) ---
 
 
 uint64_t* vmm_get_next_level(uint64_t* table, uint64_t index, int allocate) {
     if (table[index] & PTE_PRESENT) {
-        uint64_t phys = table[index] & ~0xFFFULL;
+        uint64_t phys = table[index] & ~0xFFFULL;   // table entries never carry NX (leaves do)
         return (uint64_t*)(phys + phys_mem_offset);
     }
     if (!allocate) return NULL;
@@ -74,29 +75,14 @@ void vmm_init() {
     kernel_pml4 = (uint64_t*)((uint64_t)pml4_page + phys_mem_offset);
     for (int i = 0; i < 512; i++) kernel_pml4[i] = 0;
     
-    // 2. Map Higher-Half Direct Map (HHDM): all of physical memory, at least
-    // 4 GB (devices sit just under 4 GB). 1 GB pages when the CPU has them:
-    // 4 page table entries cover 4 GB, and a TLB miss walks one level less.
+    // 2.-3. The direct map (HHDM) of all physical memory, at least 4 GB
+    // (devices sit just under 4 GB), and the kernel window, each page with
+    // only the rights it needs (Guard Hop, arch/harden.c)
     uint64_t top = (uint64_t)pmm_total_page_count() * 4096;
     if (top < 0x100000000ULL) top = 0x100000000ULL;
-    if (cpu_has(CPUF_PAGE1G)) {
-        top = (top + 0x3FFFFFFFULL) & ~0x3FFFFFFFULL;
-        for (uint64_t addr = 0; addr < top; addr += 0x40000000ULL) {
-            uint64_t v = HHDM_OFFSET + addr;
-            uint64_t* pdpt = vmm_get_next_level(kernel_pml4, (v >> 39) & 0x1FF, 1);
-            pdpt[(v >> 30) & 0x1FF] = addr | PTE_PRESENT | PTE_WRITE | PTE_HUGE;
-        }
-    } else {
-        top = (top + 0x1FFFFFULL) & ~0x1FFFFFULL;
-        for (uint64_t addr = 0; addr < top; addr += 0x200000) {
-            vmm_map_page(kernel_pml4, HHDM_OFFSET + addr, addr, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
-        }
-    }
-    
-    // 3. Map kernel text & data (and bootloader-allocated stack)
-    for (uint64_t addr = 0; addr < 0x80000000ULL; addr += 0x200000) {
-        vmm_map_page(kernel_pml4, 0xffffffff80000000ULL + addr, addr, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
-    }
+    top = (top + 0x1FFFFFULL) & ~0x1FFFFFULL;
+    harden_map_kernel(kernel_pml4, top);
+    if (cpu_has(CPUF_PAGE1G)) top = (top + 0x3FFFFFFFULL) & ~0x3FFFFFFFULL;
     
     // 4. Map the GOP framebuffer base
     uint64_t fb_hhdm = 0;
@@ -112,7 +98,7 @@ void vmm_init() {
         }
         uint64_t fb_size = fb->pitch * fb->height;
         for (uint64_t offset = 0; offset < fb_size; offset += 0x200000) {
-            vmm_map_page(kernel_pml4, fb_virt + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+            vmm_map_page(kernel_pml4, fb_virt + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE | pte_nx);
         }
         // Also map it in the higher half. Process page tables only share the
         // kernel half (PML4 entries 256-511), so drawing from a timer or
@@ -121,7 +107,7 @@ void vmm_init() {
         // inside a 1 GB page would treat that page as a table.)
         if (fb_phys + fb_size > top)
             for (uint64_t offset = 0; offset < fb_size; offset += 0x200000) {
-                vmm_map_page(kernel_pml4, HHDM_OFFSET + fb_phys + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+                vmm_map_page(kernel_pml4, HHDM_OFFSET + fb_phys + offset, fb_phys + offset, PTE_PRESENT | PTE_WRITE | PTE_HUGE | pte_nx);
             }
         fb_hhdm = HHDM_OFFSET + fb_phys;
     }

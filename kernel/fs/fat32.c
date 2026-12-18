@@ -254,7 +254,7 @@ static int fat32_read_cluster(uint32_t cluster, void* buf) {
     return ahci_read(cluster_to_lba(cluster), fat32_spc, (uint16_t*)buf);
 }
 
-int fat32_init() {
+PX_SIDE int fat32_init() {
     // --- 1. GPT Header (LBA 1) ---
     void* p1 = pmm_alloc_page();
     uint8_t* gbuf = (uint8_t*)((uint64_t)p1 + HHDM_OFFSET);
@@ -1628,7 +1628,7 @@ int fat32_stat(const char* path, uint32_t* out_cluster, uint32_t* out_size, uint
     return fat32_stat_gen(path, out_cluster, out_size, out_attr, NULL);
 }
 
-int fat32_find_file(const char* path, uint32_t* out_cluster, uint32_t* out_size) {
+PX_SIDE int fat32_find_file(const char* path, uint32_t* out_cluster, uint32_t* out_size) {
     uint8_t attr;
     return fat32_stat(path, out_cluster, out_size, &attr);
 }
@@ -1696,7 +1696,7 @@ static int root_print(const char* name, int n, const fat32_dirent_t* d, uint32_t
     return 0;
 }
 
-void fat32_list_root() {
+PX_SIDE void fat32_list_root() {
     if (!fat32_ready) return;
     write_serial("[FS] Root directory:\n");
     fat32_list_dir(fat32_root_cluster, 0, root_print, NULL, NULL);

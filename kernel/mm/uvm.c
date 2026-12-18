@@ -23,6 +23,8 @@
 #include "syscall.h"
 #include "uvm.h"
 #include "serial.h"
+#include "harden.h"
+#include "px_cold.h"
 
 #define HUGE_SIZE   (512ULL * PAGE_SIZE)
 #define PHYS_MASK   0x000FFFFFFFFFF000ULL
@@ -88,13 +90,13 @@ static int split_huge(uint64_t* pde) {
     if (!t) return 0;
     uint64_t* pt = (uint64_t*)((uint64_t)t + HHDM_OFFSET);
     if (lazy(*pde)) {          // a reserved 2 MB piece becomes 512 reserved pages
-        uint64_t flags = *pde & (PTE_LAZY | PTE_WRITE | PTE_USER);
+        uint64_t flags = *pde & (PTE_LAZY | PTE_WRITE | PTE_USER | PTE_NX);
         for (int i = 0; i < 512; i++) pt[i] = flags;
         *pde = (uint64_t)t | PTE_PRESENT | PTE_WRITE | PTE_USER;
         return 1;
     }
     uint64_t base = *pde & HUGE_MASK;
-    uint64_t flags = *pde & (PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_SHARED);
+    uint64_t flags = *pde & (PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_SHARED | PTE_NX);
     for (int i = 0; i < 512; i++) pt[i] = (base + (uint64_t)i * PAGE_SIZE) | flags;
     *pde = (uint64_t)t | PTE_PRESENT | PTE_WRITE | PTE_USER;
     return 1;
@@ -108,7 +110,7 @@ static int in_window(uint64_t a, uint64_t len) {
 // UNMAP gives it back, PROTECT sets or clears write access. Returns 1 when a
 // present mapping changed (reserved entries are never in any TLB).
 enum { OP_UNMAP, OP_PROTECT };
-static uint64_t apply(process_t* g, uint64_t e, uint64_t size, int op, int writable, int* flush) {
+static uint64_t apply(process_t* g, uint64_t e, uint64_t size, int op, int prot, int* flush) {
     int present = (e & PTE_PRESENT) != 0;
     if (present) *flush = 1;
     if (op == OP_UNMAP) {
@@ -121,10 +123,11 @@ static uint64_t apply(process_t* g, uint64_t e, uint64_t size, int op, int writa
         }
         return 0;
     }
-    return writable ? (e | PTE_WRITE) : (e & ~PTE_WRITE);
+    e = (prot & UVM_WRITE) ? (e | PTE_WRITE) : (e & ~PTE_WRITE);
+    return (prot & UVM_EXEC) ? (e & ~PTE_NX) : (e | pte_nx);
 }
 
-static int walk(process_t* g, uint64_t a, uint64_t len, int op, int writable, int* nomem) {
+static int walk(process_t* g, uint64_t a, uint64_t len, int op, int prot, int* nomem) {
     uint64_t end = a + len, va = a;
     int flush = 0;
     while (va < end) {
@@ -133,7 +136,7 @@ static int walk(process_t* g, uint64_t a, uint64_t len, int op, int writable, in
         if (!pde || !*pde) { va = next2m; continue; }
         if ((*pde & PTE_HUGE) || lazy(*pde)) {
             if ((va & (HUGE_SIZE - 1)) == 0 && end - va >= HUGE_SIZE) {
-                *pde = apply(g, *pde, HUGE_SIZE, op, writable, &flush);
+                *pde = apply(g, *pde, HUGE_SIZE, op, prot, &flush);
                 va = next2m;
                 continue;
             }
@@ -144,7 +147,7 @@ static int walk(process_t* g, uint64_t a, uint64_t len, int op, int writable, in
         uint64_t stop = end < next2m ? end : next2m;
         for (; va < stop; va += PAGE_SIZE) {
             uint64_t* pte = &pt[(va >> 12) & 0x1FF];
-            if (*pte) *pte = apply(g, *pte, PAGE_SIZE, op, writable, &flush);
+            if (*pte) *pte = apply(g, *pte, PAGE_SIZE, op, prot, &flush);
         }
     }
     return flush;
@@ -161,8 +164,9 @@ long uvm_unmap(process_t* g, uint64_t a, uint64_t len) {
 long uvm_protect(process_t* g, uint64_t a, uint64_t len, int prot) {
     len = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
     if ((a & (PAGE_SIZE - 1)) || !len || !in_window(a, len)) return -PX_EINVAL;
+    if ((prot & UVM_WRITE) && (prot & UVM_EXEC)) return -PX_EPERM;   // W^X
     int nomem = 0;
-    if (walk(g, a, len, OP_PROTECT, (prot & UVM_WRITE) != 0, &nomem))
+    if (walk(g, a, len, OP_PROTECT, prot, &nomem))
         smp_tlb_shootdown(g->cr3);
     return nomem ? -PX_ENOMEM : 0;
 }
@@ -178,8 +182,9 @@ static int slot_free_for_huge(uint64_t* pde) {
     return 1;
 }
 
-long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot) {
+PX_SIDE long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot) {
     if (!len || len > UVM_TOP - UVM_BASE) return -PX_EINVAL;
+    if ((prot & UVM_WRITE) && (prot & UVM_EXEC)) return -PX_EPERM;   // W^X
     len = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
     if (len > UVM_LIMIT || g->anon_bytes + len > UVM_LIMIT) return -PX_ENOMEM;
     if (!g->anon_next) g->anon_next = UVM_BASE;
@@ -197,7 +202,7 @@ long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot) {
         g->anon_next = at + len + PAGE_SIZE;   // one unmapped page after each block
     }
     // Reserve only: pages come on first touch (uvm_fault)
-    uint64_t flags = PTE_LAZY | PTE_USER | ((prot & UVM_WRITE) ? PTE_WRITE : 0);
+    uint64_t flags = PTE_LAZY | PTE_USER | ((prot & UVM_WRITE) ? PTE_WRITE : 0) | ((prot & UVM_EXEC) ? 0 : pte_nx);
     uint64_t off = 0;
     while (off < len) {
         uint64_t va = at + off;
@@ -233,7 +238,7 @@ nomem:
 // Page fault on va: fill a reserved page (and its reserved neighbours), or
 // a reserved 2 MB piece. Runs from the fault handler with interrupts off;
 // takes mm_lock unless this core holds it already (a fault inside a call).
-int uvm_fault(uint64_t va, int write) {
+PX_SIDE int uvm_fault(uint64_t va, int write, int exec) {
     process_t* cur = this_cpu()->current;
     if (!cur || va < UVM_BASE || va >= UVM_TOP) return 0;
     process_t* g = proc_group(cur);
@@ -243,10 +248,10 @@ int uvm_fault(uint64_t va, int write) {
     uint64_t* pde = pd_entry(g, va);
     if (!pde || !*pde) goto out;
     if (lazy(*pde)) {
-        if (write && !(*pde & PTE_WRITE)) goto out;
+        if ((write && !(*pde & PTE_WRITE)) || (exec && (*pde & PTE_NX))) goto out;
         void* big = pmm_alloc_2m_zeroed();
         if (big) {
-            *pde = (uint64_t)big | PTE_PRESENT | PTE_HUGE | (*pde & (PTE_USER | PTE_WRITE));
+            *pde = (uint64_t)big | PTE_PRESENT | PTE_HUGE | (*pde & (PTE_USER | PTE_WRITE | PTE_NX));
             anon_huge_pages++;
             anon_faults++;
             ok = 1;
@@ -254,18 +259,18 @@ int uvm_fault(uint64_t va, int write) {
         }
         if (!split_huge(pde)) goto out;   // no 2 MB block free: fill small pages instead
     }
-    if (*pde & PTE_HUGE) { ok = !write || (*pde & PTE_WRITE); goto out; }  // another thread filled it
+    if (*pde & PTE_HUGE) { ok = (!write || (*pde & PTE_WRITE)) && !(exec && (*pde & PTE_NX)); goto out; }  // another thread filled it
     uint64_t* pt = (uint64_t*)((*pde & PHYS_MASK) + HHDM_OFFSET);
     int idx = (int)((va >> 12) & 0x1FF);
     uint64_t e = pt[idx];
-    if (e & PTE_PRESENT) { ok = !write || (e & PTE_WRITE); goto out; }
-    if (!lazy(e) || (write && !(e & PTE_WRITE))) goto out;
+    if (e & PTE_PRESENT) { ok = (!write || (e & PTE_WRITE)) && !(exec && (e & PTE_NX)); goto out; }
+    if (!lazy(e) || (write && !(e & PTE_WRITE)) || (exec && (e & PTE_NX))) goto out;
     int first = idx & ~(FAULT_AROUND - 1);
     for (int i = first; i < first + FAULT_AROUND; i++) {
         if (!lazy(pt[i])) continue;
         void* pg = pmm_alloc_zeroed();
         if (!pg) { if (i == idx) goto out; continue; }
-        pt[i] = (uint64_t)pg | PTE_PRESENT | (pt[i] & (PTE_USER | PTE_WRITE));
+        pt[i] = (uint64_t)pg | PTE_PRESENT | (pt[i] & (PTE_USER | PTE_WRITE | PTE_NX));
         anon_small_pages++;
     }
     anon_faults++;
@@ -281,3 +286,9 @@ out:
     }
     return ok;
 }
+
+// Fillers where walk, uvm_map and uvm_fault were before stage 41 (they took
+// the run/no-run bit and moved beside the cold code with PX_SIDE), so the
+// code after them stays where stage 40 had it (kernel/layout.order)
+PX_PAD(uvm_map_pad, 1008)
+PX_PAD(uvm_fault_pad, 2304)

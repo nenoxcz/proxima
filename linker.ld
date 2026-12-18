@@ -37,7 +37,8 @@ SECTIONS
         /* new variables, kept last so they move no other kernel variable:
            under QEMU a 64-byte shift of the file system's variables made
            open+read 6% slower */
-        *(.bss.px*)
+        *(.bss.px)
+        *(.bss.px_late)
     } :data
 
     /* New code that runs rarely (PX_COLD: .text.px_cold) and its strings
@@ -49,8 +50,23 @@ SECTIONS
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     .text.px : AT(ADDR(.text.px) - 0xffffffff80000000) {
         *(.text.px*)
+        /* stac/clac sites, made NOPs at boot on CPUs without SMAP */
+        . = ALIGN(8);
+        __px_smap_sites = .;
+        KEEP(*(.rodata.px_smap))
+        __px_smap_sites_end = .;
         *(.rodata.px*)
     } :cold
+
+    /* Segment edges for the page rights (kernel/arch/harden.c) */
+    __kx_text = ADDR(.text);
+    __kx_text_end = ADDR(.text) + SIZEOF(.text);
+    __kx_ro = ADDR(.rodata);
+    __kx_ro_end = ADDR(.rodata) + SIZEOF(.rodata);
+    __kx_data = ADDR(.data);
+    __kx_data_end = ADDR(.bss) + SIZEOF(.bss);
+    __kx_cold = ADDR(.text.px);
+    __kx_cold_end = ADDR(.text.px) + SIZEOF(.text.px);
 
     /DISCARD/ : {
         *(.eh_frame)

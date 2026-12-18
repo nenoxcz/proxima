@@ -145,6 +145,8 @@ static inline long px_ncpu(void) { return px_syscall1(34, 0); }
 // inside the program's memory window; whatever was there goes).
 #define PX_VM_WRITE 0x1
 #define PX_VM_FIXED 0x2
+#define PX_VM_SMALL 0x4
+#define PX_VM_EXEC  0x8   /* runnable code; refused together with PX_VM_WRITE (W^X) */
 static inline long px_vm_map(unsigned long addr, unsigned long len, int prot) {
     return px_syscall3(36, (long)addr, (long)len, prot);
 }

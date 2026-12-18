@@ -1,3 +1,4 @@
+#include "harden.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "limine.h"
@@ -114,6 +115,7 @@ void kmain(void) {
     // Initialize Memory Managers
     cpu_detect();          // the memory setup below uses 1 GB pages when it can
     fpu_cpu_init(1);       // AVX for programs, before the other cores copy CR4
+    harden_cpu_early();    // NX and write protect on, before the kernel's page tables
     cpu_print_features();
     printk("[Kernel] Initializing physical memory bitmap...\n");
     pmm_init(memmap_request.response);
@@ -158,6 +160,10 @@ void kmain(void) {
     // Initialize Syscall Interface
     printk("[Kernel] Configuring system call interfaces...\n");
     syscall_init();
+
+    // NX on the kernel's other mappings, SMEP and SMAP on: before the other
+    // cores copy CR4 and before the first program
+    harden_seal();
 
     // Wake the other CPU cores (interrupts are still off here)
     printk("[Kernel] Starting other CPU cores...\n");
@@ -253,4 +259,4 @@ void kmain(void) {
 // Filler after kmain (kernel/layout.order): Order Hop's idle-loop check made
 // kmain shorter, and this keeps the memory and scheduler code after it where
 // stage 38 had it
-PX_PAD(kmain_pad, 147)
+PX_PAD(kmain_pad, 4914)

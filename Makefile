@@ -40,6 +40,16 @@ ifeq ($(LOCKSTAT),0)
 KERNEL_CFLAGS += -DPX_NO_LOCKSTAT
 endif
 LOCKSTAT_STAMP := $(BUILD)/lockstat-$(LOCKSTAT).stamp
+
+# Stack protector for the kernel (stage 41): functions with arrays on the
+# stack check a random word (arch/harden.c) before they return. Off by default
+# for now: it grows almost every kernel function, which moves all of them, and
+# under QEMU that alone made file opens and stat 7-9% slower in cmp. make KSSP=1
+# turns it on (programs always have it).
+KSSP ?= 0
+ifeq ($(KSSP),1)
+KERNEL_CFLAGS += -fstack-protector-strong -mstack-protector-guard=global
+endif
 $(LOCKSTAT_STAMP):
 	@mkdir -p $(BUILD)
 	@find $(BUILD) -maxdepth 1 -name 'lockstat-*.stamp' -delete
@@ -93,7 +103,7 @@ STRING_AVX2 := $(if $(filter 3 4,$(ISA_LEVEL)),$(BUILD)/user/string_avx2.o)
 $(BUILD)/user/string_avx2.o: $(STRING_SRC) $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) -target x86_64-none-elf -ffreestanding -fno-builtin -nostdinc \
-	      -isystem $(shell $(CC) -print-resource-dir)/include -O3 -Wall -Wextra -fno-pic \
+	      -isystem $(shell $(CC) -print-resource-dir)/include -O3 -Wall -Wextra -fPIE \
 	      -mno-red-zone $(CPU_FLAGS) -DPX_AVX2 -c $< -o $@
 
 .PHONY: all image run run-headless clean test
@@ -123,16 +133,16 @@ $(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h $(CPU_STAMP)
 # Skipped when the sysroot is not there.
 SYSROOT ?= build/sysroot
 LIBC_DIR := $(SYSROOT)/usr
-LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf)
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf)
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \
-               -fno-stack-protector -mno-red-zone -fno-pic $(CPU_FLAGS)
+               -fstack-protector-strong -mno-red-zone -fPIE $(CPU_FLAGS)
 $(BUILD)/user/libc/%.o: user/libc/%.c $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(LIBC_CFLAGS) -c $< -o $@
 $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2)
-	$(LD) -static -Ttext 0x400000 -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
+	$(LD) -static -pie --no-dynamic-linker -z text -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
 	      $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
 
 # C++ programs: LLVM libc++ on mlibc, when third_party/libcxx-proxima/build.sh
@@ -142,7 +152,7 @@ LIBCXX_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc++.a),cxxtest.elf)
 LIBCXX_CXX ?= clang++-20
 LIBCXX_FLAGS := --target=x86_64-unknown-none-elf --sysroot=$(SYSROOT) -nostdinc++ \
                 -isystem $(LIBC_DIR)/include/c++/v1 -D_GNU_SOURCE \
-                -O2 -Wall -Wextra -fno-stack-protector -fno-pic -std=c++20 $(CPU_FLAGS)
+                -O2 -Wall -Wextra -fstack-protector-strong -fno-pic -std=c++20 $(CPU_FLAGS)
 CLANG_RT := $(shell $(LIBC_CC) --rtlib=compiler-rt --target=x86_64-linux-gnu -print-libgcc-file-name)
 $(BUILD)/user/libcxx/%.o: user/libcxx/%.cpp $(CPU_STAMP)
 	@mkdir -p $(dir $@)
@@ -196,11 +206,17 @@ run-headless: proxima.img
 
 # Host unit tests for pure kernel code (built with the host compiler)
 HOSTCC ?= cc
-test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test
+test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test $(BUILD)/chacha_test
 	$(BUILD)/sched_plan_test
 	$(BUILD)/hailmary_test
 	$(BUILD)/fatname_test
 	$(BUILD)/string_test
+	$(BUILD)/chacha_test
+
+# The kernel's ChaCha20 block against RFC 8439
+$(BUILD)/chacha_test: tests/chacha_test.c kernel/arch/random.c
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Wno-attributes -Ikernel/include tests/chacha_test.c -o $@
 
 # The C library's string functions (SSE2 and AVX2 versions) against the host's
 $(BUILD)/string_test: tests/string_test.c $(STRING_SRC)

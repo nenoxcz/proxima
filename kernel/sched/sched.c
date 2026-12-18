@@ -41,6 +41,7 @@
 #include "lapic.h"
 #include "net.h"
 #include "fcache.h"
+#include "kstack.h"
 
 spinlock_t proc_lock __attribute__((aligned(64))) = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
@@ -319,10 +320,10 @@ static void free_user_space(uint64_t pml4_phys) {
     uint64_t* pml4 = (uint64_t*)(pml4_phys + HHDM_OFFSET);
     for (int i = 0; i < 256; i++) {
         if (!(pml4[i] & PTE_PRESENT)) continue;
-        uint64_t* pdpt = (uint64_t*)((pml4[i] & ~0xFFFULL) + HHDM_OFFSET);
+        uint64_t* pdpt = (uint64_t*)((pml4[i] & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
         for (int j = 0; j < 512; j++) {
             if (!(pdpt[j] & PTE_PRESENT) || (pdpt[j] & PTE_HUGE)) continue;
-            uint64_t* pd = (uint64_t*)((pdpt[j] & ~0xFFFULL) + HHDM_OFFSET);
+            uint64_t* pd = (uint64_t*)((pdpt[j] & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
             for (int k = 0; k < 512; k++) {
                 if (!(pd[k] & PTE_PRESENT)) continue;
                 if (pd[k] & PTE_HUGE) {       // a program's 2 MB page
@@ -330,7 +331,7 @@ static void free_user_space(uint64_t pml4_phys) {
                         pmm_free_2m((void*)(pd[k] & 0x000FFFFFFFE00000ULL));
                     continue;
                 }
-                uint64_t* pt = (uint64_t*)((pd[k] & ~0xFFFULL) + HHDM_OFFSET);
+                uint64_t* pt = (uint64_t*)((pd[k] & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
                 for (int l = 0; l < 512; l++) {
                     if ((pt[l] & PTE_PRESENT) && !(pt[l] & PTE_SHARED)) pmm_free_page((void*)(pt[l] & 0x000FFFFFFFFFF000ULL));
                 }
@@ -398,7 +399,7 @@ static void reap_dead(void) {
                 }
                 futex_forget(p);
                 if (p->group) {         // a thread: the leader owns the rest
-                    if (p->kernel_stack) kfree(p->kernel_stack);
+                    if (p->kernel_stack) kstack_free(p->kernel_stack);
                     kfree(p);
                     continue;
                 }
@@ -415,7 +416,7 @@ static void reap_dead(void) {
                 for (int i = 0; i < 16; i++) fcache_put(p->maps[i].fc);
                 fcache_put(p->exe_fc);
                 if (p->cr3) free_user_space(p->cr3);
-                if (p->kernel_stack) kfree(p->kernel_stack);
+                if (p->kernel_stack) kstack_free(p->kernel_stack);
                 kfree(p);
                 continue;
             }
@@ -965,7 +966,7 @@ long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg) {
     process_t* t = (process_t*)kmalloc(sizeof(process_t));
     if (!t) return -PX_ENOMEM;
     sched_init_process(t, g->name);
-    t->kernel_stack = kmalloc(KERNEL_STACK_SIZE);
+    t->kernel_stack = kstack_alloc();
     if (!t->kernel_stack) { kfree(t); return -PX_ENOMEM; }
     // Like a forked thread anywhere else, it starts with the creator's
     // floating point settings (rounding, exception masks and flags in MXCSR)
@@ -989,7 +990,7 @@ long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg) {
     int ok = __atomic_load_n(&g->threads, __ATOMIC_ACQUIRE) < MAX_THREADS && !g->killed;
     if (ok) __atomic_fetch_add(&g->threads, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&proc_lock, fl);
-    if (!ok) { kfree(t->kernel_stack); kfree(t); return -PX_EFULL; }
+    if (!ok) { kstack_free(t->kernel_stack); kfree(t); return -PX_EFULL; }
     long id = t->id;
     sched_add(t);
     return id;

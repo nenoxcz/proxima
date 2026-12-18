@@ -60,6 +60,7 @@
 #define PX_VM_WRITE   0x1
 #define PX_VM_FIXED   0x2
 #define PX_VM_SMALL   0x4   // 4 KB pages only: a thread stack touches only its top
+#define PX_VM_EXEC    0x8   // runnable; never together with PX_VM_WRITE (W^X)
 
 typedef struct {
     uint64_t size;

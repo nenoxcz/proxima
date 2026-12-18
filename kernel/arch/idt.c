@@ -11,6 +11,7 @@
 #include "smp.h"
 #include "uvm.h"
 #include "terminal.h"
+#include "harden.h"
 
 // --- IDT (Interrupt Descriptor Table) & PIC ---
 struct idt_entry {
@@ -120,7 +121,7 @@ uint64_t interrupt_handler(struct regs* r) {
     if (r->int_no == 14 && this_cpu()->current) {
         uint64_t cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-        if (uvm_fault(cr2, (r->err_code & 2) != 0)) return (uint64_t)r;
+        if (uvm_fault(cr2, (r->err_code & 2) != 0, (r->err_code & 0x10) != 0)) return (uint64_t)r;
     }
 
     // Exception Handler
@@ -137,6 +138,14 @@ uint64_t interrupt_handler(struct regs* r) {
         // program memory hold no lock while they copy.)
         uint64_t cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        if (cr2 < 0x0000800000000000ULL && (r->err_code & 1)) {
+            // The page is there: the kernel touched it without opening the
+            // window (SMAP) or wrote a read-only page (WP). Stop the program.
+            harden_report_fault(cr2, r->err_code, r->rip);
+            process_t* g = proc_group(this_cpu()->current);
+            if (uvm_lock_mine(g)) uvm_unlock(g);
+            return sched_exit_current((uint64_t)r);
+        }
         if (cr2 < 0x0000800000000000ULL) {
             write_serial("[INT] System call hit unmapped program memory at ");
             write_serial_hex(cr2); write_serial("\n");
@@ -306,6 +315,7 @@ __asm__(
     "jmp isr_common_stub\n\t"
 
     "isr_common_stub:\n\t"
+    HARDEN_CLAC_ASM                        // program memory closed in every handler
     // Coming from ring 3: switch GS to this CPU's data (CS is at 24 here)
     "testb $3, 24(%rsp)\n\t"
     "jz 1f\n\t"
@@ -446,5 +456,5 @@ void idt_init() {
 // code after it where stage 37 had it, as elf_loader_pad does
 // (kernel/sched/elf.c, tools/kernel_layout.sh).
 __attribute__((naked, used, section(".text.ih_pad"))) static void ih_pad(void) {
-    __asm__ volatile(".fill 464, 1, 0xcc");
+    __asm__ volatile(".fill 320, 1, 0xcc");
 }

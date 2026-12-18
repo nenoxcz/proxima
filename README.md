@@ -18,6 +18,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 인터럽트·타이머 | x2APIC (없으면 xAPIC), TSC 마감 타이머 (부팅 때 스스로 시험해서 될 때만), 노는 코어는 타이머 꺼짐 |
 | 시스템 콜 | `syscall` 점프 테이블, 자주 쓰는 3개는 어셈블리 즉답, `SYS_BATCH`로 64개까지 한 번에, 호출 링 (넣어 두면 쉴 때 처리), 시간은 공유 페이지에서 시스템 콜 없이 |
 | 권한 (Rabbit Gate) | 프로그램마다 uid와 능력 비트 (읽기, 쓰기, 실행, 네트워크, 종료, 관리), 시스템 콜마다 AND 한 번으로 확인 |
+| 하드웨어 방어 | NX와 W^X (어떤 페이지도 쓰기와 실행이 동시에 안 됨, JIT는 쓰기로 만들고 실행으로 바꿈), 커널 코드는 읽기 전용, SMEP·SMAP (커널이 프로그램 메모리를 건드리는 곳은 사용자 주소 검사 뒤로 모음), 스택 카나리 (프로그램은 `AT_RANDOM`, 커널은 `make KSSP=1`로 부팅마다 무작위), 커널 스택 아래 16 KB 가드와 이중 오류 전용 스택, ASLR (C 프로그램은 static-pie로 코드·스택·힙·mmap 모두 실행마다 다른 자리), 커널 난수는 RDSEED/RDRAND를 섞은 ChaCha20 |
 | 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보내고, 닫을 때도 그 쓰기가 끝나길 기다리지 않음 (버퍼는 파일 시스템이 넘겨받아 쓰기가 끝나면 돌려줌). 디렉터리 항목은 기다리지 않고 메모리에 모았다가 쉴 때 정해진 순서 (데이터·FAT → 디스크 캐시 비우기 → 항목 → 캐시 비우기 → 지운 공간 반납)로 내보내서, 전원이 나가도 파일 시스템이 깨지지 않음 (`tools/crashcheck.py`로 끊길 수 있는 상태 수천 개를 확인), `fsync`·`fdatasync`·`sync`는 그때까지의 저장을 정전에도 남게 함, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, NCQ로 명령 32개까지 한꺼번에, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎, 기다리는 프로그램이 없으면 끄는 알림 줄이기), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
 | 네트워크 | 이더넷, ARP, IPv4, ICMP (ping), UDP, DHCP, TCP (연결, 듣기, 재전송, 혼잡 창, 순서 바뀐 조각 보관, 창 크기 확장, SACK, ACK 묶기, 256 KB 링). 랜카드는 받는 칸 256개, 보낼 것을 모아 한 번에 알림. 같은 QEMU에서 Linux보다 빠름 (4코어 8 MB 올리기 104~129 대 94~106 MB/s, 내려받기 134~170 대 107~122) |
@@ -46,6 +47,7 @@ GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 | SwiftShader에 딸린 [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) (Khronos) | Apache 2.0, MIT 형식 | SPIR-V 검사기와 문법 헤더. `LICENSE.spirv-tools`, `LICENSE.spirv-headers` |
 | LLVM compiler-rt builtins | Apache 2.0 + LLVM 예외 | 설치된 clang에 딸린 `libclang_rt.builtins`를 C++ 프로그램에 함께 묶음 |
 | [Limine](https://github.com/limine-bootloader/limine) 부트로더 바이너리 | BSD-2 | 서브모듈로 받아 디스크 이미지에만 넣음 |
+| ChaCha20 (D. J. Bernstein, [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439)) | 알고리즘 (코드는 직접 씀) | 커널 난수 `kernel/arch/random.c`. RFC 8439의 블록 함수를 보고 직접 썼고, 키를 쓸 때마다 바꾸는 방식 (fast key erasure, Bernstein의 글)으로 돌림 |
 | [QEMU](https://www.qemu.org/) `blklogwrites` 블록 드라이버 | GPL-2.0 | 코드는 넣지 않음. 정전 시험 때 QEMU가 디스크 쓰기와 캐시 비우기를 차례대로 기록하게 하는 데만 씀 (`tools/crashcheck.py`가 그 기록을 읽음) |
 
 ## 빌드

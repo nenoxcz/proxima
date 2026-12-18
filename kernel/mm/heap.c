@@ -20,6 +20,8 @@
 #include "serial.h"
 #include "mm.h"
 #include "spinlock.h"
+#include "harden.h"
+#include "px_cold.h"
 #include "smp.h"
 
 #define KERNEL_HEAP_START 0xffff900000000000ULL
@@ -127,21 +129,27 @@ static heap_block_t* find_fit(size_t size) {
     return bins[__builtin_ctzll(higher)];
 }
 
+// Map bytes of fresh pages at at, never executable; returns how many got
+// mapped (stage 41: out of kmalloc, which keeps its stage 40 size with
+// kmalloc_pad after it)
+PX_SIDE static size_t map_more(uint64_t at, size_t bytes) {
+    for (size_t off = 0; off < bytes; off += PAGE_SIZE) {
+        void* phys = pmm_alloc_page();
+        if (!phys) {
+            write_serial("[Heap] [ERROR] Out of memory growing the kernel heap\n");
+            return off;                   // keep what was mapped
+        }
+        vmm_map_page(kernel_pml4, at + off, (uint64_t)phys, PTE_PRESENT | PTE_WRITE | pte_nx);
+    }
+    return bytes;
+}
+
 // Map more pages after the end marker; the old marker becomes a free block
 static int grow(size_t need) {
     size_t bytes = need + 2 * HDR;
     if (bytes < HEAP_GROW_MIN) bytes = HEAP_GROW_MIN;
     bytes = (bytes + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
-    uint64_t at = KERNEL_HEAP_START + heap_bytes;
-    for (size_t off = 0; off < bytes; off += PAGE_SIZE) {
-        void* phys = pmm_alloc_page();
-        if (!phys) {
-            write_serial("[Heap] [ERROR] Out of memory growing the kernel heap\n");
-            bytes = off;                  // keep what was mapped
-            break;
-        }
-        vmm_map_page(kernel_pml4, at + off, (uint64_t)phys, PTE_PRESENT | PTE_WRITE);
-    }
+    bytes = map_more(KERNEL_HEAP_START + heap_bytes, bytes);
     if (bytes < 2 * HDR + MIN_PAYLOAD) return 0;   // (a page or two stays unused)
     heap_bytes += bytes;
     heap_block_t* b = heap_end;           // old end marker, now a free block
@@ -164,7 +172,7 @@ void kheap_init() {
             write_serial("[Heap] [ERROR] Failed to allocate physical page for heap!\n");
             return;
         }
-        vmm_map_page(kernel_pml4, KERNEL_HEAP_START + i * PAGE_SIZE, (uint64_t)phys, PTE_PRESENT | PTE_WRITE);
+        vmm_map_page(kernel_pml4, KERNEL_HEAP_START + i * PAGE_SIZE, (uint64_t)phys, PTE_PRESENT | PTE_WRITE | pte_nx);
     }
     heap_bytes = KERNEL_HEAP_INITIAL_PAGES * PAGE_SIZE;
     heap_first = (heap_block_t*)KERNEL_HEAP_START;
@@ -275,3 +283,5 @@ void kfree(void* ptr) {
     kfree_locked(ptr);
     spin_unlock_irqrestore(&heap_lock, fl);
 }
+
+PX_PAD(kmalloc_pad, 240)

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "smp.h"
+#include "harden.h"
 #include "acpi.h"
 #include "lapic.h"
 #include "gdt.h"
@@ -61,6 +62,7 @@ __asm__(
     "    movl %eax, %cr3\n"
     "    movl $0xC0000080, %ecx\n"                // EFER
     "    rdmsr\n"
+    "tramp_efer_or:\n"                           // immediate patched: LME, NXE with NX
     "    orl $0x100, %eax\n"                      // LME
     "    wrmsr\n"
     "    movl %cr0, %eax\n"
@@ -108,7 +110,7 @@ __asm__(
 extern const uint8_t ap_trampoline_start[], ap_trampoline_end[];
 extern const uint8_t tramp_gdtr[], tramp_pm32_ptr[], tramp_lm64_ptr[];
 extern const uint8_t tramp_pm32[], tramp_lm64[], tramp_gdt[];
-extern const uint8_t tramp_cr3[], tramp_stack[], tramp_cpu[], tramp_entry[];
+extern const uint8_t tramp_cr3[], tramp_stack[], tramp_cpu[], tramp_entry[], tramp_efer_or[];
 
 #define TOFF(sym) ((uint64_t)(sym) - (uint64_t)ap_trampoline_start)
 
@@ -354,6 +356,7 @@ static void ap_main(uint64_t index) {
     cpu_set_gs(me);
     idt_load();
     syscall_init();   // syscall MSRs are per CPU
+    harden_cpu_ist((int)index);
     ap_sync_tsc((int)index);
     lapic_enable();
     lapic_timer_start(lapic_timer_count);
@@ -448,6 +451,7 @@ void smp_init(uint64_t rsdp_phys) {
     *(uint32_t*)(tramp + TOFF(tramp_pm32_ptr)) = (uint32_t)(page + TOFF(tramp_pm32));
     *(uint32_t*)(tramp + TOFF(tramp_lm64_ptr)) = (uint32_t)(page + TOFF(tramp_lm64));
     *(uint64_t*)(tramp + TOFF(tramp_cr3)) = cr3_phys;
+    *(uint32_t*)(tramp + TOFF(tramp_efer_or) + 1) = (uint32_t)(0x100 | (bsp_efer & 0x800));   // + NXE
     *(uint64_t*)(tramp + TOFF(tramp_entry)) = (uint64_t)ap_main;
 
     write_serial("[SMP] Trampoline at "); write_serial_hex(page); write_serial("\n");
@@ -483,5 +487,5 @@ void smp_init(uint64_t rsdp_phys) {
 // Filler: smp_tlb_shootdown and smp_tlb_service got smaller in stage 38 (the service work moved to smp_serve). It keeps the code after it where stage 37 had it, as
 // elf_loader_pad does (kernel/sched/elf.c, tools/kernel_layout.sh).
 __attribute__((naked, used, section(".text.smp_pad"))) static void smp_pad(void) {
-    __asm__ volatile(".fill 16, 1, 0xcc");
+    __asm__ volatile(".fill 0, 1, 0xcc");
 }

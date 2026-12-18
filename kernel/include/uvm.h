@@ -12,6 +12,7 @@
 #define UVM_WRITE 0x1                      // prot bits for map and protect
 #define UVM_FIXED 0x2                      // map: exactly at this address
 #define UVM_SMALL 0x4                      // map: 4 KB pages only (thread stacks)
+#define UVM_EXEC  0x8                      // runnable (never with UVM_WRITE)
 
 long uvm_map(process_t* g, uint64_t want, uint64_t len, int prot);   // address or -error
 long uvm_unmap(process_t* g, uint64_t a, uint64_t len);
@@ -25,7 +26,7 @@ int uvm_lock_mine(process_t* g);
 
 // A touch of memory that uvm_map reserved but has not filled yet: fill it
 // and return 1 (the access is retried), or 0 when va is not such memory.
-int uvm_fault(uint64_t va, int write);
+int uvm_fault(uint64_t va, int write, int exec);
 
 extern uint64_t anon_huge_pages, anon_small_pages, anon_faults;
 

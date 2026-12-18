@@ -18,3 +18,4 @@
 #define PX_STR(s) ({ static const char px_str_[] __attribute__((section(".rodata.px"))) = s; px_str_; })
 // A variable kept in .bss.px (last in .bss)
 #define PX_BSS __attribute__((section(".bss.px")))
+#define PX_BSS_LATE __attribute__((section(".bss.px_late")))   // stage 41+: after every older PX_BSS variable

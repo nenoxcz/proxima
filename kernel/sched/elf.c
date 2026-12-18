@@ -12,6 +12,10 @@
 #include "cpu.h"
 #include "px_cold.h"
 #include "terminal.h"
+#include "harden.h"
+#include "random.h"
+#include "kstack.h"
+#include "uvm.h"
 
 // --- ELF64 Structures ---
 #define EI_NIDENT 16
@@ -47,12 +51,14 @@ typedef struct {
 } Elf64_Phdr;
 
 
+#define PF_X 1
 #define PF_W 2
 // The main thread's stack sits at the top of user memory (one unmapped page
 // above it), so programs can load up to the shared time page
 #define USER_STACK_TOP   0x00007FFFFFFFF000ULL   // stack grows down from here
 #define USER_STACK_PAGES 32                       // 128 KB
 #define ELF_LOAD_TOP     0x100000000ULL           // programs live below 4 GB (UVM_BASE)
+#define MAP_RANDOM_BASE  0x10000000ULL            // = MAP_BASE in syscall/syscall.c
 
 // Aux vector keys a C library reads at startup (same numbers as Linux)
 #define AT_NULL   0
@@ -98,6 +104,9 @@ static int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph,
     uint64_t* pte = pte_for(pml4, v);
     if (!pte) return 0;
     int writable = (ph->p_flags & PF_W) != 0;
+    // Runnable only where a runnable segment lies (NX elsewhere)
+    uint64_t nx = (*pte & PTE_PRESENT) ? (*pte & PTE_NX) : pte_nx;
+    if (ph->p_flags & PF_X) nx = 0;
     int shareable = src->fc && !writable && ph->p_filesz == ph->p_memsz &&
                     ((ph->p_vaddr ^ ph->p_offset) & 0xFFF) == 0;
     // (offset and address agree modulo the page, so this is page aligned)
@@ -106,10 +115,13 @@ static int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph,
     if (shareable && file_page < src->fc->npages) {
         uint64_t phys = src->fc->phys[file_page];
         if (!(*pte & PTE_PRESENT)) {
-            *pte = phys | PTE_PRESENT | PTE_USER | PTE_SHARED;
+            *pte = phys | PTE_PRESENT | PTE_USER | PTE_SHARED | nx;
             return 1;
         }
-        if ((*pte & PTE_SHARED) && (*pte & PTE_ADDR) == phys) return 1;
+        if ((*pte & PTE_SHARED) && (*pte & PTE_ADDR) == phys) {
+            *pte = (*pte & ~PTE_NX) | nx;
+            return 1;
+        }
     }
 
     // Private page: make one, or turn a shared one into a copy of it
@@ -120,11 +132,16 @@ static int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph,
         if (!phys) return 0;
         page = (uint8_t*)((uint64_t)phys + HHDM_OFFSET);
         if (copy) memcpy(page, (void*)((*pte & PTE_ADDR) + HHDM_OFFSET), 4096);
-        *pte = (uint64_t)phys | PTE_PRESENT | PTE_USER;
+        *pte = (uint64_t)phys | PTE_PRESENT | PTE_USER | nx;
     } else {
         page = (uint8_t*)((*pte & PTE_ADDR) + HHDM_OFFSET);
+        *pte = (*pte & ~PTE_NX) | nx;
     }
     if (writable) *pte |= PTE_WRITE;
+    if (pte_nx && (*pte & PTE_WRITE) && !(*pte & PTE_NX)) {   // W^X
+        write_serial(PX_STR("[ELF] refused: a page would be both writable and runnable\n"));
+        return 0;
+    }
 
     // This segment's bytes in this page: file bytes, then zero fill
     uint64_t lo = v > ph->p_vaddr ? v : ph->p_vaddr;
@@ -209,7 +226,7 @@ PX_COLD static int isa_refused(const elf_src_t* src, const Elf64_Phdr* phdr, int
 // under QEMU the cmp open+read item moves by about 5% with that placement.
 // Change the size together with spawn_elf_process (tools/kernel_layout.sh).
 __attribute__((naked, used, section(".text.elf_loader_pad"))) static void elf_loader_pad(void) {
-    __asm__ volatile(".fill 48, 1, 0xcc");
+    __asm__ volatile(".fill 4752, 1, 0xcc");   // + 4704 where spawn_elf_process was (stage 41: PX_SIDE)
 }
 
 // The line in the serial log for each program started (taken out of
@@ -225,7 +242,7 @@ PX_COLD static void log_loaded(const char* full, uint64_t entry, uint64_t t_star
     write_serial("\n");
 }
 
-process_t* spawn_elf_process(const char* path, const char* cwd) {
+PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     uint64_t t_start = elf_rdtsc();
     // Its name is the last part of the path
     const char* name = path;
@@ -282,6 +299,15 @@ process_t* spawn_elf_process(const char* path, const char* cwd) {
     // Built for a newer CPU than this one: refuse here with a reason, rather
     // than let it stop on its first instruction this CPU lacks
     if (isa_refused(&src, phdr, eh.e_phnum)) return NULL;   // (it lets go of src)
+    // ASLR for position-independent programs (static-pie, linked at 0): the
+    // whole image moves to a random 64 KB step in 1-3 GB, out of the way of
+    // mapped files (256 MB-1 GB) and memory blocks (above 4 GB). The C
+    // library's start code applies the image's own relocations.
+    if (eh.e_type == 3) {
+        uint64_t bias = 0x40000000ULL + (random_u64() & 0x7FFFULL) * 0x10000ULL;
+        for (int i = 0; i < eh.e_phnum; i++) phdr[i].p_vaddr += bias;
+        eh.e_entry += bias;
+    }
 
     // Create new process PML4 page tables
     uint64_t pml4_phys = create_process_pml4();
@@ -317,14 +343,16 @@ process_t* spawn_elf_process(const char* path, const char* cwd) {
     kfree(src.buf);
     src.buf = NULL;
 
-    // User stack: USER_STACK_PAGES pages below USER_STACK_TOP
+    // User stack: USER_STACK_PAGES pages below a top picked at random in the
+    // 4 GB under USER_STACK_TOP (ASLR; the time page sits below that range)
+    uint64_t stack_top = USER_STACK_TOP - (random_u64() % 0xFF000ULL) * 4096;
     uint8_t* top_page = NULL;
     for (int i = 1; i <= USER_STACK_PAGES; i++) {
         void* sp = pmm_alloc_zeroed();
         if (!sp) { fcache_put(src.fc); return NULL; }
         if (i == 1) top_page = (uint8_t*)((uint64_t)sp + HHDM_OFFSET);
-        vmm_map_page(pml4, USER_STACK_TOP - (uint64_t)i * 4096, (uint64_t)sp,
-                     PTE_PRESENT | PTE_WRITE | PTE_USER);
+        vmm_map_page(pml4, stack_top - (uint64_t)i * 4096, (uint64_t)sp,
+                     PTE_PRESENT | PTE_WRITE | PTE_USER | pte_nx);
     }
 
     // What the program finds on its stack, as on other x86-64 systems:
@@ -337,14 +365,10 @@ process_t* spawn_elf_process(const char* path, const char* cwd) {
         if (phdr[i].p_type == PT_LOAD && eh.e_phoff >= phdr[i].p_offset &&
             eh.e_phoff - phdr[i].p_offset < phdr[i].p_filesz)
             phdr_va = phdr[i].p_vaddr + (eh.e_phoff - phdr[i].p_offset);
-    uint64_t page_va = USER_STACK_TOP - 4096;
+    uint64_t page_va = stack_top - 4096;
     uint32_t off = 4096 - 16;                      // random bytes
     uint64_t rnd_va = page_va + off;
-    for (int i = 0; i < 16; i += 8) {
-        uint64_t x = elf_rdtsc() * 0x9E3779B97F4A7C15ULL;
-        x ^= x >> 29;
-        memcpy(top_page + off + i, &x, 8);
-    }
+    random_bytes(top_page + off, 16);              // the C library's canary and seed
     char argv0[64];
     int an = 0;
     for (int i = 0; name[i] && an < 63; i++) argv0[an++] = name[i];
@@ -363,7 +387,7 @@ process_t* spawn_elf_process(const char* path, const char* cwd) {
     memcpy(top_page + off, words, sizeof words);
     uint64_t user_rsp = page_va + off;
     uint64_t tpp = __atomic_load_n(&time_page_phys, __ATOMIC_ACQUIRE);
-    if (tpp) vmm_map_page(pml4, TIME_PAGE_VIRT, tpp, PTE_PRESENT | PTE_USER | PTE_SHARED);
+    if (tpp) vmm_map_page(pml4, TIME_PAGE_VIRT, tpp, PTE_PRESENT | PTE_USER | PTE_SHARED | pte_nx);
     uint8_t* elf_buf = NULL;
 
     // Create process control block (PCB)
@@ -384,9 +408,14 @@ process_t* spawn_elf_process(const char* path, const char* cwd) {
     proc->cwd[cl] = 0;
     proc->cr3 = pml4_phys;
     proc->exe_fc = src.fc;
+    // ASLR: memory blocks start somewhere in the first 512 GB of the 1 TB
+    // window (2 MB steps, so large pages still fit), mapped files somewhere
+    // in the first 256 MB of theirs
+    proc->anon_next = UVM_BASE + (random_u64() & 0x3FFFFULL) * 0x200000ULL;
+    proc->map_next = MAP_RANDOM_BASE + (random_u64() & 0xFFFFULL) * 4096;
     
     // Allocate kernel stack
-    proc->kernel_stack = kmalloc(KERNEL_STACK_SIZE);
+    proc->kernel_stack = kstack_alloc();
     if (!proc->kernel_stack) {
         kfree(proc);
         kfree(elf_buf);

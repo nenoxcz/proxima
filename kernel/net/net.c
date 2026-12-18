@@ -7,6 +7,7 @@
 // wakeup from a network thread. Core 0's timer looks at the receive ring
 // for everyone else, which is one memory read when nothing came.
 #include <stdint.h>
+#include "px_cold.h"
 #include <stddef.h>
 #include "net.h"
 #include "e1000.h"
@@ -491,7 +492,7 @@ void net_tick(void) {
 
 static int net_irq(void);
 
-void net_init(void) {
+PX_SIDE void net_init(void) {
     if (!e1000_ready) return;
     // The card's interrupt line, if the firmware gave it one. Waiters only
     // start sleeping once an interrupt has actually delivered frames.

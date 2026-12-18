@@ -14,6 +14,7 @@
 #define PTE_HUGE    (1ULL << 7)
 #define PTE_SHARED  (1ULL << 9)   // available bit: page belongs to the file
 #define PTE_LAZY    (1ULL << 10)  // available bit, entry not present: zero-filled on first touch
+#define PTE_NX      (1ULL << 63)  // never executable (stage 41; harden.h pte_nx is 0 without NX)
                                   // cache, not to the program; never freed
 
 // Physical memory manager (mm/pmm.c)
