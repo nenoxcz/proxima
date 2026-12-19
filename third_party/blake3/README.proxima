@@ -1,0 +1,6 @@
+BLAKE3 1.8.9 C implementation (https://github.com/BLAKE3-team/BLAKE3, commit
+3d2992d47ca48a023da9f20dd458d1dadc3ab895), unchanged: c/blake3.{c,h},
+blake3_impl.h, blake3_dispatch.c, blake3_portable.c, blake3_sse2.c,
+blake3_sse41.c, blake3_avx2.c. Licence: CC0-1.0 OR Apache-2.0 (LICENSE_CC0, LICENSE_A2).
+Built with BLAKE3_NO_AVX512 (portable, SSE2, SSE4.1 and AVX2, picked at
+run time). Proxima uses it through user/crypto (libpxcrypto).

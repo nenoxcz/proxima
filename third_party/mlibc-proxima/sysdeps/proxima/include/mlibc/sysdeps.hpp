@@ -16,6 +16,7 @@ struct ProximaSysdepTags :
 	Fsync,
 	Fdatasync,
 	Sync,
+	GetEntropy,
 	Seek,
 	Stat,
 	OpenDir,

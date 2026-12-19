@@ -23,7 +23,8 @@ struct process;
 #define SYS_CHAN_CREATE 74   // int[2]: two ends of a channel
 #define SYS_CHAN_SEND   75   // h, px_msg_t*: moves the message's handles to the other end
 #define SYS_CHAN_RECV   76   // h, px_msg_t*, timeout ms: bytes; handles land in this table
-#define SYS_H_END       77
+#define SYS_GETRANDOM   77   // buf, n (at most 256): n random bytes (stage 43)
+#define SYS_H_END       78
 
 // Rights
 #define H_READ      0x001   // folder: open, list, stat; channel: receive

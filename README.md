@@ -19,6 +19,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 시스템 콜 | `syscall` 점프 테이블, 자주 쓰는 3개는 어셈블리 즉답, `SYS_BATCH`로 64개까지 한 번에, 호출 링 (넣어 두면 쉴 때 처리), 시간은 공유 페이지에서 시스템 콜 없이 |
 | 권한 (Rabbit Gate) | 프로그램마다 uid와 능력 비트 (읽기, 쓰기, 실행, 네트워크, 종료, 관리), 시스템 콜마다 AND 한 번으로 확인 |
 | 권한 핸들 (Key Hop) | 프로세스마다 핸들 표: 폴더, 다른 프로세스, 채널 끝을 권한 (읽기, 쓰기, 실행, 건네기, 복사, 회수, 기다리기, 멈추기)과 함께 쥠. 핸들 값은 프로세스마다 다른 무작위 키로 섞여 다른 프로세스에서는 아무 뜻이 없고, 닫힌 핸들은 세대 값으로 되살아나지 않음. 권한은 줄이기만, 만료 시간, 회수하면 모든 복사본이 한꺼번에 무효. 채널로 핸들 옮기기, 핸들을 주며 프로그램 시작, 폴더 안에 가둬 시작 (그 밖의 경로는 거부) |
+| 암호 (libpxcrypto) | 프로그램용 암호 라이브러리: 서명 (Ed25519), 암호화 (XChaCha20-Poly1305), 키 교환 (X25519), 해시 (BLAKE3, SHA-256, HMAC), 비밀번호 해시 (Argon2id, 솔트 포함 문자열). 검증된 공개 구현 위에 Proxima 쪽 포장 (봉인, 키 유도, 상수 시간 비교, 쓰고 난 비밀 지우기)만 얹음. 커널은 `getrandom` (77번 호출)으로 ChaCha20 난수를 줌. BLAKE3는 CPU에 맞춰 SSE2·SSE4.1·AVX2 중에 고름 |
 | 하드웨어 방어 | NX와 W^X (어떤 페이지도 쓰기와 실행이 동시에 안 됨, JIT는 쓰기로 만들고 실행으로 바꿈), 커널 코드는 읽기 전용, SMEP·SMAP (커널이 프로그램 메모리를 건드리는 곳은 사용자 주소 검사 뒤로 모음), 스택 카나리 (프로그램은 `AT_RANDOM`, 커널은 `make KSSP=1`로 부팅마다 무작위), 커널 스택 아래 16 KB 가드와 이중 오류 전용 스택, ASLR (C 프로그램은 static-pie로 코드·스택·힙·mmap 모두 실행마다 다른 자리), 커널 난수는 RDSEED/RDRAND를 섞은 ChaCha20 |
 | 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보내고, 닫을 때도 그 쓰기가 끝나길 기다리지 않음 (버퍼는 파일 시스템이 넘겨받아 쓰기가 끝나면 돌려줌). 디렉터리 항목은 기다리지 않고 메모리에 모았다가 쉴 때 정해진 순서 (데이터·FAT → 디스크 캐시 비우기 → 항목 → 캐시 비우기 → 지운 공간 반납)로 내보내서, 전원이 나가도 파일 시스템이 깨지지 않음 (`tools/crashcheck.py`로 끊길 수 있는 상태 수천 개를 확인), `fsync`·`fdatasync`·`sync`는 그때까지의 저장을 정전에도 남게 함, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, NCQ로 명령 32개까지 한꺼번에, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎, 기다리는 프로그램이 없으면 끄는 알림 줄이기), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
@@ -31,7 +32,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | C++ 라이브러리 | LLVM [libc++](https://libcxx.llvm.org/), libc++abi, libunwind (Apache 2.0 + LLVM 예외): 컨테이너, 문자열, 스트림, 예외, std::thread가 돎 ([third_party/libcxx-proxima](third_party/libcxx-proxima)) |
 | Vulkan | Google [SwiftShader](https://github.com/google/swiftshader) (Apache 2.0): Vulkan 1.3을 CPU에서 돌림. 셰이더는 Subzero JIT가 x86-64 기계어로 바꿈. 연산 셰이더와 삼각형 렌더링이 리눅스 위 같은 코드와 같은 결과를 냄 ([third_party/swiftshader-proxima](third_party/swiftshader-proxima)) |
 
-커널과 부트로더는 모두 직접 쓴 코드다. 바깥 코드는 출처만 밝히면 되는 라이선스 (MIT, BSD, Apache, zlib)만 쓰기로 했다.
+커널과 부트로더는 모두 직접 쓴 코드다. 바깥 코드는 출처만 밝히면 되는 라이선스 (MIT, BSD, Apache, zlib, CC0)만 쓰기로 했다.
 GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 
 ### 바깥 코드와 출처
@@ -49,6 +50,9 @@ GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 | LLVM compiler-rt builtins | Apache 2.0 + LLVM 예외 | 설치된 clang에 딸린 `libclang_rt.builtins`를 C++ 프로그램에 함께 묶음 |
 | [Limine](https://github.com/limine-bootloader/limine) 부트로더 바이너리 | BSD-2 | 서브모듈로 받아 디스크 이미지에만 넣음 |
 | ChaCha20 (D. J. Bernstein, [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439)) | 알고리즘 (코드는 직접 씀) | 커널 난수 `kernel/arch/random.c`. RFC 8439의 블록 함수를 보고 직접 썼고, 키를 쓸 때마다 바꾸는 방식 (fast key erasure, Bernstein의 글)으로 돌림 |
+| [Monocypher](https://monocypher.org/) 4.0.3 (Loup Vaillant 외) | BSD-2-Clause 또는 CC0-1.0 | XChaCha20-Poly1305, X25519, Ed25519, Argon2id. `third_party/monocypher/`에 고치지 않고 넣음 (`LICENCE.md`) |
+| [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.9 C 구현 (Jack O'Connor 외) | CC0-1.0 또는 Apache 2.0 | BLAKE3 해시. `third_party/blake3/`에 고치지 않고 넣음 (`LICENSE_CC0`, `LICENSE_A2`) |
+| SHA-256 ([FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)), HMAC ([RFC 2104](https://www.rfc-editor.org/rfc/rfc2104)) | 알고리즘 (코드는 직접 씀) | `user/crypto/sha256.c` |
 | [QEMU](https://www.qemu.org/) `blklogwrites` 블록 드라이버 | GPL-2.0 | 코드는 넣지 않음. 정전 시험 때 QEMU가 디스크 쓰기와 캐시 비우기를 차례대로 기록하게 하는 데만 씀 (`tools/crashcheck.py`가 그 기록을 읽음) |
 
 ## 빌드
@@ -144,6 +148,7 @@ memchr, strlen, strchr을 AVX2 32바이트 판으로 링크한다 (고르는 검
 | `bench` | 시스템 콜 왕복, 시간 읽기, 파일 읽기 비용 |
 | `perm` | 권한 검사 시험 (관리자 13개, 일반 사용자 15개) |
 | `chandle` | 권한 핸들 시험 (폴더 핸들, 권한 줄이기, 만료, 회수, 채널로 핸들 옮기기, 폴더에 갇힌 자식, 멈추기) |
+| `ccrypt` | 암호 라이브러리 시험: 공개 시험 벡터 (RFC 8032, 7748, 9106, 4231, FIPS 180-4, BLAKE3 공식 벡터 35개, XChaCha 초안 A.3.1)와 속도 |
 | `udp` | 호스트와 UDP 주고받기, ping 10번 |
 | `netwait` | 오지 않는 UDP를 3초 기다림 (기다리는 동안 CPU를 쓰지 않는지 확인) |
 | `tcp` | 호스트 10.0.2.2:7778에 TCP로 256KB 보내고 되돌아온 바이트 비교 (속도를 잴 때는 호스트 에코 서버에 TCP_NODELAY를 켬, 안 켜면 40 ms씩 멈춤) |

@@ -29,6 +29,7 @@ enum : long {
 	PX_SEEK = 39, PX_CLOCK = 40, PX_FSTAT = 41, PX_CONSOLE_WRITE = 42,
 	PX_UNLINK = 15, PX_MKDIR = 43, PX_RMDIR = 44, PX_RENAME = 45, PX_STAT = 46,
 	PX_READDIR = 47, PX_CHDIR = 48, PX_GETCWD = 49, PX_FSYNC = 50,
+	PX_GETRANDOM = 77,
 };
 constexpr int PX_VM_WRITE = 1, PX_VM_FIXED = 2, PX_VM_EXEC = 8;
 constexpr int FIRST_FILE = 3;   // mlibc fd of kernel file 0
@@ -238,6 +239,20 @@ int Sysdeps<Fsync>::operator()(int fd) {
 int Sysdeps<Fdatasync>::operator()(int fd) { return Sysdeps<Fsync>{}(fd); }
 
 void Sysdeps<Sync>::operator()() { sc(PX_FSYNC, -1); }
+
+// getentropy() and getrandom(): the kernel's ChaCha20 generator (stage 43),
+// 256 bytes a call at most
+int Sysdeps<GetEntropy>::operator()(void *buffer, size_t length) {
+	unsigned char *p = (unsigned char *)buffer;
+	while (length) {
+		long want = length > 256 ? 256 : (long)length;
+		long r = sc(PX_GETRANDOM, (long)p, want);
+		if (r != want) return EIO;
+		p += want;
+		length -= (size_t)want;
+	}
+	return 0;
+}
 
 int Sysdeps<Read>::operator()(int fd, void *buf, size_t count, ssize_t *bytes_read) {
 	if (fd == 0) { *bytes_read = 0; return 0; }    // no keyboard input yet

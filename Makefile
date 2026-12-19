@@ -133,17 +133,41 @@ $(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h $(CPU_STAMP)
 # Skipped when the sysroot is not there.
 SYSROOT ?= build/sysroot
 LIBC_DIR := $(SYSROOT)/usr
-LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf chandle.elf)
+# libpxcrypto (stage 43): Proxima's crypto layer over Monocypher 4.0.3 and
+# BLAKE3 1.8.9 (third_party/, unchanged), plus our SHA-256. BLAKE3 picks
+# portable, SSE4.1 or AVX2 code at run time.
+PXCRYPTO := $(BUILD)/user/crypto/libpxcrypto.a
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf chandle.elf ccrypt.elf)
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \
                -fstack-protector-strong -mno-red-zone -fPIE $(CPU_FLAGS)
 $(BUILD)/user/libc/%.o: user/libc/%.c $(CPU_STAMP)
 	@mkdir -p $(dir $@)
-	$(LIBC_CC) $(LIBC_CFLAGS) -c $< -o $@
-$(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2)
+	$(LIBC_CC) $(LIBC_CFLAGS) -Iuser/crypto -Itests -c $< -o $@
+$(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2) $(PXCRYPTO)
 	$(LD) -static -pie --no-dynamic-linker -z text -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
-	      $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
+	      $(PXCRYPTO) $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
+
+CRYPTO_INC := -Iuser/crypto -Ithird_party/monocypher -Ithird_party/blake3
+B3_DEFS := -DBLAKE3_NO_AVX512
+PXCRYPTO_OBJS := $(addprefix $(BUILD)/user/crypto/,px_crypto.o sha256.o monocypher.o monocypher-ed25519.o \
+                 blake3.o blake3_dispatch.o blake3_portable.o blake3_sse2.o blake3_sse41.o blake3_avx2.o)
+$(BUILD)/user/crypto/%.o: user/crypto/%.c user/crypto/px_crypto.h $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) $(CRYPTO_XFLAGS) $(CRYPTO_INC) $(B3_DEFS) -c $< -o $@
+$(BUILD)/user/crypto/monocypher.o: third_party/monocypher/monocypher.c $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) $(CRYPTO_XFLAGS) $(CRYPTO_INC) -c $< -o $@
+$(BUILD)/user/crypto/monocypher-ed25519.o: third_party/monocypher/optional/monocypher-ed25519.c $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) $(CRYPTO_XFLAGS) $(CRYPTO_INC) -c $< -o $@
+$(BUILD)/user/crypto/%.o: third_party/blake3/%.c $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) $(CRYPTO_XFLAGS) $(CRYPTO_INC) $(B3_DEFS) $(if $(findstring sse2,$@),-msse2)$(if $(findstring sse41,$@),-msse4.1)$(if $(findstring avx2,$@),-mavx2) -c $< -o $@
+$(PXCRYPTO): $(PXCRYPTO_OBJS)
+	rm -f $@
+	llvm-ar-20 rcs $@ $^
 
 # C++ programs: LLVM libc++ on mlibc, when third_party/libcxx-proxima/build.sh
 # has installed it. Static, with libunwind for exceptions and compiler-rt's
@@ -206,12 +230,25 @@ run-headless: proxima.img
 
 # Host unit tests for pure kernel code (built with the host compiler)
 HOSTCC ?= cc
-test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test $(BUILD)/chacha_test
+test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test $(BUILD)/chacha_test $(BUILD)/crypto_test
 	$(BUILD)/sched_plan_test
 	$(BUILD)/hailmary_test
 	$(BUILD)/fatname_test
 	$(BUILD)/string_test
 	$(BUILD)/chacha_test
+	$(BUILD)/crypto_test
+
+# libpxcrypto against published test vectors (tests/crypto_test.c)
+CRYPTO_TEST_SRC := tests/crypto_test.c user/crypto/px_crypto.c user/crypto/sha256.c \
+                   third_party/monocypher/monocypher.c third_party/monocypher/optional/monocypher-ed25519.c \
+                   third_party/blake3/blake3.c third_party/blake3/blake3_dispatch.c third_party/blake3/blake3_portable.c
+$(BUILD)/crypto_test: $(CRYPTO_TEST_SRC) tests/crypto_test_b3.h user/crypto/px_crypto.h
+	@mkdir -p $(BUILD)/crypto_test.d
+	$(HOSTCC) -O2 -msse2 $(CRYPTO_INC) $(B3_DEFS) -c third_party/blake3/blake3_sse2.c -o $(BUILD)/crypto_test.d/sse2.o
+	$(HOSTCC) -O2 -msse4.1 $(CRYPTO_INC) $(B3_DEFS) -c third_party/blake3/blake3_sse41.c -o $(BUILD)/crypto_test.d/sse41.o
+	$(HOSTCC) -O2 -mavx2 $(CRYPTO_INC) $(B3_DEFS) -c third_party/blake3/blake3_avx2.c -o $(BUILD)/crypto_test.d/avx2.o
+	$(HOSTCC) -O2 -std=c11 -Wall -Wextra -DPX_CRYPTO_HOST -D_DEFAULT_SOURCE $(CRYPTO_INC) $(B3_DEFS) -Itests \
+	    $(CRYPTO_TEST_SRC) $(BUILD)/crypto_test.d/sse2.o $(BUILD)/crypto_test.d/sse41.o $(BUILD)/crypto_test.d/avx2.o -o $@
 
 # The kernel's ChaCha20 block against RFC 8439
 $(BUILD)/chacha_test: tests/chacha_test.c kernel/arch/random.c

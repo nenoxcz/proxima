@@ -1,0 +1,4 @@
+Monocypher 4.0.3 (https://github.com/LoupVaillant/Monocypher, commit
+ab2b16dd619ad5f6979a4fbe69cfa324a6fcc35f), unchanged: src/monocypher.{c,h}
+and src/optional/monocypher-ed25519.{c,h}. Licence: BSD-2-Clause OR CC0-1.0
+(LICENCE.md). Proxima uses it through user/crypto (libpxcrypto).

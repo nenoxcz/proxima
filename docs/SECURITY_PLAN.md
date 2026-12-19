@@ -81,6 +81,11 @@
 
 ### 3. 암호 기본기
 
+> **43단계 결과**: Monocypher 4.0.3과 BLAKE3 1.8.9를 고치지 않고 넣고, SHA-256·HMAC은 직접 써서 프로그램용
+> `libpxcrypto`를 만들었다 (서명, 봉인, 키 교환, 해시, 키 유도, Argon2id 비밀번호 문자열). 커널은 `getrandom`
+> 호출로 난수를 준다. 공개 시험 벡터 모두 통과, 같은 QEMU의 리눅스보다 같거나 빠름. 자세한 것은 `docs/RABBIT_HOP.md`
+> 43단계. 남은 것: TPM 봉인 루트 키와 키 위계 (5단계와 함께), 커널 안 서명 검사 (4단계), 기계 밖 토큰, AES-GCM.
+
 - 검증된 구현을 가져온다 (출처 표기 라이선스만): 서명 Ed25519, 키 교환 X25519, 암호화 ChaCha20-Poly1305
   (CPU에 AES-NI가 있으면 AES-GCM도), 해시 BLAKE3·SHA-256, 비밀번호 Argon2id+솔트. 후보는 Monocypher
   (BSD-2/CC0), BLAKE3 공식 구현 (CC0/Apache-2.0), libsodium (ISC). 합치기 전에 목록을 다시 보여 드린다.

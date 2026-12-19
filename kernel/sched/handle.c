@@ -724,6 +724,20 @@ PX_SIDE static long chan_recv(process_t* g, long hv, uint64_t umsg, uint64_t tim
 
 // --- The calls -------------------------------------------------------------------
 
+// Stage 43: random bytes for programs, from the kernel's ChaCha20 generator
+// (random.c, seeded from RDSEED/RDRAND). getentropy() and the crypto
+// library's keys and nonces come from here.
+PX_SIDE static long get_random(uint64_t ubuf, uint64_t n) {
+    uint8_t k[256];
+    if (n > sizeof k) return -PX_EINVAL;
+    if (!user_range_ok(ubuf, n, 1)) return -PX_EINVAL;
+    random_bytes(k, n);
+    memcpy((void*)ubuf, k, n);
+    memset(k, 0, sizeof k);
+    __asm__ volatile("" ::: "memory");
+    return (long)n;
+}
+
 PX_SIDE static long h_restrict(process_t* g, long hv, uint32_t rights, uint64_t ttl) {
     htab_t* t = table_of(g);
     if (!t) return -PX_ENOMEM;
@@ -818,6 +832,7 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     case SYS_H_KILL:      ret = h_kill(g, a); break;
     case SYS_CHAN_CREATE: ret = chan_create(g, r->rdi); break;
     case SYS_CHAN_SEND:   ret = chan_send(g, a, r->rsi); break;
+    case SYS_GETRANDOM:   ret = get_random(r->rdi, r->rsi); break;
     default:              ret = chan_recv(g, a, r->rsi, r->rdx); break;
     }
     me->in_sys = 0;
