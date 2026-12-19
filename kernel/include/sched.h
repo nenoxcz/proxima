@@ -123,6 +123,10 @@ typedef struct process {
     // Leader: its working directory ("" is the root). Last, away from the
     // fields the scheduler touches all the time
     char cwd[256];
+    // Key Hop (sched/handle.c), leader only
+    struct pgate* pg;           // the folder it is kept in, or NULL
+    struct htab* ht;            // its handles (made on first use)
+    struct kobj* pobj;          // the object its process handles point at
 } process_t;
 
 // The process that owns p's memory and files
@@ -167,6 +171,9 @@ void sched_quiesce_group(process_t* cur);
 long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg);
 int sched_owner(int pid, uint32_t* uid);          // 0 if there is no such program
 uint64_t sched_now_ms(void);
+int sched_wait_side(uint32_t ms);                  // stage 42: for handle.c
+void sched_wake_side(process_t* p);
+int sched_kill_side(int pid);
 int sched_snapshot(sched_info_t* out, int max);
 int sched_task_count(void);
 int sched_program_cores(void);

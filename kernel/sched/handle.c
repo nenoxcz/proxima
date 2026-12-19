@@ -1,0 +1,830 @@
+// handle.c - Key Hop (stage 42): handles and the objects behind them.
+//
+// Every process (its leader; threads share it) has a table of handles. A
+// handle names a kernel object (a folder, another process, one end of a
+// channel) and carries the rights the holder has on it. Programs only ever
+// see handle values, and those mean nothing outside the process:
+//
+//  - a value is (slot | generation << 6) mixed with a random key the
+//    process got when its table was made, so the same slot in two processes
+//    has two unrelated values, and a value read from another process (or
+//    guessed) finds nothing here;
+//  - the generation changes every time a slot is reused, so a closed
+//    handle's value never comes back to life;
+//  - every object has a generation too: SYS_H_REVOKE moves it on, and every
+//    handle to the object, in every process, stops working at once;
+//  - a handle may have a deadline (SYS_H_RESTRICT with a ttl);
+//  - rights only go down: SYS_H_RESTRICT keeps the and of old and new;
+//  - handles go to another process only through a channel (moved: the
+//    sender loses it) or at spawn (copied, rights narrowed), and only with
+//    H_TRANSFER (and H_DUP for a copy).
+//
+// A process can also be started inside a folder (SPAWN_JAIL): every path it
+// names is checked against that folder (user_path in syscall.c), it starts
+// with its working folder there, and its file abilities follow the folder
+// handle's rights. Handles it is given still reach outside (that is what
+// they are for: a file picker hands over one folder, not the disk).
+//
+// None of this is on a hot path: everything here sits in the cold segment,
+// and the only check on the way of ordinary calls is one pointer test in
+// user_path for jailed processes.
+#include <stdint.h>
+#include <stddef.h>
+#include "kstring.h"
+#include "mm.h"
+#include "sched.h"
+#include "syscall.h"
+#include "handle.h"
+#include "fat32.h"
+#include "fatname.h"
+#include "uvm.h"
+#include "random.h"
+#include "spinlock.h"
+#include "px_cold.h"
+#include "kstack.h"
+
+#define PX_EPIPE 32
+
+typedef struct kobj {
+    uint32_t kind;
+    uint32_t refs;              // handles, messages and gates holding it (h_lock)
+    uint32_t gen;               // moved on by revoke
+    union {
+        struct { int len; char path[FS_PATH_MAX]; } dir;   // "/A/B" without the last '/', "" the root
+        struct { int pid; int state; } proc;              // 0 running, 1 exited, 2 killed
+        struct { struct chan* c; int side; } chan;
+    };
+} kobj_t;
+
+typedef struct msg {
+    struct msg* next;
+    uint32_t len, nh;
+    kobj_t* h[MSG_MAX_H];
+    uint32_t rights[MSG_MAX_H];
+    uint64_t deadline[MSG_MAX_H];
+    uint8_t data[];
+} msg_t;
+
+#define CHAN_DEPTH 64
+typedef struct chan {
+    msg_t* head[2];             // head[s]: messages waiting for end s
+    msg_t* tail[2];
+    int count[2];
+    int closed[2];
+    process_t* waiter[2];       // a thread sleeping in recv on end s
+} chan_t;
+
+#define HT_MAX   64
+#define HT_SHIFT 6
+#define GEN_MASK 0x1FFFFFFu
+typedef struct { kobj_t* o; uint32_t rights, ogen, gen; uint64_t deadline; } hent_t;
+typedef struct htab { uint32_t key, nstart; hent_t e[HT_MAX]; } htab_t;
+
+struct pgate { kobj_t* jail; uint32_t ogen, rights; };
+
+PX_BSS_LATE static spinlock_t h_lock;
+
+// --- Objects ---------------------------------------------------------------
+
+static void obj_put_locked(kobj_t* o);
+
+PX_SIDE static void msg_free_locked(msg_t* m) {
+    for (uint32_t i = 0; i < m->nh; i++) obj_put_locked(m->h[i]);
+    kfree(m);
+}
+
+PX_SIDE static void obj_put_locked(kobj_t* o) {
+    if (!o || --o->refs) return;
+    if (o->kind == KO_CHAN) {
+        chan_t* c = o->chan.c;
+        int s = o->chan.side;
+        c->closed[s] = 1;
+        // what was waiting for this end can never be read
+        msg_t* m = c->head[s];
+        c->head[s] = c->tail[s] = NULL;
+        c->count[s] = 0;
+        while (m) { msg_t* n = m->next; msg_free_locked(m); m = n; }
+        if (c->closed[1 - s]) kfree(c);
+    }
+    kfree(o);
+}
+
+PX_SIDE static kobj_t* obj_new(uint32_t kind) {
+    kobj_t* o = (kobj_t*)kmalloc(sizeof(kobj_t));
+    if (!o) return NULL;
+    memset(o, 0, sizeof *o);
+    o->kind = kind;
+    o->refs = 1;
+    o->gen = 1;
+    return o;
+}
+
+// --- Handle tables -----------------------------------------------------------
+
+PX_SIDE static uint32_t h_value(htab_t* t, int i) {
+    return (((t->e[i].gen << HT_SHIFT) | (uint32_t)i) ^ t->key) & 0x7FFFFFFFu;
+}
+
+PX_SIDE static htab_t* table_new(void) {
+    htab_t* t = (htab_t*)kmalloc(sizeof(htab_t));
+    if (!t) return NULL;
+    memset(t, 0, sizeof *t);
+    t->key = (uint32_t)random_u64() & 0x7FFFFFFFu;
+    for (int i = 0; i < HT_MAX; i++) t->e[i].gen = 1 + (uint32_t)(random_u64() & 0xFFFF);
+    return t;
+}
+
+// g's table, made on first use (outside h_lock: kmalloc)
+PX_SIDE static htab_t* table_of(process_t* g) {
+    if (g->ht) return g->ht;
+    htab_t* t = table_new();
+    if (!t) return NULL;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    int mine = 0;
+    if (!g->ht) { g->ht = t; t = NULL; mine = 1; }
+    spin_unlock_irqrestore(&h_lock, fl);
+    kfree(t);
+    if (mine) kstack_set_owner(g->kernel_stack, g);   // the reaper lets them go
+    return g->ht;
+}
+
+// Put o (a reference the caller gives away) in a free slot: its value, or
+// -PX_EFULL (the reference is dropped then)
+PX_SIDE static long slot_put_locked(htab_t* t, kobj_t* o, uint32_t rights, uint64_t deadline) {
+    for (int i = 0; i < HT_MAX; i++) {
+        hent_t* e = &t->e[i];
+        if (e->o) continue;
+        do e->gen = (e->gen + 1) & GEN_MASK; while (!e->gen || !h_value(t, i));
+        e->o = o;
+        e->rights = rights;
+        e->ogen = o->gen;
+        e->deadline = deadline;
+        return h_value(t, i);
+    }
+    obj_put_locked(o);
+    return -PX_EFULL;
+}
+
+PX_SIDE static int free_slots_locked(htab_t* t) {
+    int n = 0;
+    for (int i = 0; i < HT_MAX; i++) if (!t->e[i].o) n++;
+    return n;
+}
+
+// The slot behind value v, if it still names a live, unrevoked, unexpired
+// handle; *err says why not
+PX_SIDE static hent_t* slot_get_locked(htab_t* t, long v, long* err) {
+    *err = -PX_EBADF;
+    if (!t || v <= 0 || v > 0x7FFFFFFF) return NULL;
+    uint32_t x = ((uint32_t)v ^ t->key) & 0x7FFFFFFFu;
+    int i = (int)(x & (HT_MAX - 1));
+    hent_t* e = &t->e[i];
+    if (!e->o || e->gen != (x >> HT_SHIFT)) return NULL;
+    if (e->ogen != e->o->gen) return NULL;                  // revoked
+    if (e->deadline && sched_now_ms() >= e->deadline) { *err = -PX_ETIMEDOUT; return NULL; }
+    return e;
+}
+
+PX_SIDE static void slot_clear_locked(hent_t* e) {
+    kobj_t* o = e->o;
+    e->o = NULL;
+    e->rights = 0;
+    obj_put_locked(o);
+}
+
+// Look up v: the object (with a reference for the caller) if it has kind
+// and every right in need
+PX_SIDE static kobj_t* h_get(process_t* g, long v, uint32_t kind, uint32_t need, uint32_t* rights, long* err) {
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* e = slot_get_locked(g->ht, v, err);
+    kobj_t* o = NULL;
+    if (e) {
+        if (kind && e->o->kind != kind) *err = -PX_EBADF;
+        else if ((e->rights & need) != need) *err = -PX_EPERM;
+        else { o = e->o; o->refs++; if (rights) *rights = e->rights; }
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    return o;
+}
+
+PX_SIDE static void obj_put(kobj_t* o) {
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    obj_put_locked(o);
+    spin_unlock_irqrestore(&h_lock, fl);
+}
+
+PX_SIDE static long h_add(process_t* g, kobj_t* o, uint32_t rights, uint64_t deadline) {
+    htab_t* t = table_of(g);
+    if (!t) { obj_put(o); return -PX_ENOMEM; }
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    long v = slot_put_locked(t, o, rights, deadline);
+    spin_unlock_irqrestore(&h_lock, fl);
+    return v;
+}
+
+// --- Program memory ------------------------------------------------------------
+
+PX_SIDE static long copy_in(void* dst, uint64_t src, uint64_t n) {
+    if (!user_range_ok(src, n, 0)) return -PX_EINVAL;
+    memcpy(dst, (const void*)src, n);
+    return 0;
+}
+
+PX_SIDE static long copy_out(uint64_t dst, const void* src, uint64_t n) {
+    if (!user_range_ok(dst, n, 1)) return -PX_EINVAL;
+    memcpy((void*)dst, src, n);
+    return 0;
+}
+
+// A NUL-terminated string, checked a page at a time
+PX_SIDE static long copy_str(char* out, uint64_t up, long max) {
+    long n = 0;
+    while (n < max) {
+        uint64_t a = up + (uint64_t)n;
+        uint64_t room = 4096 - (a & 4095);
+        if (room > (uint64_t)(max - n)) room = (uint64_t)(max - n);
+        if (!user_range_ok(a, room, 0)) return -PX_EINVAL;
+        const char* s = (const char*)a;
+        for (uint64_t i = 0; i < room; i++, n++) {
+            out[n] = s[i];
+            if (!s[i]) return n;
+        }
+    }
+    return -PX_ENAMETOOLONG;
+}
+
+// --- Folders and the jail ------------------------------------------------------
+
+PX_SIDE static char up_ascii(char c) { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; }
+
+// Is path (absolute, normalized) the folder pre (len plen) or inside it?
+// FAT names ignore case, so this does too.
+PX_SIDE static int under(const char* pre, int plen, const char* path) {
+    for (int i = 0; i < plen; i++) if (up_ascii(path[i]) != up_ascii(pre[i])) return 0;
+    return path[plen] == 0 || path[plen] == '/';
+}
+
+PX_SIDE int handle_jail_ok(struct pgate* pg, const char* path) {
+    kobj_t* j = pg->jail;
+    if (j->gen != pg->ogen) return 0;          // its folder handle was revoked: nothing
+    return under(j->dir.path, j->dir.len, path);
+}
+
+// Absolute, normalized path from a program path (against its working folder),
+// inside its jail if it has one
+PX_SIDE static long full_path(process_t* g, uint64_t up, char* out) {
+    char buf[FS_PATH_MAX];
+    long n = copy_str(buf, up, sizeof buf);
+    if (n < 0) return n;
+    if (fs_path_join(g->cwd, buf, out, FS_PATH_MAX) < 0) return -PX_ENAMETOOLONG;
+    if (g->pg && !handle_jail_ok(g->pg, out)) { g->denied++; return -PX_EPERM; }
+    return 0;
+}
+
+PX_SIDE static long px_fs_err(int rc) {
+    switch (rc) {
+    case FSE_OK: return 0;
+    case FSE_PERM: return -PX_EPERM;
+    case FSE_NOENT: return -PX_ENOENT;
+    case FSE_SPACE: return -PX_ENOSPC;
+    case FSE_NAME: return -PX_EINVAL;
+    case FSE_EXISTS: return -PX_EEXIST;
+    case FSE_BUSY: return -PX_EBUSY;
+    case FSE_ISDIR: return -PX_EISDIR;
+    case FSE_NOTDIR: return -PX_ENOTDIR;
+    case FSE_NOTEMPTY: return -PX_ENOTEMPTY;
+    default: return -PX_EIO;
+    }
+}
+
+// The rights a folder handle may have, given the process's abilities
+PX_SIDE static uint32_t dir_rights_allowed(process_t* g) {
+    uint32_t r = H_TRANSFER | H_DUP | H_REVOKE;
+    if (g->caps & CAP_FS_READ) r |= H_READ;
+    if (g->caps & CAP_FS_WRITE) r |= H_WRITE;
+    if (g->caps & CAP_SPAWN) r |= H_EXEC;
+    if (g->pg) r &= g->pg->rights | H_TRANSFER | H_DUP | H_REVOKE;
+    return r;
+}
+
+PX_SIDE static long h_dir(process_t* g, uint64_t up, uint32_t rights) {
+    char path[FS_PATH_MAX];
+    long e = full_path(g, up, path);
+    if (e) return e;
+    rights &= H_READ | H_WRITE | H_EXEC | H_TRANSFER | H_DUP | H_REVOKE;
+    if (rights & ~dir_rights_allowed(g)) { g->denied++; return -PX_EPERM; }
+    if (path[1]) {
+        fat32_info_t in;
+        int rc = fat32_lookup(path, &in, 0);
+        if (rc != FSE_OK) return px_fs_err(rc);
+        if (!(in.attr & 0x10)) return -PX_ENOTDIR;
+    }
+    kobj_t* o = obj_new(KO_DIR);
+    if (!o) return -PX_ENOMEM;
+    int n = 0;
+    while (path[n]) n++;
+    if (n == 1) n = 0;                          // "/": the root
+    memcpy(o->dir.path, path, (size_t)n);
+    o->dir.path[n] = 0;
+    o->dir.len = n;
+    return h_add(g, o, rights, 0);
+}
+
+// Fill a free file slot like SYS_OPEN / SYS_CREATE do (uvm_lock held)
+PX_SIDE static long open_slot(process_t* g, const char* path, int create, int append) {
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, !create);
+    char* wp = NULL;
+    if (create) {
+        if (rc == FSE_OK) {
+            if (in.attr & 0x18) return -PX_EISDIR;
+            if ((in.attr & (FAT_ATTR_RO | FAT_ATTR_SYS)) && !(g->caps & CAP_ADMIN)) { g->denied++; return -PX_EPERM; }
+        } else if (rc != FSE_NOENT) {
+            return px_fs_err(rc);
+        }
+        int plen = 0;
+        while (path[plen]) plen++;
+        wp = (char*)kmalloc((size_t)plen + 1);
+        if (!wp) return -PX_ENOMEM;
+        memcpy(wp, path, (size_t)plen + 1);
+    } else {
+        if (rc != FSE_OK) return px_fs_err(rc);
+        if ((in.attr & FAT_ATTR_SYS) && !(g->caps & CAP_ADMIN)) { g->denied++; return -PX_EPERM; }
+    }
+    int fd = -1;
+    for (int i = 0; i < MAX_FD; i++) if (!g->fds[i].is_open) { fd = i; break; }
+    if (fd < 0) { kfree(wp); return -PX_EFULL; }
+    file_t* f = &g->fds[fd];
+    memset(f, 0, sizeof *f);
+    f->is_open = 1;
+    if (create) {
+        f->writing = 1;
+        f->append = append != 0;
+        f->wpath = wp;
+    } else {
+        f->start_cluster = in.cluster;
+        f->size = (in.attr & 0x10) ? 0 : in.size;
+        f->gen = in.gen;
+        f->is_dir = (in.attr & 0x10) != 0;
+    }
+    return fd;
+}
+
+// SYS_H_AT: one file call on a path inside a folder handle. The handle is
+// the permission: the process's jail and file abilities are not asked, only
+// the handle's rights (and CAP_ADMIN for protected files, as everywhere).
+PX_SIDE static long px_h_at(process_t* g, long hv, uint64_t up, uint64_t oparg, uint64_t extra) {
+    int op = (int)(oparg & 0xFF);
+    uint64_t arg = oparg >> 8;
+    uint32_t need = (op == HAT_OPEN || op == HAT_STAT) ? H_READ : H_WRITE;
+    if (op < HAT_OPEN || op > HAT_RMDIR) return -PX_EINVAL;
+    long err;
+    kobj_t* o = h_get(g, hv, KO_DIR, need, NULL, &err);
+    if (!o) { if (err == -PX_EPERM) g->denied++; return err; }
+    char rel[FS_PATH_MAX], path[FS_PATH_MAX];
+    long n = copy_str(rel, up, sizeof rel);
+    long ret;
+    if (n < 0) { ret = n; goto out; }
+    if (rel[0] == '/' || rel[0] == '\\') { ret = -PX_EINVAL; goto out; }   // relative only
+    if (fs_path_join(o->dir.len ? o->dir.path : "", rel, path, FS_PATH_MAX) < 0) { ret = -PX_ENAMETOOLONG; goto out; }
+    if (!under(o->dir.path, o->dir.len, path)) { g->denied++; ret = -PX_EPERM; goto out; }   // ".." out of it
+    uint32_t root = (g->caps & CAP_ADMIN) ? FSW_ROOT : 0;
+    switch (op) {
+    case HAT_OPEN:
+    case HAT_CREATE:
+        uvm_lock(g);
+        ret = open_slot(g, path, op == HAT_CREATE, (int)arg);
+        uvm_unlock(g);
+        break;
+    case HAT_STAT: {
+        fat32_info_t in;
+        int rc = fat32_lookup(path, &in, 0);
+        if (rc != FSE_OK) { ret = px_fs_err(rc); break; }
+        px_stat_t st = { (in.attr & 0x10) ? 0 : in.size, (in.attr & 0x10) ? 3u : 1u, in.attr };
+        ret = copy_out(extra, &st, sizeof st);
+        break;
+    }
+    case HAT_UNLINK: ret = px_fs_err(fat32_delete(path, root)); break;
+    case HAT_MKDIR:  ret = px_fs_err(fat32_mkdir(path, 0)); break;
+    default:         ret = px_fs_err(fat32_rmdir(path, root)); break;
+    }
+    if (ret == -PX_EPERM) g->denied++;
+out:
+    obj_put(o);
+    return ret;
+}
+
+// --- Processes ----------------------------------------------------------------
+
+// The leader p is gone (proc_lock held, interrupts off): its process object
+// says how it ended, and everything it held is let go
+PX_SIDE void handle_process_gone(process_t* p) {
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    if (p->pobj) { p->pobj->proc.state = p->killed ? 2 : 1; obj_put_locked(p->pobj); p->pobj = NULL; }
+    if (p->ht) {
+        for (int i = 0; i < HT_MAX; i++) if (p->ht->e[i].o) slot_clear_locked(&p->ht->e[i]);
+    }
+    struct pgate* pg = p->pg;
+    if (pg) { obj_put_locked(pg->jail); p->pg = NULL; }
+    spin_unlock_irqrestore(&h_lock, fl);
+    kfree(p->ht);
+    p->ht = NULL;
+    kfree(pg);
+}
+
+PX_SIDE static long h_spawn(process_t* g, uint64_t up, uint64_t uopts) {
+    if (!(g->caps & CAP_SPAWN)) { g->denied++; return -PX_EPERM; }
+    px_spawn_t o;
+    if (copy_in(&o, uopts, sizeof o)) return -PX_EINVAL;
+    if (o.nh > SPAWN_MAX_H || ((o.flags & SPAWN_JAIL) && (o.jail < 0 || (uint32_t)o.jail >= o.nh))) return -PX_EINVAL;
+    char path[FS_PATH_MAX];
+    long e = full_path(g, up, path);
+    if (e) return e;
+
+    // What the child gets: references taken now, so a revoke or close in
+    // between can't hand it something stale
+    kobj_t* ho[SPAWN_MAX_H] = {0};
+    uint32_t hr[SPAWN_MAX_H];
+    uint64_t hd[SPAWN_MAX_H];
+    long ret = 0;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    for (uint32_t i = 0; i < o.nh; i++) {
+        hent_t* s = slot_get_locked(g->ht, o.handles[i], &ret);
+        if (!s) break;
+        if ((s->rights & (H_TRANSFER | H_DUP)) != (H_TRANSFER | H_DUP)) { ret = -PX_EPERM; break; }
+        ho[i] = s->o;
+        s->o->refs++;
+        hr[i] = s->rights & o.rights[i];
+        hd[i] = s->deadline;
+        ret = 0;
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    kobj_t* jail = NULL;
+    uint32_t jrights = 0;
+    if (!ret && (o.flags & SPAWN_JAIL)) {
+        jail = ho[o.jail];
+        jrights = hr[o.jail];
+        if (jail->kind != KO_DIR || !(jrights & H_READ)) ret = -PX_EINVAL;
+    }
+    struct pgate* pg = NULL;
+    htab_t* t = NULL;
+    kobj_t* po = obj_new(KO_PROC);
+    process_t* c = NULL;
+    if (!ret) {
+        t = table_new();
+        if (jail || g->pg) pg = (struct pgate*)kmalloc(sizeof *pg);
+        if (!po || !t || ((jail || g->pg) && !pg)) ret = -PX_ENOMEM;
+    }
+    if (!ret) {
+        // Its working folder: the jail, else where the parent is
+        char cwd[FS_PATH_MAX];
+        const char* cw = g->cwd;
+        if (jail) {
+            memcpy(cwd, jail->dir.path, (size_t)jail->dir.len + 1);
+            cw = cwd;
+        }
+        c = spawn_elf_process(path, cw);
+        if (!c) ret = -PX_ENOENT;
+    }
+    if (ret) {
+        fl = spin_lock_irqsave(&h_lock);
+        for (uint32_t i = 0; i < o.nh; i++) obj_put_locked(ho[i]);
+        obj_put_locked(po);
+        spin_unlock_irqrestore(&h_lock, fl);
+        kfree(t);
+        kfree(pg);
+        return ret;
+    }
+
+    c->uid = g->uid;
+    c->caps = g->caps & o.caps;
+    fl = spin_lock_irqsave(&h_lock);
+    if (jail) {
+        // file abilities follow the folder's rights
+        uint32_t keep = ~(uint32_t)(CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN);
+        if (jrights & H_READ) keep |= CAP_FS_READ;
+        if (jrights & H_WRITE) keep |= CAP_FS_WRITE;
+        if (jrights & H_EXEC) keep |= CAP_SPAWN;
+        c->caps &= keep;
+        pg->jail = jail;
+        jail->refs++;
+        pg->ogen = jail->gen;
+        pg->rights = jrights;
+        c->pg = pg;
+    } else if (g->pg) {
+        // a jailed parent's children stay in its jail
+        *pg = *g->pg;
+        pg->jail->refs++;
+        c->pg = pg;
+    }
+    for (uint32_t i = 0; i < o.nh; i++) {
+        hent_t* s = &t->e[i];
+        do s->gen = (s->gen + 1) & GEN_MASK; while (!s->gen || !h_value(t, (int)i));
+        s->o = ho[i];
+        s->rights = hr[i];
+        s->ogen = ho[i]->gen;
+        s->deadline = hd[i];
+    }
+    t->nstart = o.nh;
+    c->ht = t;
+    po->proc.pid = c->id;
+    po->refs++;                 // one for the child, one for the parent's handle
+    c->pobj = po;
+    spin_unlock_irqrestore(&h_lock, fl);
+    kstack_set_owner(c->kernel_stack, c);   // the reaper lets its handles go
+    sched_add(c);
+    return h_add(g, po, H_WAIT | H_KILL | H_TRANSFER | H_DUP, 0);
+}
+
+// Sleep a little while waiting on something another core changes. Returns
+// 0 to look again, or an error when the time is up or the program is being
+// stopped.
+// clear: forget an old wake (callers that took no part in sched_wake's
+// handshake), or sched_wait would return at once every time.
+PX_SIDE static long wait_step(uint64_t until, int clear) {
+    process_t* me = current_process;
+    if (clear) __atomic_store_n(&me->wake_flag, 0, __ATOMIC_RELEASE);
+    if (me->killed || proc_group(me)->killed) return -PX_EINTR;
+    uint64_t now = sched_now_ms();
+    if (until && now >= until) return -PX_ETIMEDOUT;
+    uint64_t ms = until ? until - now : 10;
+    if (ms > 10) ms = 10;
+    me->in_sys = 1;
+    sched_wait_side((uint32_t)ms);
+    return 0;
+}
+
+PX_SIDE static long h_wait(process_t* g, long hv, uint64_t timeout) {
+    long err;
+    kobj_t* o = h_get(g, hv, KO_PROC, H_WAIT, NULL, &err);
+    if (!o) return err;
+    uint64_t until = timeout ? sched_now_ms() + timeout : 0;
+    long ret;
+    for (;;) {
+        int st = __atomic_load_n(&o->proc.state, __ATOMIC_ACQUIRE);
+        if (st) { ret = st - 1; break; }
+        if ((ret = wait_step(until, 1)) != 0) break;
+    }
+    obj_put(o);
+    return ret;
+}
+
+PX_SIDE static long h_kill(process_t* g, long hv) {
+    long err;
+    kobj_t* o = h_get(g, hv, KO_PROC, H_KILL, NULL, &err);
+    if (!o) return err;
+    int pid = o->proc.pid, alive = __atomic_load_n(&o->proc.state, __ATOMIC_ACQUIRE) == 0;
+    obj_put(o);
+    if (alive) sched_kill_side(pid);
+    return 0;
+}
+
+// --- Channels -----------------------------------------------------------------
+
+PX_SIDE static long chan_create(process_t* g, uint64_t uout) {
+    if (!user_range_ok(uout, 8, 1)) return -PX_EINVAL;
+    htab_t* t = table_of(g);
+    chan_t* c = (chan_t*)kmalloc(sizeof(chan_t));
+    kobj_t* a = obj_new(KO_CHAN);
+    kobj_t* b = obj_new(KO_CHAN);
+    if (!t || !c || !a || !b) { kfree(c); kfree(a); kfree(b); return -PX_ENOMEM; }
+    memset(c, 0, sizeof *c);
+    a->chan.c = b->chan.c = c;
+    a->chan.side = 0;
+    b->chan.side = 1;
+    uint32_t r = H_READ | H_WRITE | H_TRANSFER | H_DUP;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    long va = -PX_EFULL, vb = -PX_EFULL;
+    if (free_slots_locked(t) >= 2) {
+        va = slot_put_locked(t, a, r, 0);
+        vb = slot_put_locked(t, b, r, 0);
+    } else {
+        obj_put_locked(a);          // closing both ends frees the channel
+        obj_put_locked(b);
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    if (va < 0) return va;
+    int32_t out[2] = { (int32_t)va, (int32_t)vb };
+    memcpy((void*)uout, out, sizeof out);
+    return 0;
+}
+
+PX_SIDE static long chan_send(process_t* g, long hv, uint64_t umsg) {
+    px_msg_t m;
+    if (copy_in(&m, umsg, sizeof m)) return -PX_EINVAL;
+    if (m.len > MSG_MAX_BYTES || m.nh > MSG_MAX_H) return -PX_EINVAL;
+    int32_t hs[MSG_MAX_H];
+    if (m.nh && copy_in(hs, m.handles, m.nh * sizeof(int32_t))) return -PX_EINVAL;
+    msg_t* k = (msg_t*)kmalloc(sizeof(msg_t) + m.len);
+    if (!k) return -PX_ENOMEM;
+    memset(k, 0, sizeof *k);
+    k->len = m.len;
+    if (m.len && copy_in(k->data, m.buf, m.len)) { kfree(k); return -PX_EINVAL; }
+
+    long ret = 0;
+    process_t* wake = NULL;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* ch = slot_get_locked(g->ht, hv, &ret);
+    hent_t* moved[MSG_MAX_H];
+    if (ch) ret = 0;
+    if (ch && ch->o->kind != KO_CHAN) { ch = NULL; ret = -PX_EBADF; }
+    if (ch && !(ch->rights & H_WRITE)) { ch = NULL; ret = -PX_EPERM; }
+    if (ch) {
+        chan_t* c = ch->o->chan.c;
+        int peer = 1 - ch->o->chan.side;
+        if (c->closed[peer]) ret = -PX_EPIPE;
+        else if (c->count[peer] >= CHAN_DEPTH) ret = -PX_EAGAIN;
+        // every handle must be movable, and none twice or the channel itself
+        for (uint32_t i = 0; !ret && i < m.nh; i++) {
+            hent_t* s = slot_get_locked(g->ht, hs[i], &ret);
+            if (!s) break;
+            ret = 0;
+            if (s == ch) { ret = -PX_EINVAL; break; }
+            if (!(s->rights & H_TRANSFER)) { ret = -PX_EPERM; break; }
+            for (uint32_t j = 0; j < i; j++) if (moved[j] == s) ret = -PX_EINVAL;
+            moved[i] = s;
+        }
+        if (!ret) {
+            for (uint32_t i = 0; i < m.nh; i++) {
+                k->h[i] = moved[i]->o;              // the slot's reference moves into the message
+                k->rights[i] = moved[i]->rights;
+                k->deadline[i] = moved[i]->deadline;
+                moved[i]->o = NULL;
+                moved[i]->rights = 0;
+            }
+            k->nh = m.nh;
+            if (c->tail[peer]) c->tail[peer]->next = k; else c->head[peer] = k;
+            c->tail[peer] = k;
+            c->count[peer]++;
+            wake = c->waiter[peer];
+            k = NULL;
+        }
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    kfree(k);
+    if (wake) sched_wake_side(wake);
+    return ret ? ret : (long)m.len;
+}
+
+PX_SIDE static long chan_recv(process_t* g, long hv, uint64_t umsg, uint64_t timeout) {
+    px_msg_t m;
+    if (copy_in(&m, umsg, sizeof m)) return -PX_EINVAL;
+    if (m.nh > MSG_MAX_H) m.nh = MSG_MAX_H;
+    htab_t* t = table_of(g);
+    if (!t) return -PX_ENOMEM;
+    uint64_t until = timeout ? sched_now_ms() + timeout : 0;
+    process_t* me = current_process;
+    for (;;) {
+        long ret = 0;
+        msg_t* k = NULL;
+        int32_t vals[MSG_MAX_H];
+        uint64_t fl = spin_lock_irqsave(&h_lock);
+        hent_t* ch = slot_get_locked(t, hv, &ret);
+        if (ch && ch->o->kind != KO_CHAN) { ch = NULL; ret = -PX_EBADF; }
+        if (ch && !(ch->rights & H_READ)) { ch = NULL; ret = -PX_EPERM; }
+        if (ch) {
+            chan_t* c = ch->o->chan.c;
+            int s = ch->o->chan.side;
+            k = c->head[s];
+            if (k) {
+                if (k->len > m.len || k->nh > m.nh) { ret = -PX_ERANGE; k = NULL; }
+                else if (free_slots_locked(t) < (int)k->nh) { ret = -PX_EFULL; k = NULL; }
+                else {
+                    c->head[s] = k->next;
+                    if (!c->head[s]) c->tail[s] = NULL;
+                    c->count[s]--;
+                    for (uint32_t i = 0; i < k->nh; i++) {
+                        vals[i] = (int32_t)slot_put_locked(t, k->h[i], k->rights[i], k->deadline[i]);
+                        k->h[i] = NULL;
+                    }
+                }
+                if (c->waiter[s] == me) c->waiter[s] = NULL;
+            } else if (c->closed[1 - s]) {
+                ret = -PX_EPIPE;
+            } else {
+                c->waiter[s] = me;
+                me->wake_flag = 0;
+                ret = 1;                        // wait
+            }
+        }
+        spin_unlock_irqrestore(&h_lock, fl);
+        if (k) {
+            long r2 = copy_out(m.buf, k->data, k->len);
+            m.nh = k->nh;
+            if (!r2 && k->nh) r2 = copy_out(m.handles, vals, k->nh * sizeof(int32_t));
+            if (!r2) r2 = copy_out(umsg + offsetof(px_msg_t, nh), &m.nh, sizeof m.nh);
+            long len = k->len;
+            kfree(k);
+            return r2 ? r2 : len;
+        }
+        if (ret != 1) return ret;
+        if ((ret = wait_step(until, 0)) != 0) return ret;
+    }
+}
+
+// --- The calls -------------------------------------------------------------------
+
+PX_SIDE static long h_restrict(process_t* g, long hv, uint32_t rights, uint64_t ttl) {
+    htab_t* t = table_of(g);
+    if (!t) return -PX_ENOMEM;
+    long ret;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* s = slot_get_locked(t, hv, &ret);
+    if (s && !(s->rights & H_DUP)) { s = NULL; ret = -PX_EPERM; }
+    if (s) {
+        uint64_t dl = s->deadline;
+        if (ttl) {
+            uint64_t d2 = sched_now_ms() + ttl;
+            if (!dl || d2 < dl) dl = d2;
+        }
+        s->o->refs++;
+        ret = slot_put_locked(t, s->o, s->rights & rights, dl);
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    return ret;
+}
+
+PX_SIDE static long h_close(process_t* g, long hv) {
+    long ret;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* s = g->ht ? slot_get_locked(g->ht, hv, &ret) : NULL;
+    if (!g->ht) ret = -PX_EBADF;
+    if (!s && g->ht && ret == -PX_ETIMEDOUT) {       // expired: still closable
+        uint32_t x = ((uint32_t)hv ^ g->ht->key) & 0x7FFFFFFFu;
+        s = &g->ht->e[x & (HT_MAX - 1)];
+    }
+    if (s) { slot_clear_locked(s); ret = 0; }
+    spin_unlock_irqrestore(&h_lock, fl);
+    return ret;
+}
+
+PX_SIDE static long h_info(process_t* g, long hv, uint64_t uout) {
+    long ret;
+    px_hinfo_t in;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* s = slot_get_locked(g->ht, hv, &ret);
+    if (s) {
+        uint64_t now = sched_now_ms();
+        in.kind = s->o->kind;
+        in.rights = s->rights;
+        in.ms_left = s->deadline ? s->deadline - now : ~0ULL;
+        ret = 0;
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    return ret ? ret : copy_out(uout, &in, sizeof in);
+}
+
+PX_SIDE static long h_revoke(process_t* g, long hv) {
+    long ret;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* s = slot_get_locked(g->ht, hv, &ret);
+    if (s && !(s->rights & H_REVOKE)) { s = NULL; ret = -PX_EPERM; }
+    if (s) {
+        s->o->gen = (s->o->gen + 1) ? s->o->gen + 1 : 1;
+        ret = 0;
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    if (ret == -PX_EPERM) g->denied++;
+    return ret;
+}
+
+PX_SIDE static long h_start(process_t* g, long i) {
+    long ret = -PX_EBADF;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    htab_t* t = g->ht;
+    if (t && i >= 0 && i < (long)t->nstart && t->e[i].o) ret = h_value(t, (int)i);
+    spin_unlock_irqrestore(&h_lock, fl);
+    return ret;
+}
+
+// (px_ names: their jump tables go to the cold segment with them, .rodata.px*)
+PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
+    process_t* me = current_process;
+    if (!me || nr < SYS_H_BASE || nr >= SYS_H_END) return -1;
+    process_t* g = proc_group(me);
+    me->in_sys = 1;
+    long a = (long)r->rdi;
+    long ret;
+    switch (nr) {
+    case SYS_H_DIR:       ret = h_dir(g, r->rdi, (uint32_t)r->rsi); break;
+    case SYS_H_RESTRICT:  ret = h_restrict(g, a, (uint32_t)r->rsi, r->rdx); break;
+    case SYS_H_CLOSE:     ret = h_close(g, a); break;
+    case SYS_H_INFO:      ret = h_info(g, a, r->rsi); break;
+    case SYS_H_REVOKE:    ret = h_revoke(g, a); break;
+    case SYS_H_AT:        ret = px_h_at(g, a, r->rsi, r->rdx, r->r10); break;
+    case SYS_H_SPAWN:     ret = h_spawn(g, r->rdi, r->rsi); break;
+    case SYS_H_START:     ret = h_start(g, a); break;
+    case SYS_H_WAIT:      ret = h_wait(g, a, r->rsi); break;
+    case SYS_H_KILL:      ret = h_kill(g, a); break;
+    case SYS_CHAN_CREATE: ret = chan_create(g, r->rdi); break;
+    case SYS_CHAN_SEND:   ret = chan_send(g, a, r->rsi); break;
+    default:              ret = chan_recv(g, a, r->rsi, r->rdx); break;
+    }
+    me->in_sys = 0;
+    return ret;
+}
+
+// A call number the main table doesn't have
+PX_SIDE void sys_other(struct regs* r) {
+    r->rax = (uint64_t)px_handle_call(r->rax, r);
+}

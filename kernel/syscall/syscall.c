@@ -19,6 +19,7 @@
 #include "rtc.h"
 #include "px_cold.h"
 #include "harden.h"
+#include "handle.h"
 
 
 // --- Rabbit Gate --------------------------------------------------------
@@ -401,11 +402,15 @@ static void sys_getpid(struct regs* r) {
 
 static long fs_error(int rc);
 
-// A path from the program, made absolute against its working directory
-static long user_path(process_t* g, uint64_t up, char* out) {
+// A path from the program, made absolute against its working directory, and
+// inside its folder when it is kept in one (stage 42). Out of line since
+// stage 42 (kernel/layout.order puts it beside the calls; their _pad fillers
+// keep them at their stage 41 size)
+__attribute__((noinline)) static long user_path(process_t* g, uint64_t up, char* out) {
     char buf[FS_PATH_MAX];
     if (copy_user_string(buf, (const char*)up, sizeof buf) < 0) return -PX_EINVAL;
     if (fs_path_join(g->cwd, buf, out, FS_PATH_MAX) < 0) return -PX_ENAMETOOLONG;
+    if (__builtin_expect(g->pg != 0, 0) && !handle_jail_ok(g->pg, out)) { g->denied++; return -PX_EPERM; }
     return 0;
 }
 
@@ -808,7 +813,7 @@ static void sys_dropcap(struct regs* r) {
 #define MAP_TOP  0x40000000ULL
 // Mapping a file is done once per program: beside the cold code, with a
 // filler in its old place so the system calls after it stay put
-PX_PAD(sys_map_file_pad, 1152)
+PX_PAD(sys_map_file_pad, 1008)   // stage 42: + user_path (144) in front
 PX_SIDE static void sys_map_file(struct regs* r) {
     int fd = (int)r->rdi;
     process_t* p = proc_group(current_process);
@@ -1141,7 +1146,7 @@ void syscall_handler(struct regs* r) {
         run_call(n, r);
         if (me) me->in_sys = 0;
     } else {
-        r->rax = (uint64_t)-1;
+        sys_other(r);        // stage 42: Key Hop calls (sched/handle.c), else -1
     }
 }
 
@@ -1169,3 +1174,11 @@ void syscall_init() {
 
 PX_PAD(user_range_ok_pad, 16)
 PX_PAD(sys_thread_create_pad, 16)
+PX_PAD(sys_open_pad, 80)        // stage 42: user_path out of line
+PX_PAD(sys_create_pad, 48)
+PX_PAD(sys_unlink_pad, 32)
+PX_PAD(sys_mkdir_pad, 48)
+PX_PAD(sys_rmdir_pad, 32)
+PX_PAD(sys_rename_pad, 48)
+PX_PAD(sys_stat_pad, 32)
+PX_PAD(sys_chdir_pad, 16)

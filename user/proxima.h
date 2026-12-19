@@ -202,4 +202,52 @@ static inline void px_thread_join(px_thread_t* t) {
     while (!__atomic_load_n(&t->done, __ATOMIC_ACQUIRE)) px_futex_wait(&t->done, 0, 0);
 }
 
+
+// Key Hop (stage 42): handles. A handle names a kernel object (a folder,
+// a process, one end of a channel) with the rights its holder has on it.
+// Values mean nothing in another process; closed or revoked handles never
+// come back. Errors are negative.
+static inline long px_hcall(long n, long a, long b, long c, long d) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+    return ret;
+}
+#define PX_H_READ     0x001
+#define PX_H_WRITE    0x002
+#define PX_H_EXEC     0x004
+#define PX_H_TRANSFER 0x008
+#define PX_H_DUP      0x010
+#define PX_H_REVOKE   0x020
+#define PX_H_WAIT     0x040
+#define PX_H_KILL     0x080
+#define PX_KO_DIR  1
+#define PX_KO_PROC 2
+#define PX_KO_CHAN 3
+#define PX_HAT_OPEN   1
+#define PX_HAT_CREATE 2
+#define PX_HAT_STAT   3
+#define PX_HAT_UNLINK 4
+#define PX_HAT_MKDIR  5
+#define PX_HAT_RMDIR  6
+#define PX_SPAWN_JAIL 0x1
+typedef struct { unsigned kind, rights; unsigned long ms_left; } px_hinfo_t;
+typedef struct { unsigned flags, caps; int jail; unsigned nh; int handles[8]; unsigned rights[8]; } px_spawn_t;
+typedef struct { unsigned long buf; unsigned len, nh; unsigned long handles; } px_msg_t;
+static inline long px_h_dir(const char* path, long rights) { return px_hcall(64, (long)path, rights, 0, 0); }
+static inline long px_h_restrict(long h, long rights, long ttl_ms) { return px_hcall(65, h, rights, ttl_ms, 0); }
+static inline long px_h_close(long h) { return px_hcall(66, h, 0, 0, 0); }
+static inline long px_h_info(long h, px_hinfo_t* out) { return px_hcall(67, h, (long)out, 0, 0); }
+static inline long px_h_revoke(long h) { return px_hcall(68, h, 0, 0, 0); }
+static inline long px_h_at(long dir, const char* rel, long op, long arg, void* extra) {
+    return px_hcall(69, dir, (long)rel, op | (arg << 8), (long)extra);
+}
+static inline long px_h_spawn(const char* path, const px_spawn_t* o) { return px_hcall(70, (long)path, (long)o, 0, 0); }
+static inline long px_h_start(long i) { return px_hcall(71, i, 0, 0, 0); }
+static inline long px_h_wait(long proc, long timeout_ms) { return px_hcall(72, proc, timeout_ms, 0, 0); }
+static inline long px_h_kill(long proc) { return px_hcall(73, proc, 0, 0, 0); }
+static inline long px_chan_create(int ends[2]) { return px_hcall(74, (long)ends, 0, 0, 0); }
+static inline long px_chan_send(long h, const px_msg_t* m) { return px_hcall(75, h, (long)m, 0, 0); }
+static inline long px_chan_recv(long h, px_msg_t* m, long timeout_ms) { return px_hcall(76, h, (long)m, timeout_ms, 0); }
+
 #endif

@@ -42,6 +42,7 @@
 #include "net.h"
 #include "fcache.h"
 #include "kstack.h"
+#include "px_cold.h"
 
 spinlock_t proc_lock __attribute__((aligned(64))) = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
@@ -1071,4 +1072,22 @@ __attribute__((always_inline)) uint64_t create_process_pml4() {
     memcpy(&new_pml4[256], &kernel_pml4[256], 256 * sizeof(uint64_t));
     
     return (uint64_t)page; // Return physical address
+}
+
+// Stage 42: handle.c calls the scheduler through these, so sched_wait,
+// sched_wake and sched_kill stay inlined where they were (and no out-of-line
+// copy of them lands in the hot code)
+PX_SIDE int sched_wait_side(uint32_t ms) { return sched_wait(ms); }
+PX_SIDE void sched_wake_side(process_t* p) { sched_wake(p); }
+PX_SIDE int sched_kill_side(int pid) {      // sched_kill's body: its other caller inlines it
+    int found = 0;
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    for (process_t* p = all_procs; p; p = p->all_next) {
+        if (p->id != pid || p->state == TASK_DEAD) continue;
+        found = 1;
+        kill_group_locked(proc_group(p));
+        break;
+    }
+    spin_unlock_irqrestore(&proc_lock, fl);
+    return found;
 }

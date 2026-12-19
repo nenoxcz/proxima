@@ -66,7 +66,7 @@ BOOT_CFLAGS := -target x86_64-unknown-windows-coff -nostdlib -fuse-ld=lld \
 # file reads 25% slower, -O3 makes it 10% bigger and no faster.
 KERNEL_COLD := kernel/gui/% kernel/main.c kernel/arch/acpi.c kernel/arch/cpufeat.c \
                kernel/drivers/pci.c kernel/drivers/rtc.c \
-               kernel/lib/printk.c kernel/lib/lockstat.c
+               kernel/lib/printk.c kernel/lib/lockstat.c kernel/sched/handle.c
 
 # Programs built for one CPU level: make CPU=v2, CPU=v3, CPU=v4, or any
 # -march name (CPU=znver4, CPU=alderlake, CPU=native for the build machine).
@@ -133,7 +133,7 @@ $(BUILD)/user/%.o: user/%.c user/proxima.h user/matmul_core.h $(CPU_STAMP)
 # Skipped when the sysroot is not there.
 SYSROOT ?= build/sysroot
 LIBC_DIR := $(SYSROOT)/usr
-LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf)
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf chandle.elf)
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \
