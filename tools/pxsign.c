@@ -5,6 +5,9 @@
 //   pxsign sign KEYFILE ID ENT IN OUT
 //                                    OUT = IN + signature block for app ID with
 //                                    entitlements ENT (a number, 0x.. allowed)
+//   pxsign signp KEYFILE ID ENT IN OUT
+//                                    the same with a hash per 4 KB page
+//                                    (version 2, stage 46: for programs)
 //
 // Built for the build machine with Monocypher (third_party/monocypher).
 #define _DEFAULT_SOURCE
@@ -112,7 +115,8 @@ int main(int argc, char** argv) {
         fclose(f);
         return 0;
     }
-    if (argc == 7 && !strcmp(argv[1], "sign")) {
+    if (argc == 7 && (!strcmp(argv[1], "sign") || !strcmp(argv[1], "signp"))) {
+        int pages = !strcmp(argv[1], "signp");
         const char* id = argv[3];
         if (!id_ok(id)) die("app id: a-z 0-9 and . - _ (not first), under 64, not \"unsigned\"");
         char* end;
@@ -126,21 +130,42 @@ int main(int argc, char** argv) {
         memset(&s, 0, sizeof s);
         load_key(argv[2], sk, s.key);
         memcpy(s.magic, PXSIG_MAGIC, 8);
-        s.version = 1;
+        s.version = pages ? 2 : 1;
         s.size = PXSIG_SIZE;
-        s.body_len = n;
         s.ent = (uint32_t)ent;
         strcpy(s.id, id);
-        crypto_blake2b(s.digest, 64, body, n);
+        unsigned char* table = NULL;
+        size_t tlen = 0;
+        if (pages) {
+            // Body padded with zeros to whole pages, then a hash per page
+            size_t padded = (n + PXSIG_PAGE - 1) / PXSIG_PAGE * PXSIG_PAGE;
+            if (padded == 0) die("empty program");
+            unsigned char* b = realloc(body, padded);
+            if (!b) die("no memory");
+            memset(b + n, 0, padded - n);
+            body = b;
+            n = padded;
+            tlen = n / PXSIG_PAGE * PXSIG_PAGE_HASH;
+            table = malloc(tlen);
+            if (!table) die("no memory");
+            for (size_t i = 0; i < n / PXSIG_PAGE; i++)
+                crypto_blake2b(table + i * PXSIG_PAGE_HASH, PXSIG_PAGE_HASH, body + i * PXSIG_PAGE, PXSIG_PAGE);
+            crypto_blake2b(s.digest, 64, table, tlen);
+        } else {
+            crypto_blake2b(s.digest, 64, body, n);
+        }
+        s.body_len = n;
         crypto_ed25519_sign(s.sig, sk, (const uint8_t*)&s, PXSIG_SIGNED);
         crypto_wipe(sk, sizeof sk);
         FILE* f = fopen(argv[6], "wb");
         if (!f) { perror(argv[6]); return 1; }
-        if (fwrite(body, 1, n, f) != n || fwrite(&s, 1, sizeof s, f) != sizeof s) die("cannot write");
+        if (fwrite(body, 1, n, f) != n || (tlen && fwrite(table, 1, tlen, f) != tlen) ||
+            fwrite(&s, 1, sizeof s, f) != sizeof s) die("cannot write");
         fclose(f);
+        free(table);
         free(body);
         return 0;
     }
-    fprintf(stderr, "usage: pxsign keygen KEY | pubhdr KEY OUT.h | sign KEY ID ENT IN OUT\n");
+    fprintf(stderr, "usage: pxsign keygen KEY | pubhdr KEY OUT.h | sign|signp KEY ID ENT IN OUT\n");
     return 2;
 }

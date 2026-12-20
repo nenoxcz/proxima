@@ -247,12 +247,12 @@ send_room
 close_locked
 spawn_elf_process
 elf_loader_pad
-spin_lock_slow.596
+spin_lock_slow.598
 hailmary_plan
 sched_now_ms
 sched_init_process
 sched_add
-spin_lock_slow.615
+spin_lock_slow.617
 schedule
 settle
 send_home

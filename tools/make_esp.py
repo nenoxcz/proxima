@@ -46,7 +46,10 @@ def sign(fname, data):
         with open(src, "wb") as f:
             f.write(data)
         tool = os.path.join("build", "pxsign.exe" if os.name == "nt" else "pxsign")
-        subprocess.run([tool, "sign", os.path.join("keys", "dev.key"),
+        # Programs carry a hash per page (stage 46); the kernel, which the
+        # boot loader reads and checks whole, keeps the one-digest block
+        mode = "sign" if fname == "kernel.elf" else "signp"
+        subprocess.run([tool, mode, os.path.join("keys", "dev.key"),
                         app_id, hex(ent), src, dst], check=True)
         with open(dst, "rb") as f:
             return f.read()

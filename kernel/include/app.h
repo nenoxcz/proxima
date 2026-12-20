@@ -10,6 +10,10 @@ typedef struct appid {
     uint32_t ent;                 // APP_ENT_*
     char id[PXSIG_ID_MAX];
     uint8_t idh[32];              // BLAKE2b-256(signer key, id): what app keys are bound to
+    uint32_t pages;               // version 2 block: body pages, each with its own hash (0: v1)
+    uint64_t table_off;           // version 2: where the page hashes start in the file
+    uint32_t late_pages;          // version 2: pages checked on first touch (serial log at exit)
+    uint64_t late_cycles;         //   and the cycles those faults took
 } appid_t;
 
 // Reads len bytes at off of the program file; 1 on success
@@ -21,6 +25,22 @@ typedef int (*app_read_fn)(void* ctx, uint64_t off, void* dst, uint64_t len);
 // block is there but broken, the file was changed, or the signer is not one
 // this kernel trusts).
 int app_verify(app_read_fn rd, void* ctx, uint32_t size, const void* cached, appid_t** out);
+
+// Version 2 programs (stage 46): the signature covers a hash per 4 KB page,
+// and each page is checked when it is first used, not the whole file at
+// start. 1 when page idx of the file (4096 bytes at page) is the signed
+// one. cached: the program's fcache entry or NULL; a page found good there
+// is remembered, so later starts map it with no check.
+int app_page_verify(const void* cached, app_read_fn rd, void* ctx, const appid_t* a,
+                    uint32_t idx, const uint8_t* page);
+// The pages of the cached file already found good (bit idx), a kmalloc'd
+// copy of a->pages bits; NULL when out of memory
+uint8_t* app_pages_known(const void* cached, const appid_t* a);
+// Page fault below the memory-block window (uvm.c): a program page left
+// unchecked at start (PTE_LAZY | PTE_SHARED, file page number in the address
+// bits) is checked and mapped. 0: not such a page, or the page was changed
+// (the program is stopped)
+int app_exe_fault(struct process* cur, uint64_t va, int write, int exec);
 
 // Which program has which identity (by its leader)
 int app_attach(struct process* p, appid_t* a);   // 0, or -1 (no memory: a is freed)

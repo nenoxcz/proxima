@@ -8,18 +8,29 @@
 
 // The last 256 bytes of a signed program. ELF loaders read only what the
 // headers point at, so the block rides along at the end of the file.
-//   digest = BLAKE2b-512 of the file before the block
 //   sig    = Ed25519 (RFC 8032) over bytes 0..191 of the block
+// Version 1 (the kernel, which the boot loader reads whole):
+//   file   = body | block
+//   digest = BLAKE2b-512 of the body
+// Version 2 (programs, stage 46): the body is zero-padded to whole 4 KB
+// pages and followed by a table with the BLAKE2b-256 hash of each page, so
+// the kernel checks only the pages a program actually touches, as it touches
+// them (the way Apple's code signatures work), not the whole file at start
+//   file   = body (body_len, a multiple of 4096) | table | block
+//   table  = PXSIG_PAGE_HASH bytes per body page
+//   digest = BLAKE2b-512 of the table
 #define PXSIG_MAGIC   "PXSIG01"           // 8 bytes with its NUL
 #define PXSIG_SIZE    256
 #define PXSIG_SIGNED  192                 // bytes the signature covers
 #define PXSIG_ID_MAX  64                  // app id with its NUL
+#define PXSIG_PAGE      4096              // version 2: bytes per hashed page
+#define PXSIG_PAGE_HASH 32                // version 2: BLAKE2b-256 per page
 
 typedef struct {
     char     magic[8];
-    uint32_t version;                     // 1
+    uint32_t version;                     // 1 or 2
     uint32_t size;                        // PXSIG_SIZE
-    uint64_t body_len;                    // file size - PXSIG_SIZE
+    uint64_t body_len;                    // v1: file size - PXSIG_SIZE; v2: padded body
     uint32_t ent;                         // APP_ENT_* the program may have
     uint32_t flags;                       // 0
     char     id[PXSIG_ID_MAX];            // "proxima.cmp": a-z 0-9 . - _

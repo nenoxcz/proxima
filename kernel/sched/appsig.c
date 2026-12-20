@@ -4,6 +4,8 @@
 // id, the abilities it may have (entitlements), the BLAKE2b-512 digest of the
 // rest of the file, and an Ed25519 signature over all of that by a key this
 // kernel trusts (the build's key, from keys/dev.key; build/gen/px_keys.h).
+// Since stage 46 programs carry a hash per 4 KB page instead (version 2):
+// the digest covers that table, and each page is checked on first use.
 // Before a program runs, spawn_elf_process hands the file to app_verify:
 //
 //  - no block: it runs, but unsigned: kept in /APPS/UNSIGNED with nothing
@@ -83,14 +85,14 @@ PX_SIDE static int refuse(const char* why) {
     return -1;
 }
 
-// Programs already checked. Hashing the whole file is most of the cost of a
+// Programs already checked. Hashing the whole file was most of the cost of a
 // start (11 MB vkdemo: 38 -> 300 M cycles under QEMU), so the verdict is kept
 // with the cached file it was made from: a cache entry's pages never change
 // after it is filled (a rewritten file is a new entry), and holding a
 // reference to it keeps its address from going to another file. The last 8
 // signed programs stay pinned this way.
 #define VC_N 8
-typedef struct { const fcache_file_t* fc; appid_t a; uint64_t last; } vcent_t;
+typedef struct { const fcache_file_t* fc; appid_t a; uint64_t last; uint8_t* ok; } vcent_t;
 PX_BSS_LATE2 static vcent_t* vc;                // VC_N of them, made on first use (kept out of .bss)
 PX_BSS_LATE2 static uint64_t vc_clock;
 PX_BSS_LATE2 static spinlock_t vc_lock;
@@ -118,8 +120,16 @@ PX_SIDE static void vc_keep(const fcache_file_t* fc, const appid_t* a) {
         vcent_t* none = NULL;
         if (!__atomic_compare_exchange_n(&vc, &none, t, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) kfree(t);
     }
+    // Version 2: which pages have been found good, one bit each
+    uint8_t* ok = NULL;
+    if (a->pages) {
+        ok = (uint8_t*)kmalloc((a->pages + 7) / 8);
+        if (!ok) return;
+        memset(ok, 0, (a->pages + 7) / 8);
+    }
     fcache_hold(fc);
     const fcache_file_t* old = NULL;
+    uint8_t* old_ok = NULL;
     uint64_t fl = spin_lock_irqsave(&vc_lock);
     int v = 0;
     for (int i = 0; i < VC_N; i++) {
@@ -128,14 +138,129 @@ PX_SIDE static void vc_keep(const fcache_file_t* fc, const appid_t* a) {
     }
     if (v >= 0) {
         old = vc[v].fc;
+        old_ok = vc[v].ok;
         vc[v].fc = fc;
         vc[v].a = *a;
+        vc[v].ok = ok;
         vc[v].last = ++vc_clock;
     } else {
         old = fc;
+        old_ok = ok;
     }
     spin_unlock_irqrestore(&vc_lock, fl);
+    kfree(old_ok);
     fcache_put(old);
+}
+
+// --- Version 2: a hash per page (stage 46) -----------------------------------
+//
+// Hashing all of an 11 MB program before its first instruction was most of
+// its first start. With a hash per page in the signed table, the start checks
+// only the signature and the table (32 bytes a page), and each page is
+// checked when it is first used: the pages the loader copies (headers,
+// writable data) at start, the shared read-only ones (code, constants) on
+// their first page fault. A changed page never reaches the program: the
+// fault that would map it stops the program instead. Pages found good are
+// remembered with the cached file, so a second start maps them at once.
+
+PX_SIDE static int fc_read(void* ctx, uint64_t off, void* dst, uint64_t len) {
+    const fcache_file_t* fc = (const fcache_file_t*)ctx;
+    if (off > fc->size || len > fc->size - off) return 0;
+    return fcache_copy(fc, (uint32_t)off, dst, (uint32_t)len) == len;
+}
+
+// ok bit of page idx in the cached file's entry: get (set 0) or set (set 1)
+PX_SIDE static int vc_bit(const fcache_file_t* fc, uint32_t idx, int set) {
+    int r = 0;
+    if (!fc || !__atomic_load_n(&vc, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t fl = spin_lock_irqsave(&vc_lock);
+    for (int i = 0; i < VC_N; i++) {
+        if (vc[i].fc != fc) continue;
+        if (vc[i].ok && idx < vc[i].a.pages) {
+            if (set) vc[i].ok[idx / 8] |= (uint8_t)(1u << (idx % 8));
+            r = (vc[i].ok[idx / 8] >> (idx % 8)) & 1;
+        }
+        break;
+    }
+    spin_unlock_irqrestore(&vc_lock, fl);
+    return r;
+}
+
+PX_SIDE int app_page_verify(const void* cached, app_read_fn rd, void* ctx, const appid_t* a,
+                            uint32_t idx, const uint8_t* page) {
+    const fcache_file_t* fc = (const fcache_file_t*)cached;
+    if (!a || idx >= a->pages) return 0;
+    if (vc_bit(fc, idx, 0)) return 1;
+    uint8_t want[PXSIG_PAGE_HASH], got[PXSIG_PAGE_HASH];
+    if (!rd(ctx, a->table_off + (uint64_t)idx * PXSIG_PAGE_HASH, want, sizeof want)) return 0;
+    crypto_blake2b(got, sizeof got, page, PXSIG_PAGE);
+    if (crypto_verify32(got, want)) {
+        write_serial(PX_STR("[APP] page changed after signing: "));
+        write_serial_hex(idx);
+        write_serial(PX_STR("\n"));
+        return 0;
+    }
+    vc_bit(fc, idx, 1);
+    return 1;
+}
+
+PX_SIDE uint8_t* app_pages_known(const void* cached, const appid_t* a) {
+    const fcache_file_t* fc = (const fcache_file_t*)cached;
+    uint32_t n = (a->pages + 7) / 8;
+    uint8_t* b = (uint8_t*)kmalloc(n ? n : 1);
+    if (!b) return NULL;
+    memset(b, 0, n ? n : 1);
+    if (!fc || !n || !__atomic_load_n(&vc, __ATOMIC_ACQUIRE)) return b;
+    uint64_t fl = spin_lock_irqsave(&vc_lock);
+    for (int i = 0; i < VC_N; i++) {
+        if (vc[i].fc != fc) continue;
+        if (vc[i].ok && vc[i].a.pages == a->pages) memcpy(b, vc[i].ok, n);
+        break;
+    }
+    spin_unlock_irqrestore(&vc_lock, fl);
+    return b;
+}
+
+#define PTE_ADDR_BITS 0x000FFFFFFFFFF000ULL
+
+PX_SIDE int app_exe_fault(process_t* cur, uint64_t va, int write, int exec) {
+    if (write || va >= 0x0000800000000000ULL) return 0;
+    process_t* g = proc_group(cur);
+    const fcache_file_t* fc = g ? g->exe_fc : NULL;
+    if (!fc) return 0;
+    // The faulting address space's own tables (no tables made on the way)
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    uint64_t* t = (uint64_t*)((cr3 & PTE_ADDR_BITS) + HHDM_OFFSET);
+    for (int level = 3; level >= 1; level--) {
+        uint64_t e = t[(va >> (12 + 9 * level)) & 0x1FF];
+        if (!(e & PTE_PRESENT) || (e & PTE_HUGE)) return 0;
+        t = (uint64_t*)((e & PTE_ADDR_BITS) + HHDM_OFFSET);
+    }
+    uint64_t* pte = &t[(va >> 12) & 0x1FF];
+    uint64_t e = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+    if (e & PTE_PRESENT) return (e & PTE_USER) && !(exec && (e & PTE_NX));   // another thread was first
+    if ((e & (PTE_LAZY | PTE_SHARED | PTE_USER)) != (PTE_LAZY | PTE_SHARED | PTE_USER)) return 0;
+    if (exec && (e & PTE_NX)) return 0;
+    uint64_t idx = (e & PTE_ADDR_BITS) >> 12;
+    appid_t* a = app_of(g);
+    if (!a || idx >= a->pages || idx >= fc->npages) return 0;
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    uint64_t t0 = ((uint64_t)hi << 32) | lo;
+    if (!app_page_verify(fc, fc_read, (void*)fc, a, (uint32_t)idx,
+                         (const uint8_t*)(fc->phys[idx] + HHDM_OFFSET))) {
+        write_serial(PX_STR("[APP] stopped: "));
+        write_serial(a->id);
+        write_serial(PX_STR("\n"));
+        return 0;
+    }
+    uint64_t now = fc->phys[idx] | PTE_PRESENT | PTE_USER | PTE_SHARED | (e & PTE_NX);
+    __atomic_compare_exchange_n(pte, &e, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    __atomic_add_fetch(&a->late_pages, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&a->late_cycles, (((uint64_t)hi << 32) | lo) - t0, __ATOMIC_RELAXED);
+    return 1;
 }
 
 PX_SIDE int app_verify(app_read_fn rd, void* ctx, uint32_t size, const void* cached, appid_t** out) {
@@ -146,19 +271,28 @@ PX_SIDE int app_verify(app_read_fn rd, void* ctx, uint32_t size, const void* cac
     pxsig_t s;
     if (!rd(ctx, size - PXSIG_SIZE, &s, sizeof s)) return refuse(PX_STR("unreadable"));
     if (!same(s.magic, PX_STR(PXSIG_MAGIC), 8)) return 0;              // unsigned
-    if (s.version != 1 || s.size != PXSIG_SIZE || s.body_len != (uint64_t)size - PXSIG_SIZE ||
-        s.flags || !id_ok(s.id))
+    // Version 1: digest of the whole body. Version 2: body in whole pages,
+    // a hash per page after it, digest of that table (stage 46)
+    uint64_t pages = 0, dlen = s.body_len;
+    if (s.version == 2 && s.body_len && s.body_len % PXSIG_PAGE == 0 && s.body_len < size) {
+        pages = s.body_len / PXSIG_PAGE;
+        dlen = pages * PXSIG_PAGE_HASH;
+    }
+    if (s.size != PXSIG_SIZE || s.flags || !id_ok(s.id) ||
+        !(s.version == 1 ? s.body_len == (uint64_t)size - PXSIG_SIZE
+                         : pages && s.body_len + dlen == (uint64_t)size - PXSIG_SIZE))
         return refuse(PX_STR("bad signature block"));
     if (!key_trusted(s.key)) return refuse(PX_STR("signer not trusted"));
 
-    // The digest of everything before the block, 2 KB at a time
+    // The digest of the body (v1) or of the page table (v2), 2 KB at a time
     uint8_t buf[2048];
     crypto_blake2b_ctx h;
     crypto_blake2b_init(&h, 64);
-    for (uint64_t off = 0; off < s.body_len;) {
-        uint64_t n = s.body_len - off;
+    uint64_t base = pages ? s.body_len : 0;
+    for (uint64_t off = 0; off < dlen;) {
+        uint64_t n = dlen - off;
         if (n > sizeof buf) n = sizeof buf;
-        if (!rd(ctx, off, buf, n)) return refuse(PX_STR("unreadable"));
+        if (!rd(ctx, base + off, buf, n)) return refuse(PX_STR("unreadable"));
         crypto_blake2b_update(&h, buf, (size_t)n);
         off += n;
     }
@@ -173,6 +307,8 @@ PX_SIDE int app_verify(app_read_fn rd, void* ctx, uint32_t size, const void* cac
     memset(a, 0, sizeof *a);
     a->ent = s.ent;
     memcpy(a->id, s.id, sizeof a->id);
+    a->pages = (uint32_t)pages;
+    a->table_off = pages ? s.body_len : 0;
     crypto_blake2b_ctx k;
     crypto_blake2b_init(&k, 32);
     crypto_blake2b_update(&k, s.key, 32);
@@ -222,6 +358,15 @@ PX_SIDE void app_forget(process_t* p) {
     for (aent_t** pp = &app_list; *pp; pp = &(*pp)->next)
         if ((*pp)->p == p) { gone = *pp; *pp = gone->next; break; }
     spin_unlock_irqrestore(&app_lock, fl);
+    if (gone && gone->a->late_pages) {
+        write_serial(PX_STR("[APP] "));
+        write_serial(gone->a->id);
+        write_serial(PX_STR(" pages checked on first touch "));
+        write_serial_hex(gone->a->late_pages);
+        write_serial(PX_STR(" in cycles "));
+        write_serial_hex(gone->a->late_cycles);
+        write_serial(PX_STR("\n"));
+    }
     if (gone) { kfree(gone->a); kfree(gone); }
 }
 

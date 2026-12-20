@@ -25,6 +25,7 @@
 #include "serial.h"
 #include "harden.h"
 #include "px_cold.h"
+#include "app.h"
 
 #define HUGE_SIZE   (512ULL * PAGE_SIZE)
 #define PHYS_MASK   0x000FFFFFFFFFF000ULL
@@ -83,9 +84,11 @@ static uint64_t* pd_entry_alloc(process_t* g, uint64_t va) {
     return pd ? &pd[(va >> 21) & 0x1FF] : 0;
 }
 
+// always_inline: both callers took it in up to stage 45; outlined (stage 46
+// changed uvm_fault), it landed at the end of .text
 // Turn one 2 MB page into a table of 512 small ones with the same flags.
 // 0 when no page is left for the table.
-static int split_huge(uint64_t* pde) {
+__attribute__((always_inline)) static inline int split_huge(uint64_t* pde) {
     void* t = pmm_alloc_page();
     if (!t) return 0;
     uint64_t* pt = (uint64_t*)((uint64_t)t + HHDM_OFFSET);
@@ -240,7 +243,9 @@ nomem:
 // takes mm_lock unless this core holds it already (a fault inside a call).
 PX_SIDE int uvm_fault(uint64_t va, int write, int exec) {
     process_t* cur = this_cpu()->current;
-    if (!cur || va < UVM_BASE || va >= UVM_TOP) return 0;
+    if (!cur) return 0;
+    // Below the window: a program page checked on first use (stage 46)
+    if (va < UVM_BASE || va >= UVM_TOP) return app_exe_fault(cur, va, write, exec);
     process_t* g = proc_group(cur);
     int mine = uvm_lock_mine(g);
     if (!mine) uvm_lock(g);

@@ -76,6 +76,9 @@ typedef struct {
     const fcache_file_t* fc;
     uint8_t* buf;
     uint32_t size;
+    const appid_t* app;     // stage 46: its signature, when it has a hash per page
+    uint8_t* known;         // pages already found good (one bit each), or NULL
+    int lazy;               // shared pages checked on first touch (big programs only)
 } elf_src_t;
 
 __attribute__((always_inline)) static inline int src_copy(const elf_src_t* s, uint64_t off, void* dst, uint64_t len) {
@@ -95,6 +98,45 @@ __attribute__((always_inline)) static inline uint64_t* pte_for(uint64_t* pml4, u
 
 #define PTE_ADDR 0x000FFFFFFFFFF000ULL
 
+// Stage 46, programs with a hash per page (appsig.h version 2): the pages
+// the loader reads or copies are checked before use. Shared read-only pages
+// are not: they get a "not present" entry carrying the file page number
+// (PTE_LAZY | PTE_SHARED) and are checked on the program's first touch
+// (app_exe_fault), unless an earlier start already found them good.
+PX_SIDE static int app_read_src(void* ctx, uint64_t off, void* dst, uint64_t len) {
+    return src_copy((const elf_src_t*)ctx, off, dst, len);
+}
+static inline int src_paged(const elf_src_t* s) { return s->app && s->app->pages; }
+static inline int src_known(const elf_src_t* s, uint64_t idx) {
+    return s->known && idx < s->app->pages && (s->known[idx / 8] >> (idx % 8)) & 1;
+}
+PX_SIDE static int src_check_page(elf_src_t* s, uint64_t idx) {
+    if (!src_paged(s)) return 1;
+    if (src_known(s, idx)) return 1;
+    if (idx >= s->app->pages) return 0;                  // not program bytes
+    const uint8_t* p = s->fc ? (const uint8_t*)(s->fc->phys[idx] + HHDM_OFFSET)
+                             : s->buf + idx * 4096;
+    if (!app_page_verify(s->fc, app_read_src, s, s->app, (uint32_t)idx, p)) return 0;
+    if (s->known) s->known[idx / 8] |= (uint8_t)(1u << (idx % 8));
+    return 1;
+}
+// A program of up to this many pages is checked whole at start, as in stage
+// 44: hashing 2 MB once costs less than a page fault per page, and the first
+// call of each function then costs nothing extra (cmp times such calls).
+// Bigger programs mostly use a part of themselves (vkdemo, 11 MB: 27%).
+#define LAZY_MIN_PAGES 512
+// Every page holding bytes [off, off+len) of the file
+PX_SIDE static int src_check(elf_src_t* s, uint64_t off, uint64_t len) {
+    if (!src_paged(s) || len == 0) return 1;
+    for (uint64_t i = off / 4096; i <= (off + len - 1) / 4096; i++)
+        if (!src_check_page(s, i)) return 0;
+    return 1;
+}
+#define PTE_EXE_LAZY (PTE_LAZY | PTE_SHARED | PTE_USER)
+static inline int exe_lazy(uint64_t e) {
+    return !(e & PTE_PRESENT) && (e & PTE_EXE_LAZY) == PTE_EXE_LAZY;
+}
+
 // Put one page of one segment in place. Read-only pages whose bytes are the
 // file's own bytes are not copied at all: the program maps the file cache's
 // page (Zero-copy Hop), and every copy of the program shares it. A page that
@@ -103,9 +145,14 @@ __attribute__((always_inline)) static inline uint64_t* pte_for(uint64_t* pml4, u
 // is filled once, not allocated twice.
 // always_inline: its one caller is spawn_elf_process, which took it in up to
 // stage 43; outlined, it landed at the end of .text and moved .rodata on
-__attribute__((always_inline)) static inline int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph, uint64_t v) {
+__attribute__((always_inline)) static inline int load_page(uint64_t* pml4, elf_src_t* src, const Elf64_Phdr* ph, uint64_t v) {
     uint64_t* pte = pte_for(pml4, v);
     if (!pte) return 0;
+    if (exe_lazy(*pte)) {   // a second segment in a page left for later: check and map it now
+        uint64_t idx = (*pte & PTE_ADDR) >> 12;
+        if (idx >= src->fc->npages || !src_check_page(src, idx)) return 0;
+        *pte = src->fc->phys[idx] | PTE_PRESENT | PTE_USER | PTE_SHARED | (*pte & PTE_NX);
+    }
     int writable = (ph->p_flags & PF_W) != 0;
     // Runnable only where a runnable segment lies (NX elsewhere)
     uint64_t nx = (*pte & PTE_PRESENT) ? (*pte & PTE_NX) : pte_nx;
@@ -118,6 +165,11 @@ __attribute__((always_inline)) static inline int load_page(uint64_t* pml4, const
     if (shareable && file_page < src->fc->npages) {
         uint64_t phys = src->fc->phys[file_page];
         if (!(*pte & PTE_PRESENT)) {
+            if (src->lazy && !src_known(src, file_page)) {
+                *pte = (file_page << 12) | PTE_EXE_LAZY | nx;   // checked on first touch
+                return 1;
+            }
+            if (!src_check_page(src, file_page)) return 0;
             *pte = phys | PTE_PRESENT | PTE_USER | PTE_SHARED | nx;
             return 1;
         }
@@ -153,7 +205,8 @@ __attribute__((always_inline)) static inline int load_page(uint64_t* pml4, const
     uint64_t hi = v + 4096 < mem_end ? v + 4096 : mem_end;
     uint64_t fhi = v + 4096 < file_end ? v + 4096 : file_end;
     if (lo < hi) memset(page + (lo - v), 0, hi - lo);
-    if (lo < fhi && !src_copy(src, ph->p_offset + (lo - ph->p_vaddr), page + (lo - v), fhi - lo))
+    if (lo < fhi && (!src_check(src, ph->p_offset + (lo - ph->p_vaddr), fhi - lo) ||
+                     !src_copy(src, ph->p_offset + (lo - ph->p_vaddr), page + (lo - v), fhi - lo)))
         return 0;
     return 1;
 }
@@ -245,10 +298,6 @@ PX_COLD static void log_loaded(const char* full, uint64_t entry, uint64_t t_star
     write_serial("\n");
 }
 
-PX_SIDE static int app_read(void* ctx, uint64_t off, void* dst, uint64_t len) {
-    return src_copy((const elf_src_t*)ctx, off, dst, len);
-}
-
 PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     uint64_t t_start = elf_rdtsc();
     // Its name is the last part of the path
@@ -309,8 +358,19 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     // Stage 44: who it is (signature block at the end of the file, app.h).
     // A broken signature means it does not run at all.
     appid_t* app = NULL;
-    if (app_verify(app_read, &src, size, src.fc, &app) < 0) {
+    if (app_verify(app_read_src, &src, size, src.fc, &app) < 0) {
         kfree(src.buf);
+        fcache_put(src.fc);
+        return NULL;
+    }
+    // Stage 46: with a hash per page, the header and program header bytes
+    // read above are checked now (the rest page by page as it is used)
+    src.app = app;
+    if (!src_check(&src, 0, sizeof eh) ||
+        !src_check(&src, eh.e_phoff, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr))) {
+        write_serial(PX_STR("[ELF] Headers changed after signing\n"));
+        kfree(src.buf);
+        kfree(app);
         fcache_put(src.fc);
         return NULL;
     }
@@ -334,6 +394,10 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
         return NULL;
     }
     uint64_t* pml4 = (uint64_t*)(pml4_phys + HHDM_OFFSET);
+    if (src_paged(&src)) {
+        src.known = app_pages_known(src.fc, app);
+        src.lazy = src.fc && app->pages > LAZY_MIN_PAGES;
+    }
 
     for (int i = 0; i < eh.e_phnum; i++) {
         const Elf64_Phdr* ph = &phdr[i];
@@ -341,6 +405,7 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
         if (ph->p_filesz > ph->p_memsz || ph->p_vaddr < 0x1000 ||
             ph->p_memsz > ELF_LOAD_TOP || ph->p_vaddr > ELF_LOAD_TOP - ph->p_memsz) {
             write_serial("[ELF] Segment out of range\n");
+            kfree(src.known);
             kfree(src.buf);
             kfree(app);
         fcache_put(src.fc);
@@ -351,6 +416,7 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
         for (uint64_t v = start; v < end; v += 4096) {
             if (!load_page(pml4, &src, ph, v)) {
                 write_serial("[ELF] Failed to load a page\n");
+                kfree(src.known);
                 kfree(src.buf);
                 kfree(app);
         fcache_put(src.fc);
@@ -360,6 +426,8 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     }
     kfree(src.buf);
     src.buf = NULL;
+    kfree(src.known);
+    src.known = NULL;
 
     // User stack: USER_STACK_PAGES pages below a top picked at random in the
     // 4 GB under USER_STACK_TOP (ASLR; the time page sits below that range)

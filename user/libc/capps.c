@@ -29,8 +29,8 @@ static int contains(const unsigned char* b, long n, const char* w) {
 static unsigned char* slurp(const char* path, long* n) {
     FILE* f = fopen(path, "rb");
     if (!f) return NULL;
-    unsigned char* b = malloc(4 << 20);
-    *n = b ? (long)fread(b, 1, 4 << 20, f) : 0;
+    unsigned char* b = malloc(16 << 20);
+    *n = b ? (long)fread(b, 1, 16 << 20, f) : 0;
     fclose(f);
     return b;
 }
@@ -43,6 +43,22 @@ static int spill(const char* path, const unsigned char* b, long n) {
 }
 
 // Start path, wait for it: 0 it ran and exited, <0 it did not start
+// File offset of the first instruction (through the segment that holds it)
+static long entry_offset(const unsigned char* elf) {
+    uint64_t entry, phoff;
+    uint16_t phnum;
+    memcpy(&entry, elf + 24, 8);
+    memcpy(&phoff, elf + 32, 8);
+    memcpy(&phnum, elf + 56, 2);
+    for (int i = 0; i < phnum; i++) {
+        const unsigned char* ph = elf + phoff + (uint64_t)i * 56;
+        uint32_t type; uint64_t off, va, fsz;
+        memcpy(&type, ph, 4); memcpy(&off, ph + 8, 8); memcpy(&va, ph + 16, 8); memcpy(&fsz, ph + 32, 8);
+        if (type == 1 && entry >= va && entry < va + fsz) return (long)(off + (entry - va));
+    }
+    return -1;
+}
+
 static long run(const char* path) {
     px_spawn_t o;
     memset(&o, 0, sizeof o);
@@ -99,12 +115,38 @@ int main(void) {
     check(run("/CAPPU.ELF") == 0, "unsigned copy ran", 0);
     check(result_is("/APPS/UNSIGNED/RESULT.TXT", "unsigned 0"), "unsigned: all its checks passed", 0);
 
-    // 4. Changed copies don't run
-    long mid = (n - PXSIG_SIZE) / 2;
-    elf[mid] ^= 1;
-    check(spill("/CAPPT.ELF", elf, n) == 0 && run("/CAPPT.ELF") < 0, "one code byte changed: refused", 0);
-    elf[mid] ^= 1;
+    // 4. Changed copies don't run. Programs carry a hash per page (stage 46):
+    // a changed header or page table is refused at start, a changed code
+    // page of a big program stops it the moment it would run it
     pxsig_t* s = (pxsig_t*)(elf + n - PXSIG_SIZE);
+    check(s->version == 2 && s->body_len % 4096 == 0 &&
+          s->body_len + s->body_len / 4096 * 32 + PXSIG_SIZE == (uint64_t)n, "hash per page", s->version);
+    elf[0x28] ^= 1;                                    // e_shoff: no loader reads it
+    check(spill("/CAPPT.ELF", elf, n) == 0 && run("/CAPPT.ELF") < 0, "one header byte changed: refused", 0);
+    elf[0x28] ^= 1;
+    elf[s->body_len + 7] ^= 1;
+    check(spill("/CAPPT.ELF", elf, n) == 0 && run("/CAPPT.ELF") < 0, "page table changed: refused", 0);
+    elf[s->body_len + 7] ^= 1;
+    long at = entry_offset(elf);
+    check(at > 0, "found the first instruction", at);
+    if (at > 0) {   // a small program is checked whole at start
+        elf[at] ^= 0xFF;
+        check(spill("/CAPPT.ELF", elf, n) == 0 && run("/CAPPT.ELF") < 0, "first code byte changed: refused", 0);
+        elf[at] ^= 0xFF;
+    }
+    {   // a big one page by page: the changed page stops it before it runs
+        long vn = 0;
+        unsigned char* vk = slurp("/CXXTEST.ELF", &vn);
+        long va = vk ? entry_offset(vk) : -1;
+        check(vk && va > 0, "read a big program", vn);
+        if (vk && va > 0) {
+            vk[va] ^= 0xFF;
+            long w = spill("/CXXT.ELF", vk, vn) == 0 ? run("/CXXT.ELF") : -99;
+            check(w == 1, "big program, first code byte changed: stopped before it ran", w);
+            remove("/CXXT.ELF");
+        }
+        free(vk);
+    }
     s->id[13] = 'x';                                   // proxima.test.xapp
     check(spill("/CAPPI.ELF", elf, n) == 0 && run("/CAPPI.ELF") < 0, "app id changed: refused", 0);
     s->id[13] = 'c';
