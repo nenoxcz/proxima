@@ -2313,3 +2313,16 @@ PX_SIDE int fat32_rename(const char* from, const char* to, uint32_t flags) {
 out:
     return wend(&c, rc);
 }
+
+// Stage 44: the machine key lives in a reserved sector of the partition, not
+// in a file, so no path names it and no program can open it. It is the
+// second-last of the reserved sectors (the boot sector, FSInfo and their
+// backups sit in the first eight); with fewer than 16 there is none to spare.
+// buf: one sector, in a page of its own (DMA).
+PX_SIDE int fat32_key_sector_io(void* buf, int write) {
+    uint32_t reserved = fat32_fat_lba - (uint32_t)fat32_part_lba;
+    if (!fat32_fat_lba || reserved < 16) return 0;
+    uint64_t lba = (uint64_t)fat32_fat_lba - 2;
+    if (write) return ahci_write(lba, 1, (const uint16_t*)buf) && ahci_flush();
+    return ahci_read(lba, 1, (uint16_t*)buf);
+}

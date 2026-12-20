@@ -24,7 +24,9 @@ struct process;
 #define SYS_CHAN_SEND   75   // h, px_msg_t*: moves the message's handles to the other end
 #define SYS_CHAN_RECV   76   // h, px_msg_t*, timeout ms: bytes; handles land in this table
 #define SYS_GETRANDOM   77   // buf, n (at most 256): n random bytes (stage 43)
-#define SYS_H_END       78
+#define SYS_APP_INFO    78   // px_appinfo_t*: who this program is (stage 44, app.h)
+#define SYS_APP_KEY     79   // context, its length (<= 64), out[32]: this app's key for it
+#define SYS_H_END       80
 
 // Rights
 #define H_READ      0x001   // folder: open, list, stat; channel: receive
@@ -81,5 +83,6 @@ struct pgate;
 void sys_other(struct regs* r);    // any call the main table lacks
 int handle_jail_ok(struct pgate* pg, const char* path);   // path: absolute, normalized
 void handle_process_gone(struct process* p);              // leader reaped (proc_lock held)
+void app_finish(struct process* c);                       // stage 44: entitlements and its folder, before it runs
 
 #endif

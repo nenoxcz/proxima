@@ -31,6 +31,9 @@ KERNEL_LDFLAGS += --symbol-ordering-file=kernel/layout.order --no-warn-symbol-or
 KERNEL_CFLAGS := -target x86_64-none-elf -ffreestanding -mcmodel=kernel \
                  -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra \
                  -Ikernel/include -MMD -MP $(KERNEL_LTO)
+# Stage 44: Monocypher for signature checks (kernel/crypto/kmono.c), and the
+# build's public signing key (build/gen/px_keys.h, from keys/dev.key)
+KERNEL_CFLAGS += -Ithird_party/monocypher -I$(BUILD)/gen -Iabi
 
 # Lock counters for `locks` (taken, waited, wait cycles). make LOCKSTAT=0
 # leaves them out: spin_lock is then the bare exchange. Changing it rebuilds
@@ -137,19 +140,21 @@ LIBC_DIR := $(SYSROOT)/usr
 # BLAKE3 1.8.9 (third_party/, unchanged), plus our SHA-256. BLAKE3 picks
 # portable, SSE4.1 or AVX2 code at run time.
 PXCRYPTO := $(BUILD)/user/crypto/libpxcrypto.a
-LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf chandle.elf ccrypt.elf)
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf chandle.elf ccrypt.elf capp.elf capps.elf)
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \
                -fstack-protector-strong -mno-red-zone -fPIE $(CPU_FLAGS)
+# ccrypt.c takes in tests/crypto_test.c
+$(BUILD)/user/libc/ccrypt.o: tests/crypto_test.c tests/crypto_test_b3.h
 $(BUILD)/user/libc/%.o: user/libc/%.c $(CPU_STAMP)
 	@mkdir -p $(dir $@)
-	$(LIBC_CC) $(LIBC_CFLAGS) -Iuser/crypto -Itests -c $< -o $@
+	$(LIBC_CC) $(LIBC_CFLAGS) -Iuser/crypto -Itests -Iabi -c $< -o $@
 $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2) $(PXCRYPTO)
 	$(LD) -static -pie --no-dynamic-linker -z text -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
 	      $(PXCRYPTO) $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
 
-CRYPTO_INC := -Iuser/crypto -Ithird_party/monocypher -Ithird_party/blake3
+CRYPTO_INC := -Iuser/crypto -Ithird_party/monocypher -Ithird_party/blake3 -Iabi
 B3_DEFS := -DBLAKE3_NO_AVX512
 PXCRYPTO_OBJS := $(addprefix $(BUILD)/user/crypto/,px_crypto.o sha256.o monocypher.o monocypher-ed25519.o \
                  blake3.o blake3_dispatch.o blake3_portable.o blake3_sse2.o blake3_sse41.o blake3_avx2.o)
@@ -211,7 +216,26 @@ $(VK_PROGS): %.elf: $(BUILD)/user/vulkan/%.o $(VK_LIBS) $(ISA_NOTE) $(STRING_AVX
 limine/BOOTX64.EFI:
 	@echo "limine/BOOTX64.EFI is missing. Run: git submodule update --init" && exit 1
 
-proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py
+# Stage 44: every program on the disk is signed (tools/pxsign.c) with the
+# build's own key, made on the first build and kept out of git (keys/). The
+# kernel trusts that key's public half (build/gen/px_keys.h). Which app id
+# and entitlements each program gets: tools/apps.txt.
+PXSIGN := $(BUILD)/pxsign
+SIGN_KEY := keys/dev.key
+$(PXSIGN): tools/pxsign.c abi/appsig.h third_party/monocypher/monocypher.c third_party/monocypher/optional/monocypher-ed25519.c
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -O2 -std=c11 -Wall -Wextra -Iabi -Ithird_party/monocypher -o $@ \
+	    tools/pxsign.c third_party/monocypher/monocypher.c third_party/monocypher/optional/monocypher-ed25519.c
+$(SIGN_KEY): | $(PXSIGN)
+	@mkdir -p keys
+	$(PXSIGN) keygen $@
+	@echo "New signing key in $@ (keep it private; it is not in git)"
+$(BUILD)/gen/px_keys.h: $(SIGN_KEY) $(PXSIGN)
+	@mkdir -p $(BUILD)/gen
+	$(PXSIGN) pubhdr $(SIGN_KEY) $@
+$(BUILD)/kernel/sched/appsig.o: $(BUILD)/gen/px_keys.h
+
+proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img

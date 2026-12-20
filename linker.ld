@@ -39,6 +39,7 @@ SECTIONS
            open+read 6% slower */
         *(.bss.px)
         *(.bss.px_late)
+        *(.bss.px_late2)   /* stage 44+: after every px_late variable */
     } :data
 
     /* New code that runs rarely (PX_COLD: .text.px_cold) and its strings

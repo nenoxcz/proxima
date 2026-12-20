@@ -16,6 +16,7 @@
 #include "random.h"
 #include "kstack.h"
 #include "uvm.h"
+#include "app.h"
 
 // --- ELF64 Structures ---
 #define EI_NIDENT 16
@@ -77,7 +78,7 @@ typedef struct {
     uint32_t size;
 } elf_src_t;
 
-static int src_copy(const elf_src_t* s, uint64_t off, void* dst, uint64_t len) {
+__attribute__((always_inline)) static inline int src_copy(const elf_src_t* s, uint64_t off, void* dst, uint64_t len) {
     if (off > s->size || len > s->size - off) return 0;
     if (s->fc) return fcache_copy(s->fc, (uint32_t)off, dst, (uint32_t)len) == len;
     memcpy(dst, s->buf + off, len);
@@ -85,7 +86,7 @@ static int src_copy(const elf_src_t* s, uint64_t off, void* dst, uint64_t len) {
 }
 
 // The page table entry for virt, making the tables on the way if needed
-static uint64_t* pte_for(uint64_t* pml4, uint64_t virt) {
+__attribute__((always_inline)) static inline uint64_t* pte_for(uint64_t* pml4, uint64_t virt) {
     uint64_t* pdpt = vmm_get_next_level(pml4, (virt >> 39) & 0x1FF, 1);
     uint64_t* pd = pdpt ? vmm_get_next_level(pdpt, (virt >> 30) & 0x1FF, 1) : NULL;
     uint64_t* pt = pd ? vmm_get_next_level(pd, (virt >> 21) & 0x1FF, 1) : NULL;
@@ -100,7 +101,9 @@ static uint64_t* pte_for(uint64_t* pml4, uint64_t virt) {
 // is writable, or holds zero fill, or is shared by two segments that
 // disagree, gets a private page of its own. A page that two segments share
 // is filled once, not allocated twice.
-static int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph, uint64_t v) {
+// always_inline: its one caller is spawn_elf_process, which took it in up to
+// stage 43; outlined, it landed at the end of .text and moved .rodata on
+__attribute__((always_inline)) static inline int load_page(uint64_t* pml4, const elf_src_t* src, const Elf64_Phdr* ph, uint64_t v) {
     uint64_t* pte = pte_for(pml4, v);
     if (!pte) return 0;
     int writable = (ph->p_flags & PF_W) != 0;
@@ -242,6 +245,10 @@ PX_COLD static void log_loaded(const char* full, uint64_t entry, uint64_t t_star
     write_serial("\n");
 }
 
+PX_SIDE static int app_read(void* ctx, uint64_t off, void* dst, uint64_t len) {
+    return src_copy((const elf_src_t*)ctx, off, dst, len);
+}
+
 PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     uint64_t t_start = elf_rdtsc();
     // Its name is the last part of the path
@@ -299,6 +306,14 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     // Built for a newer CPU than this one: refuse here with a reason, rather
     // than let it stop on its first instruction this CPU lacks
     if (isa_refused(&src, phdr, eh.e_phnum)) return NULL;   // (it lets go of src)
+    // Stage 44: who it is (signature block at the end of the file, app.h).
+    // A broken signature means it does not run at all.
+    appid_t* app = NULL;
+    if (app_verify(app_read, &src, size, src.fc, &app) < 0) {
+        kfree(src.buf);
+        fcache_put(src.fc);
+        return NULL;
+    }
     // ASLR for position-independent programs (static-pie, linked at 0): the
     // whole image moves to a random 64 KB step in 1-3 GB, out of the way of
     // mapped files (256 MB-1 GB) and memory blocks (above 4 GB). The C
@@ -314,6 +329,7 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     if (!pml4_phys) {
         write_serial("[ELF] Failed to create process PML4\n");
         kfree(src.buf);
+        kfree(app);
         fcache_put(src.fc);
         return NULL;
     }
@@ -326,7 +342,8 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
             ph->p_memsz > ELF_LOAD_TOP || ph->p_vaddr > ELF_LOAD_TOP - ph->p_memsz) {
             write_serial("[ELF] Segment out of range\n");
             kfree(src.buf);
-            fcache_put(src.fc);
+            kfree(app);
+        fcache_put(src.fc);
             return NULL;   // (the half-built page tables are small; left as is)
         }
         uint64_t start = ph->p_vaddr & ~0xFFFULL;
@@ -335,7 +352,8 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
             if (!load_page(pml4, &src, ph, v)) {
                 write_serial("[ELF] Failed to load a page\n");
                 kfree(src.buf);
-                fcache_put(src.fc);
+                kfree(app);
+        fcache_put(src.fc);
                 return NULL;
             }
         }
@@ -349,7 +367,7 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     uint8_t* top_page = NULL;
     for (int i = 1; i <= USER_STACK_PAGES; i++) {
         void* sp = pmm_alloc_zeroed();
-        if (!sp) { fcache_put(src.fc); return NULL; }
+        if (!sp) { kfree(app); fcache_put(src.fc); return NULL; }
         if (i == 1) top_page = (uint8_t*)((uint64_t)sp + HHDM_OFFSET);
         vmm_map_page(pml4, stack_top - (uint64_t)i * 4096, (uint64_t)sp,
                      PTE_PRESENT | PTE_WRITE | PTE_USER | pte_nx);
@@ -394,6 +412,7 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     process_t* proc = (process_t*)kmalloc(sizeof(process_t));
     if (!proc) {
         kfree(elf_buf);
+        kfree(app);
         fcache_put(src.fc);
         return NULL;
     }
@@ -419,8 +438,19 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     if (!proc->kernel_stack) {
         kfree(proc);
         kfree(elf_buf);
+        kfree(app);
         fcache_put(src.fc);
         return NULL;
+    }
+    // Its identity goes when it does (kstack_free -> handle_process_gone)
+    if (app) {
+        if (app_attach(proc, app) < 0) {
+            kstack_free(proc->kernel_stack);
+            kfree(proc);
+            fcache_put(src.fc);
+            return NULL;
+        }
+        kstack_set_owner(proc->kernel_stack, proc);
     }
     uint8_t* kstack_top = (uint8_t*)proc->kernel_stack + KERNEL_STACK_SIZE;
     struct regs* r = (struct regs*)(kstack_top - sizeof(struct regs));

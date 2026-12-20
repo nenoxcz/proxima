@@ -90,7 +90,7 @@ int px_seal(uint8_t* out, const uint8_t key[32], const void* ad, size_t adlen, c
     return 0;
 }
 
-int px_open(uint8_t* plain, const uint8_t key[32], const void* ad, size_t adlen, const uint8_t* in, size_t inlen) {
+int px_unseal(uint8_t* plain, const uint8_t key[32], const void* ad, size_t adlen, const uint8_t* in, size_t inlen) {
     if (inlen < PX_SEAL_EXTRA) return -1;
     return px_aead_open(plain, in + PX_AEAD_NONCE, key, in, ad, adlen, in + PX_SEAL_EXTRA, inlen - PX_SEAL_EXTRA);
 }
@@ -265,3 +265,103 @@ int px_pwhash_verify(const char* s, const char* password, size_t plen) {
     px_wipe(got, sizeof got);
     return r;
 }
+
+// --- App identity and secrets (stage 44) --------------------------------------
+
+#ifdef PX_CRYPTO_HOST
+int px_app_info(px_appinfo_t* out) { (void)out; return -1; }
+int px_app_key(uint8_t key[32], const char* context) { (void)key; (void)context; return -1; }
+int px_secret_store(const char* name, const void* data, size_t n) { (void)name; (void)data; (void)n; return -1; }
+long px_secret_load(const char* name, void* buf, size_t room) { (void)name; (void)buf; (void)room; return -1; }
+#else
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static long px_sys3(long nr, long a, long b, long c) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return ret;
+}
+
+int px_app_info(px_appinfo_t* out) {
+    return px_sys3(78, (long)out, 0, 0) == 0 ? 0 : -1;    // SYS_APP_INFO
+}
+
+int px_app_key(uint8_t key[32], const char* context) {
+    size_t n = strlen(context);
+    if (n > APP_KEY_CTX_MAX) return -1;
+    return px_sys3(79, (long)context, (long)n, (long)key) == 0 ? 0 : -1;   // SYS_APP_KEY
+}
+
+static int secret_name_ok(const char* name) {
+    size_t n = strlen(name);
+    if (n == 0 || n > 40) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) return 0;
+    }
+    return name[0] != '.';
+}
+
+// The file and the key for one secret
+static int secret_where(const char* name, char path[160], uint8_t key[32]) {
+    if (!secret_name_ok(name)) return -1;
+    px_appinfo_t in;
+    if (px_app_info(&in) || !in.is_signed) return -1;
+    char ctx[64];
+    snprintf(ctx, sizeof ctx, "secret:%s", name);
+    if (px_app_key(key, ctx)) return -1;
+    snprintf(path, 160, "%s/SECRETS/%s.sec", in.home, name);
+    return 0;
+}
+
+int px_secret_store(const char* name, const void* data, size_t n) {
+    char path[160];
+    uint8_t key[32];
+    if (n > PX_SECRET_MAX || secret_where(name, path, key)) return -1;
+    uint8_t* box = (uint8_t*)malloc(n + PX_SEAL_EXTRA);
+    if (!box) { px_wipe(key, sizeof key); return -1; }
+    // the name is bound in too: a sealed file renamed to another secret won't open
+    int rc = px_seal(box, key, name, strlen(name), data, n);
+    px_wipe(key, sizeof key);
+    if (!rc) {
+        char dir[160];
+        snprintf(dir, sizeof dir, "%s", path);
+        *strrchr(dir, '/') = 0;
+        char* home_end = strrchr(dir, '/');
+        *home_end = 0;
+        mkdir(dir, 0700);                 // its folder (a system tool's is made here)
+        *home_end = '/';
+        mkdir(dir, 0700);                 // SECRETS
+        FILE* f = fopen(path, "wb");
+        rc = -1;
+        if (f) {
+            if (fwrite(box, 1, n + PX_SEAL_EXTRA, f) == n + PX_SEAL_EXTRA && fflush(f) == 0 &&
+                fsync(fileno(f)) == 0) rc = 0;
+            if (fclose(f)) rc = -1;
+        }
+    }
+    free(box);
+    return rc;
+}
+
+long px_secret_load(const char* name, void* buf, size_t room) {
+    char path[160];
+    uint8_t key[32];
+    if (secret_where(name, path, key)) return -1;
+    long got = -1;
+    uint8_t* box = (uint8_t*)malloc(PX_SECRET_MAX + PX_SEAL_EXTRA);
+    FILE* f = fopen(path, "rb");
+    if (box && f) {
+        size_t n = fread(box, 1, PX_SECRET_MAX + PX_SEAL_EXTRA, f);
+        if (n >= PX_SEAL_EXTRA && n - PX_SEAL_EXTRA <= room &&
+            px_unseal((uint8_t*)buf, key, name, strlen(name), box, n) == 0)
+            got = (long)(n - PX_SEAL_EXTRA);
+    }
+    if (f) fclose(f);
+    free(box);
+    px_wipe(key, sizeof key);
+    return got;
+}
+#endif

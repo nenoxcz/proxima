@@ -10,7 +10,24 @@ set CLANG="C:\Program Files\LLVM\bin\clang.exe"
 set LLD="C:\Program Files\LLVM\bin\ld.lld.exe"
 set QEMU="C:\Program Files\qemu\qemu-system-x86_64.exe"
 
-set KCFLAGS=-target x86_64-none-elf -ffreestanding -mcmodel=kernel -mno-red-zone -mgeneral-regs-only -O2 -flto -Wall -Wextra -Ikernel\include
+set KCFLAGS=-target x86_64-none-elf -ffreestanding -mcmodel=kernel -mno-red-zone -mgeneral-regs-only -O2 -flto -Wall -Wextra -Ikernel\include -Ithird_party\monocypher -Iabi -Ibuild\gen
+
+:: Stage 44: the signing tool, this machine's signing key (keys\dev.key, not in
+:: git) and its public half for the kernel (build\gen\px_keys.h)
+echo Building the signing tool...
+if not exist build\gen mkdir build\gen
+%CLANG% -O2 -Iabi -Ithird_party\monocypher tools\pxsign.c third_party\monocypher\monocypher.c third_party\monocypher\optional\monocypher-ed25519.c -o build\pxsign.exe
+if %ERRORLEVEL% neq 0 (
+    echo Signing tool compilation failed.
+    exit /b %ERRORLEVEL%
+)
+if not exist keys mkdir keys
+if not exist keys\dev.key build\pxsign.exe keygen keys\dev.key
+build\pxsign.exe pubhdr keys\dev.key build\gen\px_keys.h
+if %ERRORLEVEL% neq 0 (
+    echo Signing key setup failed.
+    exit /b %ERRORLEVEL%
+)
 
 :: Compile bootloader
 echo Compiling bootloader...

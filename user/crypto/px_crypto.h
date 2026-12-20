@@ -46,7 +46,7 @@ int px_aead_open(uint8_t* plain, const uint8_t mac[16], const uint8_t key[32], c
 // The easy form: out = nonce (random) | mac | cipher, n + PX_SEAL_EXTRA bytes
 #define PX_SEAL_EXTRA (PX_AEAD_NONCE + PX_AEAD_MAC)
 int px_seal(uint8_t* out, const uint8_t key[32], const void* ad, size_t adlen, const void* plain, size_t n);
-int px_open(uint8_t* plain, const uint8_t key[32], const void* ad, size_t adlen, const uint8_t* in, size_t inlen);
+int px_unseal(uint8_t* plain, const uint8_t key[32], const void* ad, size_t adlen, const uint8_t* in, size_t inlen);
 
 // Signatures, Ed25519 (RFC 8032)
 void px_sign_keypair(uint8_t secret[64], uint8_t pub[32], const uint8_t seed[32]);   // seed: 32 random bytes
@@ -73,5 +73,21 @@ int px_pwhash_verify(const char* stored, const char* password, size_t plen);   /
 int px_argon2id(uint8_t* out, uint32_t outlen, const void* pass, uint32_t plen,
                 const void* salt, uint32_t slen, const void* secret, uint32_t seclen,
                 const void* ad, uint32_t adlen, uint32_t kib, uint32_t passes, uint32_t lanes);
+
+// --- App identity and secrets (stage 44) --------------------------------------
+// Who this program is: signed by a key the kernel trusts, its app id, its
+// entitlements and its own folder (/APPS/<id>; /APPS/UNSIGNED when unsigned).
+#include "appsig.h"
+int px_app_info(px_appinfo_t* out);                       // 0, or -1
+// A 32-byte key only this app gets, for this context (at most 64 bytes),
+// derived by the kernel from the machine key and the app's identity. The
+// same app gets the same key after a reboot; unsigned programs get none.
+int px_app_key(uint8_t key[32], const char* context);     // 0, or -1
+// Secrets kept sealed (XChaCha20-Poly1305) with the app's key in its folder,
+// SECRETS/<name>.sec. Another program can copy the file but not open it.
+// name: a-z 0-9 . - _, up to 40.
+int px_secret_store(const char* name, const void* data, size_t n);   // 0, or -1
+long px_secret_load(const char* name, void* buf, size_t room);      // bytes, or -1
+#define PX_SECRET_MAX 4096
 
 #endif

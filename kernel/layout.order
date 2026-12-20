@@ -132,6 +132,7 @@ c_rmdir
 c_mv
 cmd_cat
 cmd_run
+cmd_run_pad
 c_ps
 cmd_kill
 c_mem
@@ -246,12 +247,12 @@ send_room
 close_locked
 spawn_elf_process
 elf_loader_pad
-spin_lock_slow.593
+spin_lock_slow.594
 hailmary_plan
 sched_now_ms
 sched_init_process
 sched_add
-spin_lock_slow.610
+spin_lock_slow.613
 schedule
 settle
 send_home

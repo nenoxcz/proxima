@@ -1,0 +1,10 @@
+# Who each program on the disk is (stage 44, tools/make_esp.py signs them).
+# program      app id                entitlements
+#
+# Entitlements: fs-read fs-write spawn net kill admin (the abilities it may
+# keep; its parent's are and'ed in), all (those six), fs-all (not kept in
+# its own folder /APPS/<id>: system tools and tests that use the whole disk).
+# A program not listed: the * line, with <name> its file name.
+capp.elf       proxima.test.capp     fs-read fs-write
+capps.elf      proxima.test.capps    all fs-all
+*              proxima.<name>        all fs-all

@@ -18,6 +18,43 @@ def make_dir_entry(name, ext, attr, cluster, size):
     entry[28:32] = size.to_bytes(4, 'little')
     return entry
 
+# Stage 44: every program goes on the disk signed (tools/pxsign.c, tools/apps.txt)
+ENT_BITS = {"fs-read": 0x01, "fs-write": 0x02, "spawn": 0x04, "net": 0x08,
+            "kill": 0x10, "admin": 0x20, "all": 0x3F, "fs-all": 0x100}
+
+def load_apps():
+    apps = {}
+    with open("tools/apps.txt") as f:
+        for line in f:
+            line = line.split("#")[0].split()
+            if not line:
+                continue
+            ent = 0
+            for w in line[2:]:
+                ent |= ENT_BITS[w]
+            apps[line[0]] = (line[1], ent)
+    return apps
+
+def sign(fname, data):
+    import subprocess, tempfile
+    apps = load_apps()
+    app_id, ent = apps.get(fname, apps["*"])
+    app_id = app_id.replace("<name>", fname.rsplit(".", 1)[0].lower())
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in")
+        dst = os.path.join(d, "out")
+        with open(src, "wb") as f:
+            f.write(data)
+        tool = os.path.join("build", "pxsign.exe" if os.name == "nt" else "pxsign")
+        subprocess.run([tool, "sign", os.path.join("keys", "dev.key"),
+                        app_id, hex(ent), src, dst], check=True)
+        with open(dst, "rb") as f:
+            return f.read()
+
+def read_program(fname):
+    with open(fname, "rb") as f:
+        return sign(fname, f.read())
+
 def main():
     print("[make_esp] Creating 64MB GPT disk image with FAT32 ESP (proxima.img)...")
     sector_size = 512
@@ -177,32 +214,19 @@ def main():
         cfg_data = f.read()
     with open("kernel.elf", "rb") as f:
         kernel_data = f.read()
-    with open("hello.elf", "rb") as f:
-        hello_data = f.read()
-    with open("spin.elf", "rb") as f:
-        spin_data = f.read()
-    with open("nap.elf", "rb") as f:
-        nap_data = f.read()
-    with open("bench.elf", "rb") as f:
-        bench_data = f.read()
-    with open("storm.elf", "rb") as f:
-        storm_data = f.read()
-    with open("perm.elf", "rb") as f:
-        perm_data = f.read()
-    with open("udp.elf", "rb") as f:
-        udp_data = f.read()
-    with open("netwait.elf", "rb") as f:
-        netwait_data = f.read()
-    with open("tcp.elf", "rb") as f:
-        tcp_data = f.read()
-    with open("httpd.elf", "rb") as f:
-        httpd_data = f.read()
-    with open("matmul.elf", "rb") as f:
-        matmul_data = f.read()
-    with open("pages.elf", "rb") as f:
-        pages_data = f.read()
-    with open("vmtest.elf", "rb") as f:
-        vmtest_data = f.read()
+    hello_data = read_program("hello.elf")
+    spin_data = read_program("spin.elf")
+    nap_data = read_program("nap.elf")
+    bench_data = read_program("bench.elf")
+    storm_data = read_program("storm.elf")
+    perm_data = read_program("perm.elf")
+    udp_data = read_program("udp.elf")
+    netwait_data = read_program("netwait.elf")
+    tcp_data = read_program("tcp.elf")
+    httpd_data = read_program("httpd.elf")
+    matmul_data = read_program("matmul.elf")
+    pages_data = read_program("pages.elf")
+    vmtest_data = read_program("vmtest.elf")
         
     def allocate_file(data):
         nonlocal next_cluster
@@ -301,10 +325,9 @@ def main():
     root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x00, vmtest_cluster, vmtest_size)
     # Programs built on mlibc, when they were built (see the Makefile)
     slot = 1
-    for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf"):
+    for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf", "capp.elf", "capps.elf"):
         if os.path.exists(fname):
-            with open(fname, "rb") as f:
-                cl, sz = allocate_file(f.read())
+            cl, sz = allocate_file(read_program(fname))
             base, ext = fname.upper().split(".")
             root2_data[slot * 32:(slot + 1) * 32] = make_dir_entry(base, ext, 0x00, cl, sz)
             slot += 1

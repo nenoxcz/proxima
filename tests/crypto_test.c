@@ -143,8 +143,8 @@ int main(void) {
     // The Proxima layer
     uint8_t sealed[200], opened[200];
     check(px_seal(sealed, k32, "x", 1, "secret message", 14) == 0, "seal");
-    check(px_open(opened, k32, "x", 1, sealed, 14 + PX_SEAL_EXTRA) == 0 && !memcmp(opened, "secret message", 14), "open");
-    check(px_open(opened, k32, "y", 1, sealed, 14 + PX_SEAL_EXTRA) == -1, "open with other ad refused");
+    check(px_unseal(opened, k32, "x", 1, sealed, 14 + PX_SEAL_EXTRA) == 0 && !memcmp(opened, "secret message", 14), "open");
+    check(px_unseal(opened, k32, "y", 1, sealed, 14 + PX_SEAL_EXTRA) == -1, "open with other ad refused");
     char str[PX_PWHASH_STR];
     check(px_pwhash_params(str, "hunter2", 7, 256, 2, 1) == 0 && !strncmp(str, "$argon2id$v=19$m=256,t=2,p=1$", 29), "password string");
     check(px_pwhash_verify(str, "hunter2", 7) == 0, "password verifies");

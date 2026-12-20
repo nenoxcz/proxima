@@ -80,6 +80,7 @@ int fat32_list_dir(uint32_t dir, uint32_t from, fat32_list_fn fn, void* ctx, uin
 // How many times the cluster was freed (mod 256): with the first cluster
 // and size it tells one file apart from a later one in the same place
 uint8_t fat32_cluster_gen(uint32_t cluster);
+int fat32_key_sector_io(void* buf, int write);   // stage 44: machine key sector
 int fat32_stat_gen(const char* path, uint32_t* out_cluster,
                    uint32_t* out_size, uint8_t* out_attr, uint8_t* out_gen);
 void fat32_space(uint64_t* free_bytes, uint64_t* total_bytes);

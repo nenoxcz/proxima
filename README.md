@@ -20,6 +20,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 권한 (Rabbit Gate) | 프로그램마다 uid와 능력 비트 (읽기, 쓰기, 실행, 네트워크, 종료, 관리), 시스템 콜마다 AND 한 번으로 확인 |
 | 권한 핸들 (Key Hop) | 프로세스마다 핸들 표: 폴더, 다른 프로세스, 채널 끝을 권한 (읽기, 쓰기, 실행, 건네기, 복사, 회수, 기다리기, 멈추기)과 함께 쥠. 핸들 값은 프로세스마다 다른 무작위 키로 섞여 다른 프로세스에서는 아무 뜻이 없고, 닫힌 핸들은 세대 값으로 되살아나지 않음. 권한은 줄이기만, 만료 시간, 회수하면 모든 복사본이 한꺼번에 무효. 채널로 핸들 옮기기, 핸들을 주며 프로그램 시작, 폴더 안에 가둬 시작 (그 밖의 경로는 거부) |
 | 암호 (libpxcrypto) | 프로그램용 암호 라이브러리: 서명 (Ed25519), 암호화 (XChaCha20-Poly1305), 키 교환 (X25519), 해시 (BLAKE3, SHA-256, HMAC), 비밀번호 해시 (Argon2id, 솔트 포함 문자열). 검증된 공개 구현 위에 Proxima 쪽 포장 (봉인, 키 유도, 상수 시간 비교, 쓰고 난 비밀 지우기)만 얹음. 커널은 `getrandom` (77번 호출)으로 ChaCha20 난수를 줌. BLAKE3는 CPU에 맞춰 SSE2·SSE4.1·AVX2 중에 고름 |
+| 앱 신원과 샌드박스 (Sign Hop) | 디스크의 모든 프로그램은 빌드 때 서명됨 (끝에 붙는 256바이트: 앱 이름, 권한 목록, BLAKE2b 요약, Ed25519 서명). 커널은 실행 전에 검사해서 한 바이트라도 바뀐 프로그램은 실행하지 않고, 서명 없는 프로그램은 `/APPS/UNSIGNED` 폴더 안에서 파일만 쓰게 함. 서명된 앱은 받은 권한 목록만큼만 갖고 자기 폴더 `/APPS/<이름>`에 갇힘 (시스템 도구는 예외로 표시). 앱마다 기계 키에서 유도한 자기만의 키, 그 키로 봉인하는 비밀 저장소 (`px_secret_store`): 다른 프로그램이 파일을 복사해도 열지 못함. 검사 결과는 파일 캐시에 묶어 두 번째 실행부터는 다시 해시하지 않음 |
 | 하드웨어 방어 | NX와 W^X (어떤 페이지도 쓰기와 실행이 동시에 안 됨, JIT는 쓰기로 만들고 실행으로 바꿈), 커널 코드는 읽기 전용, SMEP·SMAP (커널이 프로그램 메모리를 건드리는 곳은 사용자 주소 검사 뒤로 모음), 스택 카나리 (프로그램은 `AT_RANDOM`, 커널은 `make KSSP=1`로 부팅마다 무작위), 커널 스택 아래 16 KB 가드와 이중 오류 전용 스택, ASLR (C 프로그램은 static-pie로 코드·스택·힙·mmap 모두 실행마다 다른 자리), 커널 난수는 RDSEED/RDRAND를 섞은 ChaCha20 |
 | 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보내고, 닫을 때도 그 쓰기가 끝나길 기다리지 않음 (버퍼는 파일 시스템이 넘겨받아 쓰기가 끝나면 돌려줌). 디렉터리 항목은 기다리지 않고 메모리에 모았다가 쉴 때 정해진 순서 (데이터·FAT → 디스크 캐시 비우기 → 항목 → 캐시 비우기 → 지운 공간 반납)로 내보내서, 전원이 나가도 파일 시스템이 깨지지 않음 (`tools/crashcheck.py`로 끊길 수 있는 상태 수천 개를 확인), `fsync`·`fdatasync`·`sync`는 그때까지의 저장을 정전에도 남게 함, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, NCQ로 명령 32개까지 한꺼번에, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎, 기다리는 프로그램이 없으면 끄는 알림 줄이기), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
@@ -50,7 +51,7 @@ GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 | LLVM compiler-rt builtins | Apache 2.0 + LLVM 예외 | 설치된 clang에 딸린 `libclang_rt.builtins`를 C++ 프로그램에 함께 묶음 |
 | [Limine](https://github.com/limine-bootloader/limine) 부트로더 바이너리 | BSD-2 | 서브모듈로 받아 디스크 이미지에만 넣음 |
 | ChaCha20 (D. J. Bernstein, [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439)) | 알고리즘 (코드는 직접 씀) | 커널 난수 `kernel/arch/random.c`. RFC 8439의 블록 함수를 보고 직접 썼고, 키를 쓸 때마다 바꾸는 방식 (fast key erasure, Bernstein의 글)으로 돌림 |
-| [Monocypher](https://monocypher.org/) 4.0.3 (Loup Vaillant 외) | BSD-2-Clause 또는 CC0-1.0 | XChaCha20-Poly1305, X25519, Ed25519, Argon2id. `third_party/monocypher/`에 고치지 않고 넣음 (`LICENCE.md`) |
+| [Monocypher](https://monocypher.org/) 4.0.3 (Loup Vaillant 외) | BSD-2-Clause 또는 CC0-1.0 | XChaCha20-Poly1305, X25519, Ed25519, Argon2id. `third_party/monocypher/`에 고치지 않고 넣음 (`LICENCE.md`). 커널도 프로그램 서명 검사에 같은 파일을 씀 (`kernel/crypto/`) |
 | [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.9 C 구현 (Jack O'Connor 외) | CC0-1.0 또는 Apache 2.0 | BLAKE3 해시. `third_party/blake3/`에 고치지 않고 넣음 (`LICENSE_CC0`, `LICENSE_A2`) |
 | SHA-256 ([FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)), HMAC ([RFC 2104](https://www.rfc-editor.org/rfc/rfc2104)) | 알고리즘 (코드는 직접 씀) | `user/crypto/sha256.c` |
 | [QEMU](https://www.qemu.org/) `blklogwrites` 블록 드라이버 | GPL-2.0 | 코드는 넣지 않음. 정전 시험 때 QEMU가 디스크 쓰기와 캐시 비우기를 차례대로 기록하게 하는 데만 씀 (`tools/crashcheck.py`가 그 기록을 읽음) |
@@ -79,6 +80,9 @@ third_party/libcxx-proxima/build.sh  # (선택) libc++. cmake, clang 20, lld 20 
 third_party/swiftshader-proxima/build.sh  # (선택) Vulkan. libc++ 다음에, python3도 필요
 make                                  # libc++가 있으면 cxxtest, SwiftShader가 있으면 vkdemo도 이미지에 들어감
 ```
+
+처음 빌드할 때 이 컴퓨터만의 서명 키가 `keys/dev.key`에 생긴다 (git에는 들어가지 않으니 남에게 주지 말 것).
+커널은 그 키로 서명된 프로그램만 서명된 앱으로 본다. 프로그램마다 앱 이름과 권한은 `tools/apps.txt`에 있다.
 
 서브모듈 없이 받았다면 `git submodule update --init`. 코어 수는 `make run SMP=2`처럼 바꾼다.
 Windows에서는 `build.bat`.
@@ -149,6 +153,7 @@ memchr, strlen, strchr을 AVX2 32바이트 판으로 링크한다 (고르는 검
 | `perm` | 권한 검사 시험 (관리자 13개, 일반 사용자 15개) |
 | `chandle` | 권한 핸들 시험 (폴더 핸들, 권한 줄이기, 만료, 회수, 채널로 핸들 옮기기, 폴더에 갇힌 자식, 멈추기) |
 | `ccrypt` | 암호 라이브러리 시험: 공개 시험 벡터 (RFC 8032, 7748, 9106, 4231, FIPS 180-4, BLAKE3 공식 벡터 35개, XChaCha 초안 A.3.1)와 속도 |
+| `capps`, `capp` | 앱 신원 시험: `capps`가 `capp`을 서명된 채로, 서명을 잘라낸 채로, 코드·앱 이름·권한·서명을 한 바이트씩 바꾼 채로 실행해 봄. `capp`은 자기 폴더 밖을 못 보는지, 앱 키와 비밀 저장소가 되는지 확인하고, `capps`는 정보 탈취 프로그램처럼 `capp`의 비밀 파일을 복사해 열어 봄 |
 | `udp` | 호스트와 UDP 주고받기, ping 10번 |
 | `netwait` | 오지 않는 UDP를 3초 기다림 (기다리는 동안 CPU를 쓰지 않는지 확인) |
 | `tcp` | 호스트 10.0.2.2:7778에 TCP로 256KB 보내고 되돌아온 바이트 비교 (속도를 잴 때는 호스트 에코 서버에 TCP_NODELAY를 켬, 안 켜면 40 ms씩 멈춤) |

@@ -42,6 +42,8 @@
 #include "spinlock.h"
 #include "px_cold.h"
 #include "kstack.h"
+#include "serial.h"
+#include "app.h"
 
 #define PX_EPIPE 32
 
@@ -430,6 +432,48 @@ PX_SIDE void handle_process_gone(process_t* p) {
     kfree(p->ht);
     p->ht = NULL;
     kfree(pg);
+    app_forget(p);
+}
+
+// Stage 44: what c may do now that we know who it is (app.h). Its abilities
+// are cut to its entitlements (an unsigned program keeps only reading and
+// writing files). Unless its parent already keeps it in a folder, or it is a
+// system tool (APP_ENT_FS_ALL), it is kept in its own: /APPS/<id> (made on
+// its first run), or /APPS/UNSIGNED, which it also starts in. Call before
+// c runs.
+PX_SIDE void app_finish(process_t* c) {
+    appid_t* a = app_of(c);
+    c->caps &= a ? (a->ent & APP_ENT_CAPS) : (uint32_t)(CAP_FS_READ | CAP_FS_WRITE);
+    if (c->pg) return;
+    if (a && (a->ent & APP_ENT_FS_ALL)) return;
+    char home[FS_PATH_MAX];
+    app_home(a, home);
+    int len = 0;
+    while (home[len]) len++;
+    fat32_mkdir(PX_STR("/APPS"), 0);            // there already: fine
+    int rc = fat32_mkdir(home, 0);
+    kobj_t* j = obj_new(KO_DIR);
+    struct pgate* pg = (struct pgate*)kmalloc(sizeof *pg);
+    if (!j || !pg || (rc != FSE_OK && rc != FSE_EXISTS)) {
+        // no folder to keep it in: no files at all
+        kfree(j);
+        kfree(pg);
+        c->caps &= ~(uint32_t)(CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN);
+        write_serial(PX_STR("[APP] no folder for it: it gets no files\n"));
+        return;
+    }
+    j->dir.len = len;
+    memcpy(j->dir.path, home, (size_t)len + 1);
+    pg->jail = j;
+    pg->ogen = j->gen;
+    pg->rights = H_READ | H_WRITE | ((c->caps & CAP_SPAWN) ? H_EXEC : 0);
+    memcpy(c->cwd, home, (size_t)len + 1);
+    c->pg = pg;
+    write_serial(PX_STR("[APP] "));
+    write_serial(a ? a->id : PX_STR("unsigned program"));
+    write_serial(PX_STR(" kept in "));
+    write_serial(home);
+    write_serial(PX_STR("\n"));
 }
 
 PX_SIDE static long h_spawn(process_t* g, uint64_t up, uint64_t uopts) {
@@ -531,6 +575,7 @@ PX_SIDE static long h_spawn(process_t* g, uint64_t up, uint64_t uopts) {
     po->refs++;                 // one for the child, one for the parent's handle
     c->pobj = po;
     spin_unlock_irqrestore(&h_lock, fl);
+    app_finish(c);
     kstack_set_owner(c->kernel_stack, c);   // the reaper lets its handles go
     sched_add(c);
     return h_add(g, po, H_WAIT | H_KILL | H_TRANSFER | H_DUP, 0);
@@ -833,6 +878,8 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     case SYS_CHAN_CREATE: ret = chan_create(g, r->rdi); break;
     case SYS_CHAN_SEND:   ret = chan_send(g, a, r->rsi); break;
     case SYS_GETRANDOM:   ret = get_random(r->rdi, r->rsi); break;
+    case SYS_APP_INFO:    ret = app_sys_info(g, r->rdi); break;
+    case SYS_APP_KEY:     ret = app_sys_key(g, r->rdi, r->rsi, r->rdx); break;
     default:              ret = chan_recv(g, a, r->rsi, r->rdx); break;
     }
     me->in_sys = 0;

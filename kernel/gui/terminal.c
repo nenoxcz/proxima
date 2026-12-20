@@ -1,3 +1,4 @@
+#include "handle.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "serial.h"
@@ -742,6 +743,15 @@ static int cmd_cat(const char* arg) {
     return 1;
 }
 
+// It runs as whoever started it, with at most its entitlements, in its own
+// folder (stage 44: app_finish)
+PX_SIDE static void start_as_shell(process_t* proc) {
+    proc->uid = sh_uid;
+    proc->caps = sh_caps;
+    app_finish(proc);
+    sched_add(proc);
+}
+
 static int cmd_run(const char* arg) {
     char w[FS_PATH_MAX];
     int n = arg_word(&arg, w, FS_PATH_MAX - 4);
@@ -757,14 +767,15 @@ static int cmd_run(const char* arg) {
     if (!slash && sh_cwd[0] && !fat32_find_file(path, &cl, &sz)) fs_path_join(NULL, w, path, sizeof path);
     process_t* proc = spawn_elf_process(path, sh_cwd);
     if (!proc) { terminal_puts("Failed to load program.\n"); return 0; }
-    proc->uid = sh_uid;            // it runs as whoever started it
-    proc->caps = sh_caps;
-    sched_add(proc);
+    start_as_shell(proc);
     terminal_puts("Started PID ");
     terminal_putnum((uint64_t)proc->id);
     terminal_putc('\n');
     return 1;
 }
+
+// cmd_run lost 24 bytes to start_as_shell (stage 44): the code after it stays put
+PX_PAD(cmd_run_pad, 24)
 
 static void terminal_putpad(uint64_t v, int width) {
     char tmp[24];

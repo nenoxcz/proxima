@@ -13,3 +13,6 @@ image/
 serial.log
 screenshot.ppm
 NvVars
+
+# Stage 44: the build signing key (tools/pxsign.c). Keep it private.
+keys/
