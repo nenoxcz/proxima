@@ -3,6 +3,9 @@
 // handles over a channel, and starts copies of itself: one kept inside the
 // folder HBOX (a jail), one that only sleeps and is stopped through its
 // process handle. A child knows it is one because it has start handles.
+// Stage 47 (Pass Hop): file handles, open files and TCP listeners moved
+// between processes, the last part handed to a child kept in PBOX with no
+// network ability.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +51,178 @@ static long recv_text(long ch, char* buf, unsigned cap, int* hs, unsigned* nh, l
     return n;
 }
 
+static long read_fd(long fd, char* buf, long cap) {
+    long n = px_read(fd, buf, cap - 1);
+    buf[n > 0 ? n : 0] = 0;
+    return n;
+}
+
+// Stage 47: a child kept in /PBOX, without CAP_NET, given a file handle to a
+// file outside its folder, an open file half read, and a TCP listener
+static int pass_child(long ch, const char* msg, int* hs, unsigned nh) {
+    who = "HPASS";
+    char buf[256];
+    int tcp = !strncmp(msg, "pass tcp", 8);
+    int conn = !strcmp(msg, "pass tcp conn");
+    check(nh == (conn ? 4u : tcp ? 3u : 2u), "got the handles", nh);
+    check(px_open("/PSECRET.TXT") < 0, "file outside its folder refused by path", 0);
+    long fd = px_h_fopen(hs[0], PX_HF_READ);
+    check(fd >= 0 && read_fd(fd, buf, sizeof buf) == 6 && !strcmp(buf, "secret"), "but opens through the file handle it was given", fd);
+    if (fd >= 0) px_close(fd);
+    check(px_h_fopen(hs[0], PX_HF_REPLACE) == PX_EPERM, "read-only file handle can't write", 0);
+    long fd2 = px_h_fdtake(hs[1]);
+    check(fd2 >= 0 && read_fd(fd2, buf, sizeof buf) == 6 && !strcmp(buf, "cument"), "taken open file goes on where the parent stopped", fd2);
+    if (fd2 >= 0) px_close(fd2);
+    if (tcp) {
+        long s = px_h_tcptake(hs[2]);
+        check(s >= 0, "took the listener", s);
+        check(px_tcp_listen(47013) < 0, "can't open a port of its own (no network ability)", 0);
+        check(px_tcp_close(s) == 0, "but closes the one it was given", 0);
+    }
+    if (conn) {
+        long c = px_h_tcptake(hs[3]);
+        check(c >= 0, "took the connection", c);
+        check(px_tcp_send(c, "moved", 5) == 5, "sends on it", 0);
+        long got = 0, k;
+        while (got < 5 && (k = px_tcp_recv(c, buf + got, 5 - got, 3000)) > 0) got += k;
+        buf[got] = 0;
+        check(got == 5 && !strcmp(buf, "moved"), "and gets the echo back", got);
+        check(px_tcp_close(c) == 0, "closes it", 0);
+    }
+    printf("HPASS done, failures %d\n", failures);
+    send_text(ch, failures ? "pass failed" : "pass ok", 0, 0);
+    return failures ? 1 : 0;
+}
+
+// Stage 47 in the parent
+static void pass_tests(void) {
+    char buf[256];
+    px_hinfo_t in;
+    long all = PX_H_READ | PX_H_WRITE | PX_H_TRANSFER | PX_H_DUP | PX_H_REVOKE;
+    mkdir("/PBOX", 0755);
+    check(put_file("/PBOX/DOC.TXT", "document") == 0 && put_file("/PSECRET.TXT", "secret") == 0, "made PBOX/DOC.TXT and PSECRET.TXT", 0);
+
+    // A handle to one file
+    long fh = px_h_file(0, "/PBOX/DOC.TXT", all);
+    check(fh > 0 && px_h_info(fh, &in) == 0 && in.kind == PX_KO_FILE && in.rights == (unsigned)all, "file handle", fh);
+    long fd = px_h_fopen(fh, PX_HF_READ);
+    check(fd >= 0 && read_fd(fd, buf, sizeof buf) == 8 && !strcmp(buf, "document"), "opens and reads", fd);
+    if (fd >= 0) px_close(fd);
+    check(px_h_file(0, "/PBOX", PX_H_READ) < 0, "a folder is not a file", 0);
+    check(px_h_file(0, "/PNONE.TXT", PX_H_READ) < 0, "no file, no read handle", 0);
+    long nf = px_h_file(0, "/PNEW.TXT", PX_H_WRITE);
+    check(nf > 0, "a write handle may name a file to come", nf);
+    fd = px_h_fopen(nf, PX_HF_REPLACE);
+    check(fd >= 0 && px_fwrite(fd, "new", 3) == 3 && px_close(fd) == 0, "and makes it", fd);
+    check(px_h_fopen(nf, PX_HF_READ) == PX_EPERM, "write-only handle can't read", 0);
+    long ro = px_h_restrict(fh, PX_H_READ | PX_H_TRANSFER | PX_H_DUP, 0);
+    check(px_h_fopen(ro, PX_HF_REPLACE) == PX_EPERM && px_h_fopen(ro, PX_HF_APPEND) == PX_EPERM, "read-only copy can't write", 0);
+    long d = px_h_dir("/PBOX", PX_H_READ | PX_H_TRANSFER | PX_H_DUP);
+    long df = px_h_file(d, "DOC.TXT", PX_H_READ);
+    check(df > 0, "file handle from a folder handle", df);
+    check(px_h_file(d, "DOC.TXT", PX_H_READ | PX_H_WRITE) == PX_EPERM, "never more than the folder's rights", 0);
+    check(px_h_file(d, "../PSECRET.TXT", PX_H_READ) == PX_EPERM, "nor outside the folder", 0);
+    long rv = px_h_restrict(fh, PX_H_READ | PX_H_REVOKE, 0);
+    check(px_h_revoke(rv) == 0 && px_h_fopen(fh, PX_HF_READ) < 0, "revoke ends every handle to the file", 0);
+    px_h_close(nf); px_h_close(ro); px_h_close(df); px_h_close(d); px_h_close(fh); px_h_close(rv);
+
+    // An open file, moved
+    fd = px_open("/PBOX/DOC.TXT");
+    check(fd >= 0 && px_read(fd, buf, 2) == 2, "opened and read 2 bytes", fd);
+    long mv = px_h_fdmove(fd, all);
+    check(mv > 0 && px_h_info(mv, &in) == 0 && in.kind == PX_KO_FD && in.rights == (unsigned)(all & ~PX_H_WRITE), "moved into a handle, read rights only", (long)in.rights);
+    check(px_read(fd, buf, 4) < 0, "the fd is gone here", 0);
+    long fd2 = px_h_fdtake(mv);
+    check(fd2 >= 0 && read_fd(fd2, buf, sizeof buf) == 6 && !strcmp(buf, "cument"), "taken back, it goes on where it was", fd2);
+    check(px_h_fdtake(mv) < 0, "only once", 0);
+    if (fd2 >= 0) px_close(fd2);
+    px_h_close(mv);
+    long wfd = px_create("/PBOX/W.TXT", 0);
+    check(wfd >= 0 && px_fwrite(wfd, "half ", 5) == 5, "file being written", wfd);
+    long wm = px_h_fdmove(wfd, all);
+    long wfd2 = px_h_fdtake(wm);
+    check(wfd2 >= 0 && px_fwrite(wfd2, "done", 4) == 4 && px_close(wfd2) == 0, "moved with its bytes, finished by the taker", wfd2);
+    fd = px_open("/PBOX/W.TXT");
+    check(fd >= 0 && read_fd(fd, buf, sizeof buf) == 9 && !strcmp(buf, "half done"), "all of it saved", fd);
+    if (fd >= 0) px_close(fd);
+    px_h_close(wm);
+    long m2 = px_h_fdmove(px_open("/PBOX/DOC.TXT"), all);
+    long m2r = px_h_restrict(m2, PX_H_TRANSFER | PX_H_DUP, 0);
+    check(px_h_fdtake(m2r) == PX_EPERM, "a copy without the read right can't take it", 0);
+    check(px_h_revoke(m2) == 0 && px_h_fdtake(m2) < 0, "revoked: closed, nobody takes it", 0);
+    px_h_close(m2); px_h_close(m2r);
+    long bm = px_h_fdmove(px_create("/PBOX/DROP.TXT", 0), all);
+    check(bm > 0 && px_h_close(bm) == 0 && px_open("/PBOX/DROP.TXT") < 0, "dropped untaken: nothing saved", bm);
+
+    // TCP listeners (no peer needed): moved, dropped, revoked
+    long ls = px_tcp_listen(47011);
+    int tcp = ls >= 0;
+    check(1, tcp ? "network up: TCP checks on" : "no network: TCP checks skipped", ls);
+    long th = 0;
+    if (tcp) {
+        th = px_h_tcpmove(ls, all);
+        check(th > 0 && px_h_info(th, &in) == 0 && in.kind == PX_KO_TCP, "listener moved into a handle", th);
+        check(px_tcp_close(ls) < 0, "the socket is gone here", 0);
+        long l2 = px_tcp_listen(47012);
+        long t2 = px_h_tcpmove(l2, all);
+        check(t2 > 0 && px_h_close(t2) == 0, "second listener moved, handle dropped", t2);
+        long l2b = px_tcp_listen(47012);
+        check(l2b >= 0, "dropping it closed it: the port is free", l2b);
+        long t3 = px_h_tcpmove(l2b, all);
+        check(px_h_revoke(t3) == 0 && px_h_tcptake(t3) < 0, "revoked: nobody takes it", 0);
+        long l2c = px_tcp_listen(47012);
+        check(l2c >= 0 && px_tcp_close(l2c) == 0, "and the port is free again", l2c);
+        px_h_close(t3);
+    }
+
+    // To a child kept in PBOX, without network ability
+    int ends[2];
+    px_chan_create(ends);
+    long jail = px_h_dir("/PBOX", PX_H_READ | PX_H_TRANSFER | PX_H_DUP);
+    px_spawn_t so = { PX_SPAWN_JAIL, 0xFFFF & ~0x08u, 1, 2, { ends[1], (int)jail }, { PX_H_READ | PX_H_WRITE, PX_H_READ } };
+    long kid = px_h_spawn("/chandle.elf", &so);
+    check(kid > 0, "child kept in PBOX started", kid);
+    px_h_close(ends[1]);
+    long sec = px_h_file(0, "/PSECRET.TXT", PX_H_READ | PX_H_TRANSFER);
+    long half = px_open("/PBOX/DOC.TXT");
+    px_read(half, buf, 2);
+    long hm = px_h_fdmove(half, PX_H_READ | PX_H_TRANSFER);
+    // a live connection too, when the test machine runs an echo server on
+    // port 47100 (QEMU's 10.0.2.2 is the host)
+    long cs = tcp ? px_tcp_connect(0x0A000202, 47100, 2000) : -1;
+    long ch2 = -1;
+    if (cs >= 0) {
+        long got = 0, k;
+        check(px_tcp_send(cs, "hi", 2) == 2, "connected to the echo server and sent", cs);
+        while (got < 2 && (k = px_tcp_recv(cs, buf + got, 2 - got, 3000)) > 0) got += k;
+        check(got == 2, "echo came back", got);
+        ch2 = px_h_tcpmove(cs, PX_H_READ | PX_H_WRITE | PX_H_TRANSFER);
+        check(ch2 > 0 && px_tcp_send(cs, "x", 1) < 0, "connection moved into a handle: no sending here", ch2);
+    } else {
+        check(1, "no echo server: live connection check skipped", cs);
+    }
+    int conn = ch2 > 0;
+    int hv[4] = { (int)sec, (int)hm, (int)th, (int)ch2 };
+    const char* what = conn ? "pass tcp conn" : tcp ? "pass tcp" : "pass";
+    px_msg_t m = { (unsigned long)what, (unsigned)strlen(what), conn ? 4u : tcp ? 3u : 2u, (unsigned long)hv };
+    check(px_chan_send(ends[0], &m) > 0, "sent it a file handle, an open file and the TCP sockets", 0);
+    unsigned nh = 0;
+    long n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "pass ok"), "its checks passed", n);
+    check(px_h_wait(kid, 10000) == 0, "it exited", 0);
+    if (tcp) {
+        long again = px_tcp_listen(47011);
+        check(again >= 0 && px_tcp_close(again) == 0, "it closed the listener: the port is free", again);
+    }
+    px_h_close(ends[0]);
+    px_h_close(jail);
+    unlink("/PBOX/DOC.TXT");
+    unlink("/PBOX/W.TXT");
+    unlink("/PNEW.TXT");
+    unlink("/PSECRET.TXT");
+    rmdir("/PBOX");
+}
+
 static int child(long ch) {
     who = "HCHILD";
     char buf[256];
@@ -57,6 +232,7 @@ static int child(long ch) {
     if (n >= 0 && !strcmp(buf, "sleep")) {
         for (;;) usleep(20000);          // until the parent stops it
     }
+    if (n >= 0 && !strncmp(buf, "pass", 4)) return pass_child(ch, buf, hs, nh);
     check(n >= 0 && !strncmp(buf, "test ", 5) && nh == 1, "got the test message and one handle", n);
     long stolen = strtol(buf + 5, 0, 10);
     long gift = nh ? hs[0] : -1;
@@ -197,6 +373,8 @@ int main(void) {
     check(px_h_kill(k2) == 0, "stop it through its handle", 0);
     w = px_h_wait(k2, 5000);
     check(w == 1, "wait says it was stopped", w);
+
+    pass_tests();
 
     unlink("/HBOX/NEW.TXT");
     check(px_h_at(d, "IN.TXT", PX_HAT_UNLINK, 0, 0) == 0, "delete through the handle", 0);

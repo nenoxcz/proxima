@@ -250,4 +250,25 @@ static inline long px_chan_create(int ends[2]) { return px_hcall(74, (long)ends,
 static inline long px_chan_send(long h, const px_msg_t* m) { return px_hcall(75, h, (long)m, 0, 0); }
 static inline long px_chan_recv(long h, px_msg_t* m, long timeout_ms) { return px_hcall(76, h, (long)m, timeout_ms, 0); }
 
+// Pass Hop (stage 47): files and TCP connections as handles.
+// A file handle names one file (a picker hands over one file, not a
+// folder); px_h_fopen opens it as an fd, as often as the rights allow. An
+// open fd or a TCP socket can also leave this process inside a handle
+// (px_h_fdmove, px_h_tcpmove: the fd or socket is gone here) and be taken,
+// once, by whoever holds the handle (px_h_fdtake, px_h_tcptake). Revoking
+// such a handle, or dropping it untaken, closes the file or connection
+// (bytes written to a file nobody took are not saved).
+#define PX_KO_FILE 4
+#define PX_KO_FD   5
+#define PX_KO_TCP  6
+#define PX_HF_READ    0
+#define PX_HF_REPLACE 1
+#define PX_HF_APPEND  2
+static inline long px_h_file(long dir, const char* path, long rights) { return px_hcall(80, dir, (long)path, rights, 0); }
+static inline long px_h_fopen(long h, long mode) { return px_hcall(81, h, mode, 0, 0); }
+static inline long px_h_fdmove(long fd, long rights) { return px_hcall(82, fd, rights, 0, 0); }
+static inline long px_h_fdtake(long h) { return px_hcall(83, h, 0, 0, 0); }
+static inline long px_h_tcpmove(long sock, long rights) { return px_hcall(84, sock, rights, 0, 0); }
+static inline long px_h_tcptake(long h) { return px_hcall(85, h, 0, 0, 0); }
+
 #endif

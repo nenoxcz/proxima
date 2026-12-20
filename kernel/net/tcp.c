@@ -35,6 +35,7 @@
 #include "serial.h"
 #include "e1000.h"
 #include "smp.h"
+#include "px_cold.h"
 
 #define TCP_N        16
 #define RBUF         (256 * 1024)
@@ -720,7 +721,9 @@ void tcp_tick_locked(uint64_t now) {
 
 // --- Calls from programs ------------------------------------------------------
 
-static tcb_t* by_handle(long h, void* owner) {
+// always_inline: its callers took it in up to stage 46; the stage 47 cold
+// callers made LTO outline it at the end of .text
+__attribute__((always_inline)) static inline tcb_t* by_handle(long h, void* owner) {
     if (h < 0) return NULL;
     int i = (int)(h & 0xFF);
     if (i >= TCP_N) return NULL;
@@ -961,6 +964,35 @@ long tcp_close(long h) {
     if (t) close_locked(t);
     spin_unlock_irqrestore(&net_lock, fl);
     return t ? 0 : -TCP_EINVAL;
+}
+
+// Stage 47 (Pass Hop): a connection or listener handed to another process
+// through a handle (sched/handle.c). While it travels, its owner is the
+// handle's token (never a process), so no process can use it, and a process
+// that exits doesn't close it. Cold: these run once per hand-over.
+PX_COLD long tcp_detach(long h, const void* token) {
+    uint64_t fl = spin_lock_irqsave(&net_lock);
+    tcb_t* t = by_handle(h, current_process);
+    if (t) t->owner = (void*)token;
+    spin_unlock_irqrestore(&net_lock, fl);
+    return t ? h : -TCP_EINVAL;
+}
+
+// The process taking it owns it from now on; same value as before
+PX_COLD long tcp_attach(long h, const void* token) {
+    uint64_t fl = spin_lock_irqsave(&net_lock);
+    tcb_t* t = by_handle(h, (void*)token);
+    if (t) t->owner = current_process;
+    spin_unlock_irqrestore(&net_lock, fl);
+    return t ? h : -TCP_EINVAL;
+}
+
+// Nobody took it (the handle was dropped or revoked): close it
+PX_COLD void tcp_close_token(long h, const void* token) {
+    uint64_t fl = spin_lock_irqsave(&net_lock);
+    tcb_t* t = by_handle(h, (void*)token);
+    if (t) close_locked(t);
+    spin_unlock_irqrestore(&net_lock, fl);
 }
 
 void tcp_forget_locked(struct process* p) {

@@ -44,6 +44,8 @@
 #include "kstack.h"
 #include "serial.h"
 #include "app.h"
+#include "net.h"
+#include "fcache.h"
 
 #define PX_EPIPE 32
 
@@ -55,8 +57,20 @@ typedef struct kobj {
         struct { int len; char path[FS_PATH_MAX]; } dir;   // "/A/B" without the last '/', "" the root
         struct { int pid; int state; } proc;              // 0 running, 1 exited, 2 killed
         struct { struct chan* c; int side; } chan;
+        struct hrel* rel;                                 // KO_FD, KO_TCP: what it carries, NULL once taken
     };
 } kobj_t;
+
+// What a KO_FD or KO_TCP handle carries, kept apart from the object: when the
+// object goes (or is revoked) under h_lock, possibly with the process lock
+// held, this moves to h_reap and is closed later outside every lock
+// (h_reap_now). Its address is the connection's owner while it travels.
+typedef struct hrel {
+    struct hrel* next;
+    uint32_t kind;
+    file_t* f;                  // KO_FD
+    long sock;                  // KO_TCP
+} hrel_t;
 
 typedef struct msg {
     struct msg* next;
@@ -85,6 +99,7 @@ typedef struct htab { uint32_t key, nstart; hent_t e[HT_MAX]; } htab_t;
 struct pgate { kobj_t* jail; uint32_t ogen, rights; };
 
 PX_BSS_LATE static spinlock_t h_lock;
+PX_BSS_LATE2 static hrel_t* h_reap;      // carried things to close (h_lock)
 
 // --- Objects ---------------------------------------------------------------
 
@@ -95,8 +110,19 @@ PX_SIDE static void msg_free_locked(msg_t* m) {
     kfree(m);
 }
 
+// Let go of what a KO_FD or KO_TCP object carries: it is closed by the next
+// handle call outside the locks
+PX_SIDE static void release_locked(kobj_t* o) {
+    if ((o->kind == KO_FD || o->kind == KO_TCP) && o->rel) {
+        o->rel->next = h_reap;
+        h_reap = o->rel;
+        o->rel = NULL;
+    }
+}
+
 PX_SIDE static void obj_put_locked(kobj_t* o) {
     if (!o || --o->refs) return;
+    release_locked(o);
     if (o->kind == KO_CHAN) {
         chan_t* c = o->chan.c;
         int s = o->chan.side;
@@ -767,6 +793,198 @@ PX_SIDE static long chan_recv(process_t* g, long hv, uint64_t umsg, uint64_t tim
     }
 }
 
+// --- Files and connections (stage 47, Pass Hop) -----------------------------
+//
+// Three ways to hand over what the disk or the network gave a process:
+//  - a file handle (KO_FILE) names one file. Whoever holds it opens it with
+//    SYS_H_FOPEN, to read with H_READ, to write with H_WRITE, without file
+//    abilities or a jail that lets them reach it: the handle is the
+//    permission (as for SYS_H_AT). A program that may not see the disk can
+//    be handed the one document it should edit, and nothing else.
+//  - an open file (KO_FD): SYS_H_FDMOVE takes an fd out of this process,
+//    with its place in the file and, for a file being written, the bytes so
+//    far; SYS_H_FDTAKE puts it in the taker's fd table, once.
+//  - a TCP connection or listener (KO_TCP): SYS_H_TCPMOVE takes the socket
+//    from this process, SYS_H_TCPTAKE gives it to the taker, once. A server
+//    can accept and hand each connection to a worker that has no network
+//    ability of its own (sending, receiving and closing need no CAP_NET:
+//    only the owner of a socket can use it).
+// Revoking a KO_FD or KO_TCP handle, or dropping it untaken, closes what it
+// carries (bytes written to a file nobody took are not saved).
+
+PX_SIDE static void file_drop(file_t* f) {
+    kfree(f->data);
+    fcache_put(f->fc);
+    kfree(f->wbuf);
+    kfree(f->wpath);
+    kfree(f);
+}
+
+PX_SIDE static void h_reap_now(void) {
+    if (!__atomic_load_n(&h_reap, __ATOMIC_ACQUIRE)) return;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hrel_t* r = h_reap;
+    h_reap = NULL;
+    spin_unlock_irqrestore(&h_lock, fl);
+    while (r) {
+        hrel_t* n = r->next;
+        if (r->kind == KO_TCP) tcp_close_token(r->sock, r);
+        else file_drop(r->f);
+        kfree(r);
+        r = n;
+    }
+}
+
+// path := folder o's path joined with the relative path at up, if it stays inside
+PX_SIDE static long rel_join(process_t* g, kobj_t* o, uint64_t up, char* path) {
+    char rel[FS_PATH_MAX];
+    long n = copy_str(rel, up, sizeof rel);
+    if (n < 0) return n;
+    if (rel[0] == '/' || rel[0] == '\\') return -PX_EINVAL;                // relative only
+    if (fs_path_join(o->dir.len ? o->dir.path : "", rel, path, FS_PATH_MAX) < 0) return -PX_ENAMETOOLONG;
+    if (!under(o->dir.path, o->dir.len, path)) { g->denied++; return -PX_EPERM; }   // ".." out of it
+    return 0;
+}
+
+#define HF_RIGHTS (H_READ | H_WRITE | H_TRANSFER | H_DUP | H_REVOKE)
+
+PX_SIDE static long h_file(process_t* g, long dirh, uint64_t up, uint32_t rights) {
+    rights &= HF_RIGHTS;
+    char path[FS_PATH_MAX];
+    long e;
+    if (dirh) {
+        // inside a folder handle, with at most its rights
+        kobj_t* d = h_get(g, dirh, KO_DIR, rights & (H_READ | H_WRITE), NULL, &e);
+        if (!d) { if (e == -PX_EPERM) g->denied++; return e; }
+        e = rel_join(g, d, up, path);
+        obj_put(d);
+    } else {
+        // by the process's own reach
+        uint32_t ok = H_TRANSFER | H_DUP | H_REVOKE;
+        if (g->caps & CAP_FS_READ) ok |= H_READ;
+        if (g->caps & CAP_FS_WRITE) ok |= H_WRITE;
+        if (g->pg) ok &= g->pg->rights | H_TRANSFER | H_DUP | H_REVOKE;
+        e = full_path(g, up, path);
+        if (!e && (rights & ~ok)) { g->denied++; e = -PX_EPERM; }
+    }
+    if (e) return e;
+    if (!path[1]) return -PX_EISDIR;            // "/"
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 0);
+    if (rc == FSE_OK) {
+        if (in.attr & 0x18) return -PX_EISDIR;
+        if ((in.attr & FAT_ATTR_SYS) && !(g->caps & CAP_ADMIN)) { g->denied++; return -PX_EPERM; }
+    } else if (rc != FSE_NOENT || !(rights & H_WRITE)) {
+        return px_fs_err(rc);                   // a file to come needs H_WRITE
+    }
+    kobj_t* o = obj_new(KO_FILE);
+    if (!o) return -PX_ENOMEM;
+    int n = 0;
+    while (path[n]) n++;
+    memcpy(o->dir.path, path, (size_t)n + 1);
+    o->dir.len = n;
+    return h_add(g, o, rights, 0);
+}
+
+PX_SIDE static long h_fopen(process_t* g, long hv, uint64_t mode) {
+    if (mode > HF_APPEND) return -PX_EINVAL;
+    long e;
+    kobj_t* o = h_get(g, hv, KO_FILE, mode == HF_READ ? H_READ : H_WRITE, NULL, &e);
+    if (!o) { if (e == -PX_EPERM) g->denied++; return e; }
+    uvm_lock(g);
+    long fd = open_slot(g, o->dir.path, mode != HF_READ, mode == HF_APPEND);
+    uvm_unlock(g);
+    obj_put(o);
+    return fd;
+}
+
+// Room for one more handle (so a move never loses what it moves)
+PX_SIDE static int h_room(process_t* g) {
+    htab_t* t = table_of(g);
+    if (!t) return 0;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    int n = free_slots_locked(t);
+    spin_unlock_irqrestore(&h_lock, fl);
+    return n > 0;
+}
+
+PX_SIDE static long h_fdmove(process_t* g, long fd, uint32_t rights) {
+    if (fd < 0 || fd >= MAX_FD) return -PX_EBADF;
+    if (!h_room(g)) return -PX_EFULL;
+    hrel_t* rel = (hrel_t*)kmalloc(sizeof *rel);
+    file_t* f = (file_t*)kmalloc(sizeof *f);
+    kobj_t* o = obj_new(KO_FD);
+    if (!rel || !f || !o) { kfree(rel); kfree(f); kfree(o); return -PX_ENOMEM; }
+    uvm_lock(g);
+    int open = g->fds[fd].is_open;
+    if (open) {
+        *f = g->fds[fd];
+        memset(&g->fds[fd], 0, sizeof g->fds[fd]);
+    }
+    uvm_unlock(g);
+    if (!open) { kfree(rel); kfree(f); kfree(o); return -PX_EBADF; }
+    rel->kind = KO_FD;
+    rel->f = f;
+    o->rel = rel;
+    rights &= (f->writing ? H_WRITE : H_READ) | H_TRANSFER | H_DUP | H_REVOKE;
+    return h_add(g, o, rights, 0);
+}
+
+PX_SIDE static long h_fdtake(process_t* g, long hv) {
+    long e;
+    uint32_t rights = 0;
+    kobj_t* o = h_get(g, hv, KO_FD, 0, &rights, &e);
+    if (!o) return e;
+    long ret = -PX_EBADF;
+    uvm_lock(g);
+    int fd = -1;
+    for (int i = 0; i < MAX_FD; i++) if (!g->fds[i].is_open) { fd = i; break; }
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hrel_t* rel = o->rel;
+    if (!rel) ret = -PX_EBADF;                  // taken already, or revoked
+    else if (!(rights & (rel->f->writing ? H_WRITE : H_READ))) { ret = -PX_EPERM; rel = NULL; }
+    else if (fd < 0) { ret = -PX_EFULL; rel = NULL; }
+    else { o->rel = NULL; ret = fd; }
+    spin_unlock_irqrestore(&h_lock, fl);
+    if (rel) {
+        g->fds[fd] = *rel->f;
+        kfree(rel->f);
+        kfree(rel);
+    }
+    uvm_unlock(g);
+    if (ret == -PX_EPERM) g->denied++;
+    obj_put(o);
+    return ret;
+}
+
+PX_SIDE static long h_tcpmove(process_t* g, long sock, uint32_t rights) {
+    if (!h_room(g)) return -PX_EFULL;
+    hrel_t* rel = (hrel_t*)kmalloc(sizeof *rel);
+    kobj_t* o = obj_new(KO_TCP);
+    if (!rel || !o) { kfree(rel); kfree(o); return -PX_ENOMEM; }
+    if (tcp_detach(sock, rel) < 0) { kfree(rel); kfree(o); return -PX_EBADF; }
+    rel->kind = KO_TCP;
+    rel->sock = sock;
+    rel->f = NULL;
+    o->rel = rel;
+    return h_add(g, o, rights & HF_RIGHTS, 0);
+}
+
+PX_SIDE static long h_tcptake(process_t* g, long hv) {
+    long e;
+    kobj_t* o = h_get(g, hv, KO_TCP, H_READ | H_WRITE, NULL, &e);
+    if (!o) { if (e == -PX_EPERM) g->denied++; return e; }
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hrel_t* rel = o->rel;
+    o->rel = NULL;
+    spin_unlock_irqrestore(&h_lock, fl);
+    obj_put(o);
+    if (!rel) return -PX_EBADF;                 // taken already, or revoked
+    long s = tcp_attach(rel->sock, rel);
+    kfree(rel);
+    return s < 0 ? -PX_EPIPE : s;               // (the connection ended on the way)
+}
+
 // --- The calls -------------------------------------------------------------------
 
 // Stage 43: random bytes for programs, from the kernel's ChaCha20 generator
@@ -840,6 +1058,7 @@ PX_SIDE static long h_revoke(process_t* g, long hv) {
     if (s && !(s->rights & H_REVOKE)) { s = NULL; ret = -PX_EPERM; }
     if (s) {
         s->o->gen = (s->o->gen + 1) ? s->o->gen + 1 : 1;
+        release_locked(s->o);       // a file or connection on its way is closed at once
         ret = 0;
     }
     spin_unlock_irqrestore(&h_lock, fl);
@@ -880,8 +1099,15 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     case SYS_GETRANDOM:   ret = get_random(r->rdi, r->rsi); break;
     case SYS_APP_INFO:    ret = app_sys_info(g, r->rdi); break;
     case SYS_APP_KEY:     ret = app_sys_key(g, r->rdi, r->rsi, r->rdx); break;
+    case SYS_H_FILE:      ret = h_file(g, a, r->rsi, (uint32_t)r->rdx); break;
+    case SYS_H_FOPEN:     ret = h_fopen(g, a, r->rsi); break;
+    case SYS_H_FDMOVE:    ret = h_fdmove(g, a, (uint32_t)r->rsi); break;
+    case SYS_H_FDTAKE:    ret = h_fdtake(g, a); break;
+    case SYS_H_TCPMOVE:   ret = h_tcpmove(g, a, (uint32_t)r->rsi); break;
+    case SYS_H_TCPTAKE:   ret = h_tcptake(g, a); break;
     default:              ret = chan_recv(g, a, r->rsi, r->rdx); break;
     }
+    h_reap_now();               // close what dropped or revoked handles carried
     me->in_sys = 0;
     return ret;
 }

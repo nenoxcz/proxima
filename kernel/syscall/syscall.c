@@ -1022,9 +1022,9 @@ static const uint8_t syscall_flags[SYS_COUNT] = {
     [SYS_TCP_CONNECT] = CAP_NET,
     [SYS_TCP_LISTEN] = CAP_NET,
     [SYS_TCP_ACCEPT] = CAP_NET,
-    [SYS_TCP_SEND] = CAP_NET,
-    [SYS_TCP_RECV] = CAP_NET,
-    [SYS_TCP_CLOSE] = CAP_NET,
+    // Sending, receiving and closing need no CAP_NET (stage 47): only the
+    // socket's owner can use it, and a worker may be handed a connection
+    // (SYS_H_TCPTAKE) without being able to make its own
 };
 uint64_t syscall_denied;   // refusals, all programs, for `locks`
 

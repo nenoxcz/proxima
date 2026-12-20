@@ -26,11 +26,18 @@ struct process;
 #define SYS_GETRANDOM   77   // buf, n (at most 256): n random bytes (stage 43)
 #define SYS_APP_INFO    78   // px_appinfo_t*: who this program is (stage 44, app.h)
 #define SYS_APP_KEY     79   // context, its length (<= 64), out[32]: this app's key for it
-#define SYS_H_END       80
+// Stage 47 (Pass Hop): files and connections as handles
+#define SYS_H_FILE      80   // folder h or 0, path, rights: handle to that one file
+#define SYS_H_FOPEN     81   // file h, mode (HF_READ, HF_REPLACE, HF_APPEND): fd
+#define SYS_H_FDMOVE    82   // fd, rights: the open file leaves the fd table for a handle
+#define SYS_H_FDTAKE    83   // h: that open file in a new fd here (once)
+#define SYS_H_TCPMOVE   84   // tcp socket, rights: the connection or listener goes into a handle
+#define SYS_H_TCPTAKE   85   // h: that socket, owned here from now on (once)
+#define SYS_H_END       86
 
 // Rights
-#define H_READ      0x001   // folder: open, list, stat; channel: receive
-#define H_WRITE     0x002   // folder: create, delete, make folders; channel: send
+#define H_READ      0x001   // folder: open, list, stat; channel: receive; file: open to read
+#define H_WRITE     0x002   // folder: create, delete, make folders; channel: send; file: write
 #define H_EXEC      0x004   // folder: start programs from it
 #define H_TRANSFER  0x008   // may go to another process (channel, spawn)
 #define H_DUP       0x010   // may be copied (restrict, spawn)
@@ -43,6 +50,14 @@ struct process;
 #define KO_DIR      1
 #define KO_PROC     2
 #define KO_CHAN     3
+#define KO_FILE     4       // one file, by path (opened again each time)
+#define KO_FD       5       // an open file on its way to another process
+#define KO_TCP      6       // a TCP connection or listener on its way
+
+// SYS_H_FOPEN modes
+#define HF_READ     0
+#define HF_REPLACE  1
+#define HF_APPEND   2
 
 // SYS_H_AT ops (low byte of the third argument; the rest is the op's argument)
 #define HAT_OPEN    1       // read: fd

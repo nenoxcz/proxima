@@ -48,6 +48,10 @@ long tcp_accept(long listener, uint32_t timeout_ms, uint32_t* ip, uint16_t* port
 long tcp_send(long h, const void* buf, uint32_t len, uint32_t timeout_ms);
 long tcp_recv(long h, void* buf, uint32_t max, uint32_t timeout_ms);  // 0: the peer closed
 long tcp_close(long h);
+// Stage 47: hand a connection to another process (sched/handle.c)
+long tcp_detach(long h, const void* token);     // h now belongs to token
+long tcp_attach(long h, const void* token);     // token's h now belongs to the caller
+void tcp_close_token(long h, const void* token);
 typedef struct {
     const char* state;
     uint16_t lport, rport;
