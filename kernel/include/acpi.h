@@ -19,5 +19,6 @@ extern struct acpi_madt_info acpi_madt;
 int acpi_init(uint64_t rsdp_phys);
 void acpi_poweroff(void);   // ACPI S5, then QEMU's fixed ports
 void acpi_reboot(void);
+int acpi_has_table(uint64_t rsdp_phys, const char* sig);   // stage 45
 
 #endif

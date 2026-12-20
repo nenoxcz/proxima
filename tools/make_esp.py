@@ -20,7 +20,7 @@ def make_dir_entry(name, ext, attr, cluster, size):
 
 # Stage 44: every program goes on the disk signed (tools/pxsign.c, tools/apps.txt)
 ENT_BITS = {"fs-read": 0x01, "fs-write": 0x02, "spawn": 0x04, "net": 0x08,
-            "kill": 0x10, "admin": 0x20, "all": 0x3F, "fs-all": 0x100}
+            "kill": 0x10, "admin": 0x20, "all": 0x1F, "fs-all": 0x100}   # "all" leaves admin out (stage 45)
 
 def load_apps():
     apps = {}
@@ -212,8 +212,7 @@ def main():
         conf_data = f.read()
     with open("limine.cfg", "rb") as f:
         cfg_data = f.read()
-    with open("kernel.elf", "rb") as f:
-        kernel_data = f.read()
+    kernel_data = read_program("kernel.elf")   # stage 45: the loader checks it
     hello_data = read_program("hello.elf")
     spin_data = read_program("spin.elf")
     nap_data = read_program("nap.elf")
@@ -280,8 +279,8 @@ def main():
     boot_dir_data = bytearray(512)
     boot_dir_data[0:32] = make_dir_entry(".", "", 0x10, boot_dir_cluster, 0)
     boot_dir_data[32:64] = make_dir_entry("..", "", 0x10, 0, 0) # will be updated
-    boot_dir_data[64:96] = make_dir_entry("BOOTX64", "EFI", 0x00, bootloader_cluster, bootloader_size)
-    boot_dir_data[96:128] = make_dir_entry("LIMINE", "EFI", 0x00, limine_cluster, limine_size)
+    boot_dir_data[64:96] = make_dir_entry("BOOTX64", "EFI", 0x05, bootloader_cluster, bootloader_size)
+    boot_dir_data[96:128] = make_dir_entry("LIMINE", "EFI", 0x05, limine_cluster, limine_size)
     _, _ = allocate_file(boot_dir_data)
     
     # Create EFI directory data (Cluster next_cluster)
@@ -289,7 +288,7 @@ def main():
     efi_dir_data = bytearray(512)
     efi_dir_data[0:32] = make_dir_entry(".", "", 0x10, efi_dir_cluster, 0)
     efi_dir_data[32:64] = make_dir_entry("..", "", 0x10, 0, 0) # Parent is the root: cluster 0 by the FAT spec
-    efi_dir_data[64:96] = make_dir_entry("BOOT", "", 0x10, boot_dir_cluster, 0)
+    efi_dir_data[64:96] = make_dir_entry("BOOT", "", 0x15, boot_dir_cluster, 0)
     _, _ = allocate_file(efi_dir_data)
     
     # Update BOOT directory's parent pointer to point to EFI directory (efi_dir_cluster)
@@ -298,23 +297,26 @@ def main():
     
     # Create Root Directory data (Cluster 2)
     root_dir_data = bytearray(512)
-    root_dir_data[0:32] = make_dir_entry("EFI", "", 0x10, efi_dir_cluster, 0)
-    # The kernel is read-only and a system file: only admin may read or change it
+    root_dir_data[0:32] = make_dir_entry("EFI", "", 0x15, efi_dir_cluster, 0)
+    # Stage 45, read-only system: the kernel and the boot files are read-only
+    # system files (only admin may read or change them), programs read-only
+    # (anyone reads them, only admin changes them). No program gets admin
+    # unless tools/apps.txt gives it.
     root_dir_data[32:64] = make_dir_entry("KERNEL", "ELF", 0x05, kernel_cluster, kernel_size)
-    root_dir_data[64:96] = make_dir_entry("LIMINE", "CON", 0x01, conf_cluster, conf_size)
-    root_dir_data[96:128] = make_dir_entry("LIMINE", "CFG", 0x00, cfg_cluster, cfg_size)
-    root_dir_data[128:160] = make_dir_entry("HELLO", "ELF", 0x00, hello_cluster, hello_size)
-    root_dir_data[160:192] = make_dir_entry("SPIN", "ELF", 0x00, spin_cluster, spin_size)
-    root_dir_data[192:224] = make_dir_entry("NAP", "ELF", 0x00, nap_cluster, nap_size)
-    root_dir_data[224:256] = make_dir_entry("BENCH", "ELF", 0x00, bench_cluster, bench_size)
-    root_dir_data[256:288] = make_dir_entry("STORM", "ELF", 0x00, storm_cluster, storm_size)
-    root_dir_data[288:320] = make_dir_entry("PERM", "ELF", 0x00, perm_cluster, perm_size)
-    root_dir_data[320:352] = make_dir_entry("UDP", "ELF", 0x00, udp_cluster, udp_size)
-    root_dir_data[352:384] = make_dir_entry("NETWAIT", "ELF", 0x00, netwait_cluster, netwait_size)
-    root_dir_data[384:416] = make_dir_entry("TCP", "ELF", 0x00, tcp_cluster, tcp_size)
-    root_dir_data[416:448] = make_dir_entry("HTTPD", "ELF", 0x00, httpd_cluster, httpd_size)
-    root_dir_data[448:480] = make_dir_entry("MATMUL", "ELF", 0x00, matmul_cluster, matmul_size)
-    root_dir_data[480:512] = make_dir_entry("PAGES", "ELF", 0x00, pages_cluster, pages_size)
+    root_dir_data[64:96] = make_dir_entry("LIMINE", "CON", 0x05, conf_cluster, conf_size)
+    root_dir_data[96:128] = make_dir_entry("LIMINE", "CFG", 0x05, cfg_cluster, cfg_size)
+    root_dir_data[128:160] = make_dir_entry("HELLO", "ELF", 0x01, hello_cluster, hello_size)
+    root_dir_data[160:192] = make_dir_entry("SPIN", "ELF", 0x01, spin_cluster, spin_size)
+    root_dir_data[192:224] = make_dir_entry("NAP", "ELF", 0x01, nap_cluster, nap_size)
+    root_dir_data[224:256] = make_dir_entry("BENCH", "ELF", 0x01, bench_cluster, bench_size)
+    root_dir_data[256:288] = make_dir_entry("STORM", "ELF", 0x01, storm_cluster, storm_size)
+    root_dir_data[288:320] = make_dir_entry("PERM", "ELF", 0x01, perm_cluster, perm_size)
+    root_dir_data[320:352] = make_dir_entry("UDP", "ELF", 0x01, udp_cluster, udp_size)
+    root_dir_data[352:384] = make_dir_entry("NETWAIT", "ELF", 0x01, netwait_cluster, netwait_size)
+    root_dir_data[384:416] = make_dir_entry("TCP", "ELF", 0x01, tcp_cluster, tcp_size)
+    root_dir_data[416:448] = make_dir_entry("HTTPD", "ELF", 0x01, httpd_cluster, httpd_size)
+    root_dir_data[448:480] = make_dir_entry("MATMUL", "ELF", 0x01, matmul_cluster, matmul_size)
+    root_dir_data[480:512] = make_dir_entry("PAGES", "ELF", 0x01, pages_cluster, pages_size)
     
     root_dir_offset = (start_lba + 2032) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data
@@ -322,14 +324,14 @@ def main():
     # The root's first cluster holds 16 entries; the rest go in a second
     # cluster chained after it (cluster 2 -> root2)
     root2_data = bytearray(512)
-    root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x00, vmtest_cluster, vmtest_size)
+    root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x01, vmtest_cluster, vmtest_size)
     # Programs built on mlibc, when they were built (see the Makefile)
     slot = 1
     for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf", "capp.elf", "capps.elf"):
         if os.path.exists(fname):
             cl, sz = allocate_file(read_program(fname))
             base, ext = fname.upper().split(".")
-            root2_data[slot * 32:(slot + 1) * 32] = make_dir_entry(base, ext, 0x00, cl, sz)
+            root2_data[slot * 32:(slot + 1) * 32] = make_dir_entry(base, ext, 0x01, cl, sz)
             slot += 1
     root2_cluster, _ = allocate_file(root2_data)
     fat[8:12] = root2_cluster.to_bytes(4, 'little')

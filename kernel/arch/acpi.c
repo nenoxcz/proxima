@@ -1,5 +1,6 @@
 // Minimal ACPI table walk: RSDP -> XSDT/RSDT -> MADT ("APIC").
 // Only what SMP bring-up needs: the CPU list and the APIC addresses.
+#include "px_cold.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "acpi.h"
@@ -188,4 +189,13 @@ int acpi_init(uint64_t rsdp_phys) {
     write_serial(" IOAPIC="); write_serial_hex(acpi_madt.ioapic_phys);
     write_serial("\n");
     return acpi_madt.cpu_count > 0;
+}
+
+// Stage 45: is there a table with this signature (the TPM driver asks for
+// "TPM2" before it touches the TPM's registers)
+PX_COLD int acpi_has_table(uint64_t rsdp_phys, const char* sig) {
+    if (rsdp_phys == 0 || rsdp_phys >= 0x100000000ULL) return 0;
+    struct rsdp* rsdp = (struct rsdp*)phys_to_virt(rsdp_phys);
+    if (!sig_eq(rsdp->signature, PX_STR("RSD PTR "), 8) || !checksum_ok(rsdp, 20)) return 0;
+    return find_table(rsdp, sig) != NULL;
 }

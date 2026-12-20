@@ -113,8 +113,12 @@ $(BUILD)/user/string_avx2.o: $(STRING_SRC) $(CPU_STAMP)
 
 all: image
 
-bootloader.efi: boot/bootloader.c
-	$(CC) $(BOOT_CFLAGS) $< -o $@
+# Stage 45: the loader checks kernel.elf's signature (boot/bootsig.c, with
+# Monocypher and the build's public key) and measures its signer into the TPM
+BOOT_SRCS := boot/bootloader.c boot/bootsig.c third_party/monocypher/monocypher.c \
+             third_party/monocypher/optional/monocypher-ed25519.c
+bootloader.efi: $(BOOT_SRCS) abi/appsig.h $(BUILD)/gen/px_keys.h
+	$(CC) $(BOOT_CFLAGS) -ffreestanding -mno-stack-arg-probe -Iabi -Ithird_party/monocypher -I$(BUILD)/gen $(BOOT_SRCS) -o $@
 
 $(BUILD)/%.o: %.c $(LOCKSTAT_STAMP)
 	@mkdir -p $(dir $@)
@@ -244,12 +248,26 @@ SMP ?= 4
 QEMU_FLAGS := -M q35 -m 512M -smp $(SMP) -drive if=pflash,format=raw,readonly=on,file=ovmf.fd \
               -drive file=proxima.img,format=raw
 
+# make run TPM=1: with a software TPM 2.0 (swtpm), so the machine key is
+# sealed to the boot chain (stage 45). Its state stays in build/tpm.
+TPM ?= 0
+ifeq ($(TPM),1)
+QEMU_FLAGS += -chardev socket,id=chrtpm,path=$(BUILD)/tpm/sock -tpmdev emulator,id=tpm0,chardev=chrtpm \
+              -device tpm-tis,tpmdev=tpm0
+TPM_START = mkdir -p $(BUILD)/tpm && (swtpm socket --tpmstate dir=$(BUILD)/tpm \
+            --ctrl type=unixio,path=$(BUILD)/tpm/sock --tpm2 --flags not-need-init,startup-clear &) && sleep 1
+else
+TPM_START = true
+endif
+
 run: proxima.img
+	$(TPM_START)
 	$(QEMU) $(QEMU_FLAGS) -serial stdio -vga std
 
 # No screen at all (-vga none): the kernel boots headless and the shell is
 # on this terminal, over the serial port.
 run-headless: proxima.img
+	$(TPM_START)
 	$(QEMU) $(QEMU_FLAGS) -serial stdio -display none -vga none
 
 # Host unit tests for pure kernel code (built with the host compiler)

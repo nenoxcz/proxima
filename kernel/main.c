@@ -61,6 +61,15 @@ static uint64_t rsdp_phys_address(void) {
     return addr;
 }
 
+// Stage 45: for the TPM driver, which looks for ACPI's TPM2 table
+PX_COLD uint64_t kmain_rsdp_phys(void) {
+    if (rsdp_request.response == NULL) return 0;
+    uint64_t addr = (uint64_t)rsdp_request.response->address;
+    if (addr >= BOOTLOADER_OFFSET) return addr - BOOTLOADER_OFFSET;
+    if (addr >= HHDM_OFFSET) return addr - HHDM_OFFSET;
+    return addr;
+}
+
 // Start the first programs. The scheduler runs them on the other cores
 // (or on this one when it is alone) from the next timer tick.
 static void start_first_programs(void) {

@@ -2,9 +2,12 @@
 # program      app id                entitlements
 #
 # Entitlements: fs-read fs-write spawn net kill admin (the abilities it may
-# keep; its parent's are and'ed in), all (those six), fs-all (not kept in
-# its own folder /APPS/<id>: system tools and tests that use the whole disk).
+# keep; its parent's are and'ed in), all (the first five: admin only when
+# named, stage 45), fs-all (not kept in its own folder /APPS/<id>: system
+# tools and tests that use the whole disk). Admin is what may change the
+# read-only system files (programs, kernel, boot files); no program here has it.
 # A program not listed: the * line, with <name> its file name.
+kernel.elf     proxima.kernel        # (stage 45: the bootloader checks it; no entitlements)
 capp.elf       proxima.test.capp     fs-read fs-write
 capps.elf      proxima.test.capps    all fs-all
 *              proxima.<name>        all fs-all

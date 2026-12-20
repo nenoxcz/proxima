@@ -119,6 +119,18 @@ int main(void) {
     remove("/CAPPU.ELF"); remove("/CAPPT.ELF"); remove("/CAPPI.ELF");
     remove("/CAPPE.ELF"); remove("/CAPPS2.ELF"); remove("/CAPPOK.ELF");
 
+    // 5. Read-only system (stage 45): even a system tool without admin can
+    // read programs but not change them, and can't touch the boot files
+    check(fopen("/HELLO.ELF", "rb") != NULL, "programs are readable", 0);
+    check(fopen("/HELLO.ELF", "wb") == NULL, "a program can't be overwritten", 0);
+    check(remove("/HELLO.ELF") != 0, "a program can't be deleted", 0);
+    check(rename("/HELLO.ELF", "/HELLO2.ELF") != 0, "a program can't be renamed", 0);
+    check(fopen("/KERNEL.ELF", "rb") == NULL, "the kernel can't be read", 0);
+    check(remove("/KERNEL.ELF") != 0, "the kernel can't be deleted", 0);
+    check(rename("/EFI", "/EFI2") != 0, "the boot folder can't be renamed", 0);
+    check(fopen("/EFI/BOOT/BOOTX64.EFI", "wb") == NULL, "the boot loader can't be overwritten", 0);
+    check(fopen("/HELLO.ELF", "rb") != NULL, "the program is still there", 0);
+
     printf("CAPPS done, failures %d\n", failures);
     return failures;
 }

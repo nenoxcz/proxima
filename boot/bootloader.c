@@ -413,6 +413,68 @@ void connect_all_controllers(EFI_SYSTEM_TABLE* SystemTable) {
     }
 }
 
+// --- Verified and measured boot (stage 45, Boot Hop) -------------------------
+
+// boot/bootsig.c: 0 good (body length, signer key), -1 no signature, -2 bad
+int bl_verify_kernel(const UINT8* buf, UINT64 size, UINT64* body, UINT8 key[32]);
+
+// EFI_TCG2_PROTOCOL (TCG EFI Protocol Specification): only HashLogExtendEvent
+typedef struct EFI_TCG2_PROTOCOL {
+    void* GetCapability;
+    void* GetEventLog;
+    EFI_STATUS (EFIAPI *HashLogExtendEvent)(struct EFI_TCG2_PROTOCOL* This, UINT64 Flags,
+                                            UINT64 DataToHash, UINT64 DataToHashLen, void* EfiTcgEvent);
+    void* SubmitCommand;
+    void* GetActivePcrBanks;
+    void* SetActivePcrBanks;
+    void* GetResultOfSetActivePcrBanks;
+} EFI_TCG2_PROTOCOL;
+
+#pragma pack(push, 1)
+typedef struct {
+    UINT32 Size;
+    UINT32 HeaderSize;
+    UINT16 HeaderVersion;
+    UINT32 PCRIndex;
+    UINT32 EventType;
+    UINT8  Event[32];
+} PX_TCG2_EVENT;
+#pragma pack(pop)
+
+#define PX_KERNEL_PCR 8
+#define EV_IPL 0x0D
+
+// The TPM's PCR 8 gets the key that signed the kernel this loader just
+// checked. Secrets the kernel seals to PCR 4 (this loader, as the firmware
+// measured it) and PCR 8 come back only while this loader boots a kernel
+// signed with this key; any other loader, or this one with another key,
+// gives the TPM other values. No TPM: nothing to do.
+static void measure_kernel_signer(EFI_SYSTEM_TABLE* st, const UINT8 key[32]) {
+    __attribute__((aligned(16))) EFI_GUID tcg2_guid = { 0x607F766C, 0x7455, 0x42BE, { 0x93, 0x0B, 0xE4, 0xD7, 0x6D, 0xB2, 0x72, 0x0F } };
+    EFI_TCG2_PROTOCOL* tcg2 = 0;
+    if (st->BootServices->LocateProtocol(&tcg2_guid, 0, (void**)&tcg2) != 0 || !tcg2) {
+        print_serial("[BL] No TPM: kernel signer not measured\n");
+        return;
+    }
+    static UINT8 what[64] = "proxima verified kernel signer v1";
+    for (int i = 0; i < 32; i++) what[32 + i] = key[i];
+    static PX_TCG2_EVENT ev;
+    static const char desc[32] = "Proxima kernel signer";
+    ev.Size = sizeof ev;
+    ev.HeaderSize = 14;
+    ev.HeaderVersion = 1;
+    ev.PCRIndex = PX_KERNEL_PCR;
+    ev.EventType = EV_IPL;
+    for (int i = 0; i < 32; i++) ev.Event[i] = (UINT8)desc[i];
+    EFI_STATUS r = tcg2->HashLogExtendEvent(tcg2, 0, (UINT64)(UINTN)what, sizeof what, &ev);
+    print_serial(r == 0 ? "[BL] Kernel signer measured into PCR 8\n" : "[BL] Warning: TPM measurement failed\n");
+}
+
+static void halt_forever(const char* why) {
+    print_serial(why);
+    while (1) __asm__ volatile("cli; hlt");
+}
+
 void fallback_to_limine(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfsp) {
     print_serial("[BL] Initiating fallback to Limine...\n");
     if (!sfsp) {
@@ -500,6 +562,7 @@ void fallback_to_limine(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable, E
 // --- Entry Point ---
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
+    int kernel_verified = 0;     // stage 45: kernel.elf signature checked
     EFI_HANDLE entry_image_handle = ImageHandle;
     EFI_SYSTEM_TABLE* entry_system_table = SystemTable;
     EFI_BOOT_SERVICES* entry_boot_services = SystemTable ? SystemTable->BootServices : 0;
@@ -813,6 +876,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         status = file->Read(file, &read_size, staging_buffer);
                         if (status == 0) {
                             print_serial("[BL] kernel.elf loaded in bulk\n");
+                            UINT64 kbody = 0;
+                            UINT8 kkey[32];
+                            int kv = bl_verify_kernel((const UINT8*)staging_buffer, read_size, &kbody, kkey);
+                            if (kv != 0)
+                                halt_forever(kv == -1 ? "[BL] kernel.elf is not signed: not booting it\n"
+                                                      : "[BL] kernel.elf signature does not check out: not booting it\n");
+                            print_serial("[BL] kernel.elf signature good\n");
+                            kernel_verified = 1;
+                            measure_kernel_signer(SystemTable, kkey);
                             
                             Elf64_Ehdr* ehdr = (Elf64_Ehdr*)staging_buffer;
                             if (ehdr->e_ident[0] == 0x7F && ehdr->e_ident[1] == 'E' && ehdr->e_ident[2] == 'L' && ehdr->e_ident[3] == 'F' && ehdr->e_ident[4] == 2) {
@@ -1121,7 +1193,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         print_serial("[BL] Error: SimpleFileSystemProtocol not found anywhere\n");
     }
 
-    fallback_to_limine(entry_image_handle, entry_system_table, sfsp);
+    // Limine would load kernel.elf again without checking it: only when
+    // this loader already found it signed (and failed later for another reason)
+    if (kernel_verified) fallback_to_limine(entry_image_handle, entry_system_table, sfsp);
+    else print_serial("[BL] kernel.elf was not checked: not handing it to Limine\n");
 
     // Halt
     while (1) {

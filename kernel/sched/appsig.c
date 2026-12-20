@@ -37,6 +37,7 @@
 #include "px_cold.h"
 #include "app.h"
 #include "fcache.h"
+#include "tpm.h"
 #include "monocypher.h"
 #include "optional/monocypher-ed25519.h"
 #include "px_keys.h"            // build/gen: px_trusted_keys[], PX_TRUSTED_N
@@ -226,23 +227,75 @@ PX_SIDE void app_forget(process_t* p) {
 
 // --- The machine key ---------------------------------------------------------
 
-// Sector: "PXMKEY01", the key, BLAKE2b-128 of those 40 bytes, zeros
+// The key sector holds either
+//   "PXMKEY01", the key, BLAKE2b-128 of those 40 bytes          (no TPM)
+//   "PXMKEY02", length, the key sealed by the TPM, BLAKE2b-128    (stage 45)
+// With a TPM the key itself is never on the disk: it comes out of the TPM
+// only while the boot chain is the one it was sealed to (tpm.c), and once
+// it is out PCR 8 is extended again so nothing later in the boot can ask.
+// A sector sealed to another boot chain is left alone (no app keys then):
+// making a new key would throw away every app's secrets for good.
 PX_BSS_LATE2 static uint8_t mkey[32];
 PX_BSS_LATE2 static int mkey_state;      // 0 not yet, 1 ready, 2 being loaded, -1 none
+
+PX_SIDE static int sector_write_check(uint8_t* sec, uint32_t used) {
+    uint8_t* want = (uint8_t*)kmalloc(512);
+    if (!want) return 0;
+    memcpy(want, sec, 512);
+    int ok = fat32_key_sector_io(sec, 1);
+    if (ok) {
+        memset(sec, 0, 512);
+        ok = fat32_key_sector_io(sec, 0) && same(sec, want, used);
+    }
+    crypto_wipe(want, 512);
+    kfree(want);
+    return ok;
+}
+
+// sec := the sealed form of mkey (0 when the TPM won't seal)
+PX_SIDE static int sector_sealed(uint8_t* sec) {
+    uint32_t n = 0;
+    memset(sec, 0, 512);
+    if (tpm_seal(mkey, sec + 10, 512 - 10 - 16, &n)) return 0;
+    memcpy(sec, PX_STR("PXMKEY02"), 8);
+    sec[8] = (uint8_t)(n >> 8);
+    sec[9] = (uint8_t)n;
+    crypto_blake2b(sec + 10 + n, 16, sec, 10 + n);
+    return (int)(10 + n + 16);
+}
 
 PX_SIDE static int mkey_load(void) {
     void* pg = pmm_alloc_zeroed();
     if (!pg) return -1;
     uint8_t* sec = (uint8_t*)((uint64_t)pg + HHDM_OFFSET);
-    const char* magic = PX_STR("PXMKEY01");
     uint8_t sum[16];
     int ok = -1;
+    int tpm = tpm_ready();
     if (!fat32_key_sector_io(sec, 0)) {
         write_serial(PX_STR("[APP] no machine key sector\n"));
-    } else if (same(sec, magic, 8)) {
+    } else if (same(sec, PX_STR("PXMKEY02"), 8)) {
+        uint32_t n = ((uint32_t)sec[8] << 8) | sec[9];
+        if (n > 512 - 10 - 16) {
+            write_serial(PX_STR("[APP] machine key sector damaged\n"));
+        } else {
+            crypto_blake2b(sum, 16, sec, 10 + n);
+            if (crypto_verify16(sum, sec + 10 + n)) write_serial(PX_STR("[APP] machine key sector damaged\n"));
+            else if (!tpm) write_serial(PX_STR("[APP] machine key is sealed to a TPM that is not here\n"));
+            else if (tpm_unseal(sec + 10, n, mkey) == 0) { ok = 1; write_serial(PX_STR("[APP] machine key from the TPM\n")); }
+            else write_serial(PX_STR("[APP] the TPM keeps the machine key: no app keys this boot\n"));
+        }
+    } else if (same(sec, PX_STR("PXMKEY01"), 8)) {
         crypto_blake2b(sum, 16, sec, 40);
-        if (!crypto_verify16(sum, sec + 40)) { memcpy(mkey, sec + 8, 32); ok = 1; }
-        else write_serial(PX_STR("[APP] machine key sector damaged\n"));
+        if (crypto_verify16(sum, sec + 40)) {
+            write_serial(PX_STR("[APP] machine key sector damaged\n"));
+        } else {
+            memcpy(mkey, sec + 8, 32);
+            ok = 1;
+            // A TPM now: the key moves into it and leaves the disk
+            int used = tpm ? sector_sealed(sec) : 0;
+            if (used && sector_write_check(sec, (uint32_t)used))
+                write_serial(PX_STR("[APP] machine key sealed into the TPM, plain copy gone\n"));
+        }
     } else {
         int empty = 1;
         for (int i = 0; i < 512; i++) if (sec[i]) { empty = 0; break; }
@@ -250,24 +303,25 @@ PX_SIDE static int mkey_load(void) {
             // someone else's data: leave it alone
             write_serial(PX_STR("[APP] machine key sector in use by something else\n"));
         } else {
-            memcpy(sec, magic, 8);
-            random_bytes(sec + 8, 32);
-            crypto_blake2b(sec + 40, 16, sec, 40);
-            uint8_t want[56];
-            memcpy(want, sec, 56);
-            memset(sec, 0, 512);
-            memcpy(sec, want, 56);
-            if (fat32_key_sector_io(sec, 1)) {
+            random_bytes(mkey, 32);
+            int used = tpm ? sector_sealed(sec) : 0;
+            if (!used) {
                 memset(sec, 0, 512);
-                if (fat32_key_sector_io(sec, 0) && same(sec, want, 56)) {
-                    memcpy(mkey, want + 8, 32);
-                    ok = 1;
-                    write_serial(PX_STR("[APP] new machine key\n"));
-                }
+                memcpy(sec, PX_STR("PXMKEY01"), 8);
+                memcpy(sec + 8, mkey, 32);
+                crypto_blake2b(sec + 40, 16, sec, 40);
+                used = 56;
             }
-            crypto_wipe(want, sizeof want);
+            if (sector_write_check(sec, (uint32_t)used)) {
+                ok = 1;
+                write_serial(tpm ? PX_STR("[APP] new machine key, sealed into the TPM\n")
+                                 : PX_STR("[APP] new machine key (no TPM: kept in the key sector)\n"));
+            } else {
+                crypto_wipe(mkey, 32);
+            }
         }
     }
+    if (tpm) tpm_cap();
     crypto_wipe(sec, 512);
     pmm_free_page(pg);
     return ok;
