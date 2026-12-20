@@ -470,6 +470,42 @@ static void measure_kernel_signer(EFI_SYSTEM_TABLE* st, const UINT8 key[32]) {
     print_serial(r == 0 ? "[BL] Kernel signer measured into PCR 8\n" : "[BL] Warning: TPM measurement failed\n");
 }
 
+// Stage 48 (Lock Hop): is UEFI Secure Boot on? The firmware has already
+// checked this loader's signature against db before starting it, and it
+// checks LIMINE.EFI the same way at LoadImage. The kernel this loader then
+// reads itself is checked by bl_verify_kernel, with or without Secure Boot.
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    void* GetTime;
+    void* SetTime;
+    void* GetWakeupTime;
+    void* SetWakeupTime;
+    void* SetVirtualAddressMap;
+    void* ConvertPointer;
+    EFI_STATUS (EFIAPI *GetVariable)(CHAR16* Name, EFI_GUID* Vendor, UINT32* Attributes, UINTN* DataSize, void* Data);
+} PX_EFI_RUNTIME_SERVICES;
+
+static int efi_byte_var(EFI_SYSTEM_TABLE* st, CHAR16* name) {
+    __attribute__((aligned(16))) EFI_GUID global = { 0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } };
+    PX_EFI_RUNTIME_SERVICES* rt = (PX_EFI_RUNTIME_SERVICES*)st->RuntimeServices;
+    if (!rt || !rt->GetVariable) return -1;
+    UINT8 v = 0;
+    UINTN n = 1;
+    UINT32 attr = 0;
+    if (rt->GetVariable(name, &global, &attr, &n, &v) != 0 || n != 1) return -1;
+    return v;
+}
+
+static void report_secure_boot(EFI_SYSTEM_TABLE* st) {
+    static CHAR16 sb_name[] = { 'S','e','c','u','r','e','B','o','o','t',0 };
+    static CHAR16 setup_name[] = { 'S','e','t','u','p','M','o','d','e',0 };
+    int sb = efi_byte_var(st, sb_name), setup = efi_byte_var(st, setup_name);
+    if (sb == 1) print_serial("[BL] Secure Boot: on (this loader's signature was checked by the firmware)\n");
+    else if (setup == 1) print_serial("[BL] Secure Boot: off, firmware in setup mode (keys can be enrolled)\n");
+    else if (sb == 0) print_serial("[BL] Secure Boot: off\n");
+    else print_serial("[BL] Secure Boot: not offered by this firmware\n");
+}
+
 static void halt_forever(const char* why) {
     print_serial(why);
     while (1) __asm__ volatile("cli; hlt");
@@ -569,6 +605,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     init_serial();
     print_serial("[BL] hello\n");
+    if (entry_system_table) report_secure_boot(entry_system_table);
     
     print_serial("ImageHandle: ");
     print_hex((UINT64)entry_image_handle);

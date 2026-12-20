@@ -24,6 +24,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 보증 부팅과 읽기 전용 시스템 (Boot Hop) | 부트로더가 커널 서명을 검사하고 한 바이트라도 바뀌었거나 다른 키로 서명된 커널은 부팅하지 않음 (Limine으로 돌아가는 길도 막음). 서명한 키를 TPM PCR 8에 기록하고, 기계 키는 TPM에 봉인: 부트로더 (PCR 4)와 커널 서명 키 (PCR 8)가 봉인할 때와 같을 때만 풀리고, 풀린 뒤에는 PCR 8을 한 번 더 늘려 그 부팅에서 다시 못 꺼냄. TPM이 없으면 예전처럼 예약 섹터에 둠 (TPM이 생기면 옮기고 평문을 지움). 프로그램은 읽기 전용, 커널과 부팅 파일은 읽기 전용 시스템 파일이라 관리 권한 없이는 바꾸거나 지울 수 없고, 관리 권한은 `tools/apps.txt`에서 따로 받은 앱만 가짐 |
 | 페이지마다 서명 검사 (Page Hop) | 프로그램 서명이 4 KB 페이지마다 BLAKE2b-256 해시를 담은 표를 덮음 (애플 코드 서명과 같은 방식). 시작할 때는 서명과 해시표만 확인하고, 2 MB가 넘는 프로그램의 코드·상수 페이지는 프로그램이 처음 건드리는 순간 (페이지 폴트) 검사한 뒤 붙임 (작은 프로그램은 시작 때 한 번에 검사하는 쪽이 더 쌈). 바뀐 페이지는 프로그램에 닿기 전에 프로그램을 멈춤. 11 MB `vkdemo`의 첫 실행 싣기가 서명 전 수준으로 돌아오고, 실제로 쓰는 페이지 (27%)만 해시함. 한 번 검사한 페이지는 파일 캐시에 표시해 다음 실행부터 바로 붙임 |
 | 파일·TCP 핸들 (Pass Hop) | 파일 하나만 가리키는 핸들 (읽기·쓰기 권한, 폴더 핸들에서 좁혀 만들 수도 있음): 받은 프로그램은 자기 폴더 밖이라도 그 파일 하나만 연다 (파일 고르기 창이 넘기는 것). 열린 파일과 TCP 연결·대기 소켓도 핸들에 담아 다른 프로그램에 넘길 수 있고 (읽던 자리, 쓰던 내용 그대로), 넘기는 동안은 아무도 못 쓰며 한 번만 받힌다. 받은 쪽은 네트워크 권한 없이도 그 연결로 주고받기만 함. 회수하거나 아무도 안 받고 버리면 그 자리에서 닫힘 |
+| UEFI 보안 부팅 (Lock Hop) | 이 컴퓨터만의 보안 부팅 키 (PK, KEK, db; RSA-2048, `keys/sb`, git에 안 들어감)를 처음 빌드할 때 만들고 부트로더에 db로 서명함. 보안 부팅을 켠 펌웨어는 서명이 맞는 부트로더만 시작하고 (한 바이트 바꾼 것, 다른 키로 서명한 것, 서명 없는 것은 거절), 부트로더는 그 뒤에 예전처럼 커널 서명을 확인함. 예비 부트로더 Limine은 설정에 커널의 BLAKE2B를 박고 그 설정의 BLAKE2B를 Limine 안에 넣은 뒤 서명해서, 펌웨어 메뉴로 Limine을 바로 골라도 바뀐 커널이나 바뀐 설정은 시작하지 않음. 부팅 기록에 보안 부팅 켜짐·꺼짐·키 등록 모드를 남김. TPM 봉인은 서명 전후로 그대로 풀림 |
 | 하드웨어 방어 | NX와 W^X (어떤 페이지도 쓰기와 실행이 동시에 안 됨, JIT는 쓰기로 만들고 실행으로 바꿈), 커널 코드는 읽기 전용, SMEP·SMAP (커널이 프로그램 메모리를 건드리는 곳은 사용자 주소 검사 뒤로 모음), 스택 카나리 (프로그램은 `AT_RANDOM`, 커널은 `make KSSP=1`로 부팅마다 무작위), 커널 스택 아래 16 KB 가드와 이중 오류 전용 스택, ASLR (C 프로그램은 static-pie로 코드·스택·힙·mmap 모두 실행마다 다른 자리), 커널 난수는 RDSEED/RDRAND를 섞은 ChaCha20 |
 | 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보내고, 닫을 때도 그 쓰기가 끝나길 기다리지 않음 (버퍼는 파일 시스템이 넘겨받아 쓰기가 끝나면 돌려줌). 디렉터리 항목은 기다리지 않고 메모리에 모았다가 쉴 때 정해진 순서 (데이터·FAT → 디스크 캐시 비우기 → 항목 → 캐시 비우기 → 지운 공간 반납)로 내보내서, 전원이 나가도 파일 시스템이 깨지지 않음 (`tools/crashcheck.py`로 끊길 수 있는 상태 수천 개를 확인), `fsync`·`fdatasync`·`sync`는 그때까지의 저장을 정전에도 남게 함, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, NCQ로 명령 32개까지 한꺼번에, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎, 기다리는 프로그램이 없으면 끄는 알림 줄이기), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
@@ -52,12 +53,15 @@ GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 | SwiftShader에 딸린 [marl](https://github.com/google/marl) (Google) | Apache 2.0 | 작업을 코어에 나누는 파이버 스케줄러. `LICENSE.marl` |
 | SwiftShader에 딸린 [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) (Khronos) | Apache 2.0, MIT 형식 | SPIR-V 검사기와 문법 헤더. `LICENSE.spirv-tools`, `LICENSE.spirv-headers` |
 | LLVM compiler-rt builtins | Apache 2.0 + LLVM 예외 | 설치된 clang에 딸린 `libclang_rt.builtins`를 C++ 프로그램에 함께 묶음 |
-| [Limine](https://github.com/limine-bootloader/limine) 부트로더 바이너리 | BSD-2 | 서브모듈로 받아 디스크 이미지에만 넣음 |
+| [Limine](https://github.com/limine-bootloader/limine) 부트로더 바이너리 | BSD-2 | 서브모듈로 받아 디스크 이미지에만 넣음. 48단계부터 빌드 때 같이 든 `limine.c`로 호스트 도구를 만들어 커널 해시를 박은 설정의 해시를 `LIMINE.EFI`에 넣고 보안 부팅 서명을 붙임 |
 | ChaCha20 (D. J. Bernstein, [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439)) | 알고리즘 (코드는 직접 씀) | 커널 난수 `kernel/arch/random.c`. RFC 8439의 블록 함수를 보고 직접 썼고, 키를 쓸 때마다 바꾸는 방식 (fast key erasure, Bernstein의 글)으로 돌림 |
 | [Monocypher](https://monocypher.org/) 4.0.3 (Loup Vaillant 외) | BSD-2-Clause 또는 CC0-1.0 | XChaCha20-Poly1305, X25519, Ed25519, Argon2id. `third_party/monocypher/`에 고치지 않고 넣음 (`LICENCE.md`). 커널도 프로그램 서명 검사에, 부트로더도 커널 서명 검사에 같은 파일을 씀 (`kernel/crypto/`, `boot/bootsig.c`) |
 | [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.9 C 구현 (Jack O'Connor 외) | CC0-1.0 또는 Apache 2.0 | BLAKE3 해시. `third_party/blake3/`에 고치지 않고 넣음 (`LICENSE_CC0`, `LICENSE_A2`) |
 | SHA-256 ([FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)), HMAC ([RFC 2104](https://www.rfc-editor.org/rfc/rfc2104)) | 알고리즘 (코드는 직접 씀) | `user/crypto/sha256.c` |
 | [swtpm](https://github.com/stefanberger/swtpm) (Stefan Berger 외) | BSD-3-Clause | 코드는 넣지 않음. QEMU에 붙이는 소프트웨어 TPM 2.0으로 봉인 시험과 `make run TPM=1`에만 씀 |
+| [sbsigntools](https://git.kernel.org/pub/scm/linux/kernel/git/jejb/sbsigntools.git) `sbsign` (James Bottomley 외) | GPL-3.0+ (OpenSSL 예외) | 코드는 넣지 않음. 빌드 때 부트로더와 Limine에 보안 부팅 서명 (Authenticode)을 붙이는 데만 씀 |
+| [efitools](https://git.kernel.org/pub/scm/linux/kernel/git/jejb/efitools.git) `sign-efi-sig-list` | GPL-2.0 / LGPL-2.1+ | 코드는 넣지 않음. 있으면 키 등록용 `.auth` 파일을 만드는 데만 씀 (`tools/sbkeys.py`) |
+| [virt-firmware](https://gitlab.com/kraxel/virt-firmware) `virt-fw-vars` (Gerd Hoffmann) | GPL-2.0 | 코드는 넣지 않음. QEMU 시험용 OVMF 변수에 키를 넣고 보안 부팅을 켜는 데만 씀 |
 | [QEMU](https://www.qemu.org/) `blklogwrites` 블록 드라이버 | GPL-2.0 | 코드는 넣지 않음. 정전 시험 때 QEMU가 디스크 쓰기와 캐시 비우기를 차례대로 기록하게 하는 데만 씀 (`tools/crashcheck.py`가 그 기록을 읽음) |
 
 ## 빌드
@@ -74,6 +78,8 @@ make CPU=v3     # 프로그램을 x86-64-v3 CPU에 맞춰 빌드 (아래)
 make run-headless  # 화면 장치 없이 실행: 셸이 이 터미널 (시리얼)로
 make LOCKSTAT=0 # 잠금 통계 (`locks` 명령) 없이 커널 빌드
 make run TPM=1  # 소프트웨어 TPM 2.0 (swtpm)을 붙여 실행: 기계 키가 부팅 과정에 봉인됨
+make run SB=1   # 보안 부팅을 켠 펌웨어 (OVMF secboot)에 이 컴퓨터의 키를 넣고 실행: 서명된 부트로더만 시작됨
+make sbkeys     # 보안 부팅 키만 만들기 (keys/sb: .crt .cer .esl, efitools가 있으면 .auth도)
 ```
 
 C 라이브러리로 만든 프로그램(`chello`)까지 넣으려면 먼저 mlibc를 빌드한다 (clang 19 이상, meson, ninja 필요):
@@ -90,7 +96,11 @@ make                                  # libc++가 있으면 cxxtest, SwiftShader
 커널은 그 키로 서명된 프로그램만 서명된 앱으로 본다. 프로그램마다 앱 이름과 권한은 `tools/apps.txt`에 있다.
 
 서브모듈 없이 받았다면 `git submodule update --init`. 코어 수는 `make run SMP=2`처럼 바꾼다.
-Windows에서는 `build.bat`.
+보안 부팅 서명에는 `openssl`과 `sbsign` (Ubuntu `sbsigntool`), QEMU에서 키를 넣은 펌웨어 변수를 만드는 데는
+`virt-fw-vars` (Ubuntu `python3-virt-firmware`)가 쓰인다. 없으면 부트로더는 서명 없이 디스크에 들어가고, 보안 부팅을 끈
+PC에서는 예전처럼 부팅한다. 실제 PC에 키를 넣는 방법은 `docs/RABBIT_HOP.md` 48단계에 있다.
+
+Windows에서는 `build.bat` (부트로더는 보안 부팅 서명 없이 만들어진다).
 
 네트워크까지 쓰려면 QEMU에 랜카드를 붙인다:
 

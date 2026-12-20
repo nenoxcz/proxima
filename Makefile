@@ -239,14 +239,61 @@ $(BUILD)/gen/px_keys.h: $(SIGN_KEY) $(PXSIGN)
 	$(PXSIGN) pubhdr $(SIGN_KEY) $@
 $(BUILD)/kernel/sched/appsig.o: $(BUILD)/gen/px_keys.h
 
-proxima.img: bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
+# Stage 48 (Lock Hop): UEFI Secure Boot. This machine's own PK, KEK and db
+# (keys/sb, not in git; tools/sbkeys.py) and the boot loader and Limine
+# signed with db for the ESP (build/sb). Needs openssl and sbsign
+# (sbsigntool); without them the loader goes on the disk unsigned, which
+# boots with Secure Boot off as before.
+SB_DIR := keys/sb
+SB_KEY := $(SB_DIR)/db.key
+SBSIGN := $(shell command -v sbsign 2>/dev/null)
+OPENSSL := $(shell command -v openssl 2>/dev/null)
+ifneq ($(and $(SBSIGN),$(OPENSSL)),)
+SB_BOOT := $(BUILD)/sb/BOOTX64.EFI
+else
+SB_BOOT :=
+$(info [sb] sbsign or openssl not found: the boot loader is not signed for Secure Boot)
+endif
+$(SB_KEY):
+	$(PYTHON) tools/sbkeys.py $(SB_DIR)
+sbkeys: $(SB_KEY)
+$(BUILD)/sb/BOOTX64.EFI: bootloader.efi $(SB_KEY)
+	@mkdir -p $(BUILD)/sb
+	sbsign --key $(SB_DIR)/db.key --cert $(SB_DIR)/db.crt --output $@ bootloader.efi
+# Limine's own host tool, to enroll the BLAKE2B of limine.conf (which
+# pins the kernel's BLAKE2B) into LIMINE.EFI; make_esp.py does that and
+# signs the result with db when the key and sbsign are there
+LIMINE_TOOL := $(BUILD)/limine-tool
+$(LIMINE_TOOL): limine/limine.c
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -O2 -o $@ limine/limine.c
+# Firmware variables with these keys enrolled and Secure Boot on, for QEMU
+OVMF_SB_CODE ?= /usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+OVMF_SB_VARS ?= /usr/share/OVMF/OVMF_VARS_4M.fd
+$(BUILD)/sb/OVMF_VARS_SB.fd: $(SB_KEY)
+	@mkdir -p $(BUILD)/sb
+	$(PYTHON) tools/sbkeys.py $(SB_DIR) --vars $(OVMF_SB_VARS) $@
+
+proxima.img: bootloader.efi $(SB_BOOT) $(LIMINE_TOOL) kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img
 
 SMP ?= 4
+# make run SB=1: firmware with Secure Boot on and this machine's keys
+# enrolled (stage 48); it starts only a loader signed with db
+SB ?= 0
+ifeq ($(SB),1)
+QEMU_FLAGS := -M q35,smm=on -global driver=cfi.pflash01,property=secure,value=on -m 512M -smp $(SMP) \
+              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_SB_CODE) \
+              -drive if=pflash,format=raw,unit=1,file=$(BUILD)/sb/OVMF_VARS_SB.fd \
+              -drive file=proxima.img,format=raw
+SB_RUN := $(BUILD)/sb/OVMF_VARS_SB.fd
+else
 QEMU_FLAGS := -M q35 -m 512M -smp $(SMP) -drive if=pflash,format=raw,readonly=on,file=ovmf.fd \
               -drive file=proxima.img,format=raw
+SB_RUN :=
+endif
 
 # make run TPM=1: with a software TPM 2.0 (swtpm), so the machine key is
 # sealed to the boot chain (stage 45). Its state stays in build/tpm.
@@ -260,13 +307,13 @@ else
 TPM_START = true
 endif
 
-run: proxima.img
+run: proxima.img $(SB_RUN)
 	$(TPM_START)
 	$(QEMU) $(QEMU_FLAGS) -serial stdio -vga std
 
 # No screen at all (-vga none): the kernel boots headless and the shell is
 # on this terminal, over the serial port.
-run-headless: proxima.img
+run-headless: proxima.img $(SB_RUN)
 	$(TPM_START)
 	$(QEMU) $(QEMU_FLAGS) -serial stdio -display none -vga none
 

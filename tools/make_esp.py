@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 import zlib
 
@@ -54,9 +55,65 @@ def sign(fname, data):
         with open(dst, "rb") as f:
             return f.read()
 
+def read_signed(plain, signed):
+    if os.path.exists(signed) and os.path.getmtime(signed) >= os.path.getmtime(plain):
+        with open(signed, "rb") as f:
+            return f.read()
+    print("[make_esp] " + plain + " goes on the disk without a Secure Boot signature")
+    with open(plain, "rb") as f:
+        return f.read()
+
 def read_program(fname):
     with open(fname, "rb") as f:
         return sign(fname, f.read())
+
+def limine_pinned(kernel_data):
+    """Stage 48: Limine with the kernel's BLAKE2B written into limine.conf
+    and that config's BLAKE2B enrolled into the Limine binary, then signed
+    with this machine's db key. Limine starts only from this loader after it
+    has checked the kernel, but a firmware boot menu can start LIMINE.EFI
+    directly, and Limine does not check our signature trailer: pinned this
+    way it refuses a changed kernel or a changed config, so signing it for
+    Secure Boot opens no way around the kernel check. Limine finds
+    LIMINE.CFG (the disk has no long names, so it never sees limine.conf),
+    so that one is enrolled; both carry the kernel hash. Without the host
+    tool (build/limine-tool) or sbsign the old files go on the disk."""
+    import hashlib, shutil, subprocess
+    with open("limine.conf", "rb") as f:
+        conf = f.read()
+    with open("limine.cfg", "rb") as f:
+        cfg = f.read()
+    with open(os.path.join("limine", "BOOTX64.EFI"), "rb") as f:
+        efi = f.read()
+    tool = os.path.join("build", "limine-tool.exe" if os.name == "nt" else "limine-tool")
+    if not os.path.exists(tool):
+        print("[make_esp] build/limine-tool not found: Limine goes on the disk without the kernel hash")
+        return conf, cfg, efi
+    khash = hashlib.blake2b(kernel_data).hexdigest()
+    conf_t, n1 = re.subn(r"(path:\s*boot:///kernel\.elf)\S*", r"\1#" + khash, conf.decode())
+    cfg_t, n2 = re.subn(r"(KERNEL_PATH=boot:///kernel\.elf)\S*", r"\1#" + khash, cfg.decode())
+    if n1 != 1 or n2 != 1:
+        print("[make_esp] limine.conf or limine.cfg has no single kernel path: Limine goes on the disk without the kernel hash")
+        return conf, cfg, efi
+    conf, cfg = conf_t.encode(), cfg_t.encode()
+    d = os.path.join("build", "sb")
+    os.makedirs(d, exist_ok=True)
+    raw = os.path.join(d, "LIMINE.raw.EFI")
+    with open(raw, "wb") as f:
+        f.write(efi)
+    subprocess.run([tool, "enroll-config", raw, hashlib.blake2b(cfg).hexdigest()],
+                   check=True, stdout=subprocess.DEVNULL)
+    key = os.path.join("keys", "sb", "db.key")
+    crt = os.path.join("keys", "sb", "db.crt")
+    if shutil.which("sbsign") and os.path.exists(key) and os.path.exists(crt):
+        out = os.path.join(d, "LIMINE.EFI")
+        subprocess.run(["sbsign", "--key", key, "--cert", crt, "--output", out, raw],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raw = out
+    else:
+        print("[make_esp] Limine goes on the disk without a Secure Boot signature")
+    with open(raw, "rb") as f:
+        return conf, cfg, f.read()
 
 def main():
     print("[make_esp] Creating 64MB GPT disk image with FAT32 ESP (proxima.img)...")
@@ -207,15 +264,11 @@ def main():
     next_cluster = 3
     
     # Load files to copy
-    with open("bootloader.efi", "rb") as f:
-        bootloader_data = f.read()
-    with open("limine/BOOTX64.EFI", "rb") as f:
-        limine_data = f.read()
-    with open("limine.conf", "rb") as f:
-        conf_data = f.read()
-    with open("limine.cfg", "rb") as f:
-        cfg_data = f.read()
+    # Stage 48: the copies signed for UEFI Secure Boot (Makefile, build/sb),
+    # when they are there and not older than what they were signed from
+    bootloader_data = read_signed("bootloader.efi", os.path.join("build", "sb", "BOOTX64.EFI"))
     kernel_data = read_program("kernel.elf")   # stage 45: the loader checks it
+    conf_data, cfg_data, limine_data = limine_pinned(kernel_data)
     hello_data = read_program("hello.elf")
     spin_data = read_program("spin.elf")
     nap_data = read_program("nap.elf")
