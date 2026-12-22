@@ -14,6 +14,7 @@
 #include "sched.h"
 #include "fatname.h"
 #include "px_cold.h"
+#include "fcrypt.h"
 
 
 typedef struct {
@@ -354,6 +355,7 @@ PX_SIDE int fat32_init() {
 
     pmm_free_page(p3);
     fat32_ready = 1;
+    users_fs_ready();       // accounts known from the start (stage 54)
     return 1;
 }
 
@@ -1956,6 +1958,7 @@ PX_SIDE static uint8_t* join_old(wctx_t* c, uint32_t old_cluster, uint32_t old_s
     uint8_t* joined = (uint8_t*)kmalloc(old_size + len);
     if (!joined) { *rc = FSE_SPACE; return NULL; }
     if (fat32_read_file(old_cluster, old_size, joined) != old_size) { kfree(joined); return NULL; }
+    if (fcrypt_on) fcrypt_known(old_cluster, old_size, joined, old_size, 0);   // an encrypted old part (stage 54)
     memcpy(joined + old_size, data, len);
     if (given) kfree(given);
     c->own = joined;
@@ -1964,7 +1967,10 @@ PX_SIDE static uint8_t* join_old(wctx_t* c, uint32_t old_cluster, uint32_t old_s
     return joined;
 }
 
-int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
+PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags);
+
+// (its own copy, kept where it was: fat32_save is the way in, stage 54)
+__attribute__((noinline)) int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
     void* given = (flags & FSW_GIFT) ? (void*)data : NULL;
     if (len > FAT32_WRITE_MAX) return give_back(given, FSE_SPACE);
     wctx_t c;
@@ -2052,6 +2058,147 @@ PX_PAD(wbegin_pad, 64)
 PX_PAD(wend_pad, 112)
 PX_PAD(add_entry_pad, 224)
 PX_PAD(free_chain_pad, 208)
+
+// --- Stage 54 (Vault Hop): saves while some user has a home key -------------
+// The same steps as fat32_write_file (keep the two alike), out of .text,
+// with three more: a save inside the logged-in user's home goes to the disk
+// encrypted (a fresh random value in its directory entry, fcrypt.h), the
+// file cache gets the plain contents, and a save into another keyed home
+// is refused (its user is not logged in, so it could only be stored plain).
+PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
+    void* given = (flags & FSW_GIFT) ? (void*)data : NULL;
+    if (len > FAT32_WRITE_MAX) return give_back(given, FSE_SPACE);
+    int st = fcrypt_path(path);
+    if (st < 0) {
+        write_serial(PX_STR("[VAULT] save refused: a home whose user is not logged in\n"));
+        return give_back(given, FSE_PERM);
+    }
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return give_back(given, rc);
+    own_set(&c, given, len);
+    void* plain_own = NULL;              // the plain copy when it is ours (wiped at the end)
+    uint32_t plain_len = 0;
+    fnode_t* f = &c.w->a;
+    dio_t io = { .scratch = c.scratch };
+    uint32_t last = 0, total = 0;
+    rc = path_resolve(path, f, &io, NEED_AUTO, 0, 1, &last, &total);
+    if (rc != FSE_OK) goto out;
+    if (f->is_root) { rc = FSE_ISDIR; goto out; }
+    rc = FSE_IO;
+
+    uint32_t old_cluster = 0, old_size = 0;
+    uint8_t attr = (flags & FSW_ATTR_SET) ? (uint8_t)(flags >> 24) : FAT_ATTR_ARCHIVE;
+    if (f->s.found) {
+        fat32_dirent_t* d = &f->s.ent;
+        if (d->attr & 0x10) { rc = FSE_ISDIR; goto out; }
+        if (entry_locked(d, flags)) { rc = FSE_PERM; goto out; }
+        if (flags & FSW_EXCL) { rc = FSE_EXISTS; goto out; }
+        old_cluster = ent_cluster(d);
+        old_size = d->file_size;
+        if (!(flags & FSW_ATTR_SET)) attr = d->attr | FAT_ATTR_ARCHIVE;
+    }
+
+    if ((flags & FSW_APPEND) && old_size) {
+        const uint8_t* joined = join_old(&c, old_cluster, old_size, data, len, given, &rc);
+        if (!joined) goto out;
+        data = joined;
+        len += old_size;
+    }
+
+    uint32_t first = 0;
+    const uint8_t* plain = data;
+    uint8_t nonce[7];
+    attr = (uint8_t)((attr & ~FCRYPT_MARK) | (st > 0 && len ? FCRYPT_MARK : 0));
+    if (len) {
+        uint32_t n = (len + fat32_cluster_bytes - 1) / fat32_cluster_bytes;
+        first = alloc_chain(n, c.scratch);
+        if (!first) { rc = FSE_SPACE; goto out; }
+        if (st > 0) {
+            uint8_t* enc = (uint8_t*)kmalloc(len);
+            if (!enc) { free_chain(first, c.scratch); rc = FSE_SPACE; goto out; }
+            if (!fcrypt_new(first, len, data, enc, nonce)) {   // logged out meanwhile
+                kfree(enc);
+                free_chain(first, c.scratch);
+                rc = FSE_PERM;
+                goto out;
+            }
+            plain_own = c.own;           // given or joined: ours to wipe
+            plain_len = c.own_len;
+            c.own = enc;                 // what goes to the disk, freed when its writes end
+            c.own_len = len;
+            c.waits = 0;                 // the caller's memory is not what is being written
+            data = enc;
+        }
+        if (!write_chain(first, data, len, c.page)) goto out;
+    }
+
+    if (f->s.found) {
+        if (!fat_flush(c.page, 7)) goto out;
+        uint64_t lba;
+        uint8_t* sec = slot_sector(f->dir, f->s.slot, &lba, c.scratch);
+        if (!sec) goto out;
+        int h = hold(lba, sec, 1, c.scratch);
+        if (!h) goto out;
+        fat32_dirent_t* d = &((fat32_dirent_t*)sec)[f->s.slot % 16];
+        d->attr = attr;
+        set_cluster(d, first);
+        d->file_size = len;
+        stamp(d, 0);
+        if (st > 0 && first) fcrypt_entry_put(d, nonce);
+        if (h == 2 && !hold_sync(lba, sec)) goto out;
+    } else {
+        fat32_dirent_t base;
+        memset(&base, 0, sizeof base);
+        base.attr = attr;
+        set_cluster(&base, first);
+        base.file_size = len;
+        stamp(&base, 1);
+        if (st > 0 && first) fcrypt_entry_put(&base, nonce);
+        rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch, 1, 0);
+        if (rc != FSE_OK) {
+            if (first) free_chain(first, c.scratch);
+            goto out;
+        }
+    }
+
+    if (old_cluster) free_later(old_cluster);
+    if (first) fcache_put_written(first, len, fat32_cluster_gen(first), plain);
+    __atomic_add_fetch(&fat32_files_written, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&fat32_bytes_written, len, __ATOMIC_RELAXED);
+    rc = FSE_OK;
+out:
+    if (plain_own) {
+        crypto_wipe_bytes(plain_own, plain_len);
+        kfree(plain_own);
+    }
+    return wend(&c, rc);
+}
+
+// Stage 54: a save of 4 KB or more starts on a 4 KB boundary of the disk,
+// so its pages go out as whole pages (one piece each, and no half-written
+// 4 KB sector on a disk with 4 KB physical sectors). The allocator takes the
+// first free clusters from its hint on; this moves the hint up to the next
+// boundary (never back: another save may have moved it meanwhile). The few
+// clusters skipped stay free for later files.
+PX_SIDE static void align_hint(void) {
+    uint32_t spc = fat32_spc;
+    if (!spc || spc >= 8 || 8 % spc || fat32_data_lba % spc) return;
+    uint32_t h = __atomic_load_n(&alloc_hint, __ATOMIC_RELAXED);
+    if (h < 3) return;
+    uint32_t c = h;
+    while ((fat32_data_lba + (uint64_t)(c - 2) * spc) % 8) c++;
+    if (c != h && c < fat32_clusters)
+        __atomic_compare_exchange_n(&alloc_hint, &h, c, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+// The way in for every save (stage 54): with no keyed user it goes straight
+// on to fat32_write_file, whose code stays the same as before
+PX_SIDE int fat32_save(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
+    if (len >= 4096) align_hint();
+    if (__builtin_expect(fcrypt_on, 0)) return crypt_write_file(path, data, len, flags);
+    return fat32_write_file(path, data, len, flags);
+}
 
 // Remove f's entries (its long name too) from its directory
 static int drop_entry(const fnode_t* f, uint8_t* scratch, int lvl, uint64_t one_lba) {

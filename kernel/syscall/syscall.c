@@ -5,6 +5,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "fat32.h"
+#include "fcrypt.h"
 #include "fatname.h"
 #include "idt.h"
 #include "sched.h"
@@ -493,7 +494,7 @@ static void sys_read(struct regs* r) {
                 r->rax = (uint64_t)-1;
                 return;
             }
-            if (fat32_read_file(f->start_cluster, f->size, data) != f->size) {
+            if (fcrypt_read_file(f->start_cluster, f->size, data) != f->size) {
                 kfree(data);
                 r->rax = (uint64_t)-1;
                 return;
@@ -531,7 +532,7 @@ PX_SIDE static long close_save(process_t* p, file_t* f) {
     } else {
         // The buffer is the file system's now: it frees it once the
         // writes from it have ended, so close need not wait for them
-        ret = fs_error(fat32_write_file(f->wpath, f->wbuf, f->wlen, fl | FSW_GIFT));
+        ret = fs_error(fat32_save(f->wpath, f->wbuf, f->wlen, fl | FSW_GIFT));
         if (ret == -PX_EPERM) p->denied++;
     }
     f->wbuf = NULL;
@@ -780,7 +781,7 @@ PX_SIDE static void px_sys_fsync(struct regs* r) {
         file_t* f = &p->fds[fd];
         if (f->writing && !(f->wsynced && f->wlen == f->wsync_len)) {
             uint32_t fl = (f->append ? FSW_APPEND : 0) | ((p->caps & CAP_ADMIN) ? FSW_ROOT : 0);
-            ret = fs_error(fat32_write_file(f->wpath, f->wbuf, f->wlen, fl));
+            ret = fs_error(fat32_save(f->wpath, f->wbuf, f->wlen, fl));
             if (ret == -PX_EPERM) p->denied++;
             if (!ret) {
                 if (f->append) f->wlen = 0;

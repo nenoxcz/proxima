@@ -677,6 +677,10 @@ int ahci_read(uint64_t lba, uint32_t count, uint16_t* buf) {
     return ahci_rw(lba, count, buf, 0);
 }
 
+// Stage 54: the link-time inliner now puts every ahci_write inline; this
+// keeps the 144 bytes its own copy had, so the code after it stays put
+PX_PAD(ahci_write_pad, 144)
+
 int ahci_write(uint64_t lba, uint32_t count, const uint16_t* buf) {
     return ahci_rw(lba, count, (uint16_t*)buf, 1);
 }

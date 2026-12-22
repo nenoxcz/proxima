@@ -494,6 +494,18 @@ PX_SIDE static int mkey_ready(void) {
     }
 }
 
+// Stage 54: out := BLAKE2b keyed by the machine key over label (with its
+// NUL) and in; 0 when there is no machine key this start
+PX_COLD int app_machine_kdf(const char* label, const uint8_t* in, uint32_t n, uint8_t out[32]) {
+    if (!mkey_ready()) return 0;
+    crypto_blake2b_ctx h;
+    crypto_blake2b_keyed_init(&h, 32, mkey, 32);
+    crypto_blake2b_update(&h, (const uint8_t*)label, slen(label) + 1);
+    crypto_blake2b_update(&h, in, n);
+    crypto_blake2b_final(&h, out);
+    return 1;
+}
+
 // --- Calls ---------------------------------------------------------------------
 
 PX_SIDE long app_sys_info(process_t* g, uint64_t ubuf) {

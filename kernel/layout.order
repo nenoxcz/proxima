@@ -48,6 +48,7 @@ ahci_batch_read
 batch_settle
 ahci_read
 ahci_write
+ahci_write_pad
 find_cb
 spin_lock_slow.99
 e1000_send
@@ -338,7 +339,7 @@ spin_lock_slow.101
 spin_lock_slow.143
 spin_lock_slow.150
 spin_lock_slow.200
-spin_lock_slow.232
+spin_lock_slow.247
 spin_lock_slow.451
 spin_lock_slow.470
 spin_lock_slow.512
@@ -349,6 +350,9 @@ slots_put
 fcache_forget_cluster
 spin_lock_slow.456
 spin_lock_slow
+spin_lock_slow.579
+spin_lock_slow.600
+spin_lock_slow.679
 gdt
 ahci_slots
 free_count

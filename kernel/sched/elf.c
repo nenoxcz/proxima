@@ -4,6 +4,7 @@
 #include "kstring.h"
 #include "mm.h"
 #include "fat32.h"
+#include "fcrypt.h"
 #include "fatname.h"
 #include "idt.h"
 #include "sched.h"
@@ -320,7 +321,7 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     elf_src_t src = { .fc = fcache_get(cluster, size, gen), .buf = NULL, .size = size };
     if (!src.fc) {
         src.buf = (uint8_t*)kmalloc(size);
-        if (!src.buf || fat32_read_file(cluster, size, src.buf) != size) {
+        if (!src.buf || fcrypt_read_file(cluster, size, src.buf) != size) {
             write_serial("[ELF] Failed to read ELF file\n");
             kfree(src.buf);
             return NULL;

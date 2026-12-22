@@ -59,6 +59,8 @@ extern uint64_t fs_lock_sleeps, fs_lock_busy;   // for `locks`
 // Files only (0 for a directory or nothing)
 int fat32_stat(const char* path, uint32_t* out_cluster, uint32_t* out_size, uint8_t* out_attr);
 int fat32_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags);
+// Stage 54: what callers use, so a save inside a keyed home is encrypted (fcrypt.h)
+int fat32_save(const char* path, const uint8_t* data, uint32_t len, uint32_t flags);
 int fat32_delete(const char* path, uint32_t flags);
 int fat32_set_attr(const char* path, uint8_t set, uint8_t clear);
 int fat32_mkdir(const char* path, uint32_t flags);

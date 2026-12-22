@@ -8,6 +8,7 @@
 #include "headless.h"
 #include "px_cold.h"
 #include "fat32.h"
+#include "fcrypt.h"
 #include "fatname.h"
 #include "idt.h"
 #include "sched.h"
@@ -291,7 +292,7 @@ static int write_cmd(const char* a, uint32_t flags) {
     if (!(flags & FSW_APPEND) || n) body[n++] = '\n';
     if (sh_caps & CAP_ADMIN) flags |= FSW_ROOT;
     uint32_t len = (uint32_t)n;
-    int rc = fat32_write_file(path, (const uint8_t*)body, len, flags);
+    int rc = fat32_save(path, (const uint8_t*)body, len, flags);
     if (rc != FSE_OK) return fs_report(rc, NULL);
     terminal_puts(flags & FSW_APPEND ? "Added " : "Wrote ");
     terminal_putnum(len); terminal_puts(" B\n");
@@ -305,7 +306,7 @@ static int c_touch(const char* a) {
     char path[FS_PATH_MAX];
     if (!arg_path(&a, path)) { terminal_puts("Usage: touch FILE\n"); return 0; }
     uint32_t fl = FSW_EXCL | ((sh_caps & CAP_ADMIN) ? FSW_ROOT : 0);
-    return fs_report(fat32_write_file(path, NULL, 0, fl), NULL);
+    return fs_report(fat32_save(path, NULL, 0, fl), NULL);
 }
 
 static int c_rm(const char* a) {
@@ -745,7 +746,7 @@ static int cmd_cat(const char* arg) {
     if ((attr & FAT_ATTR_SYS) && !need(CAP_ADMIN)) return 0;
     uint8_t* buf = (uint8_t*)kmalloc(size + 1);
     if (!buf) { terminal_puts("Out of memory.\n"); return 0; }
-    uint32_t got = fat32_read_file(cluster, size, buf);
+    uint32_t got = fcrypt_read_file(cluster, size, buf);
     uint32_t show = got > 2048 ? 2048 : got;
     for (uint32_t i = 0; i < show; i++) terminal_putc((char)buf[i]);
     if (show < size) terminal_puts("\n... (truncated)");

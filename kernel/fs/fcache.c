@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include "fcache.h"
 #include "fat32.h"
+#include "fcrypt.h"
 #include "mm.h"
 #include "kstring.h"
 #include "sched.h"
@@ -242,7 +243,7 @@ const fcache_file_t* fcache_get_wait(uint32_t cluster, uint32_t size, uint8_t ge
             me->disk_sleep = 1;
         }
         fcache_file_t* f = new_file(cluster, size);
-        if (f && !fat32_read_pages(cluster, size, f->phys)) {
+        if (f && !fcrypt_read_pages(cluster, size, f->phys)) {   // decrypted if it is a home's (stage 54)
             for (uint32_t i = 0; i < f->npages; i++) pmm_free_page((void*)f->phys[i]);
             kfree(f);
             f = NULL;

@@ -55,5 +55,7 @@ long app_sys_key(struct process* g, uint64_t uctx, uint64_t n, uint64_t uout);
 void app_home(const appid_t* a, char* out);
 // Stage 53: the same for a program a user runs (/HOME/<name>/APPS/<id>); root: app_home
 void app_home_uid(const appid_t* a, uint32_t uid, char* out);
+// Stage 54: BLAKE2b keyed by the machine key (0 if none this start)
+int app_machine_kdf(const char* label, const uint8_t* in, uint32_t n, uint8_t out[32]);
 
 #endif

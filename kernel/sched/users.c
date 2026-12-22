@@ -40,11 +40,15 @@
 #include "terminal.h"
 #include "gui.h"
 #include "users.h"
+#include "fcrypt.h"
+#include "app.h"
 #include "../../third_party/monocypher/monocypher.h"
 
 #define U_MAX 16
 #define U_NAME 16
 #define U_ADMIN 1
+#define U_V2 2           // hash is the login verifier made from Argon2id (stage 54), not Argon2id itself
+#define U_KEY 4          // wrap holds the home's file key (stage 54)
 #define PW_MAX 64
 #define PW_MIN 8
 #define FAILS_LOCK 5
@@ -56,12 +60,15 @@ typedef struct {
     char name[U_NAME];
     uint32_t uid, flags;
     uint8_t salt[16], hash[32];
+    uint8_t wrap[72];        // the file key, sealed: nonce 24, MAC 16, key 32 (stage 54)
     uint32_t fails;
     uint64_t until;          // locked until this uptime (ms)
 } uent_t;
 
-// On the disk: "PXUSERS1", the count, then 80 bytes a user
-#define REC 80
+// On the disk: "PXUSERS2", the count, then 152 bytes a user (80 before
+// stage 54, "PXUSERS1": still read, written as 2 at the next save)
+#define REC1 80
+#define REC 152
 
 PX_BSS_LATE4 static uent_t utab[U_MAX];
 PX_BSS_LATE4 static int ucount;
@@ -86,6 +93,7 @@ PX_BSS_LATE4 static int plen;
 PX_BSS_LATE4 static char pfirst[PW_MAX + 1];
 PX_BSS_LATE4 static int pfirst_len;
 PX_BSS_LATE4 static uint64_t a2_next;     // next window offset for a work area
+PX_BSS_LATE4 static int pforget;          // passwd NAME forget: a new file key for that user
 
 #define A2_WINDOW 0xffff904000000000ULL   // same top-level slot as the heap (shared by every address space)
 
@@ -116,6 +124,7 @@ PX_COLD static void put_serial_name(const char* what, const char* name) {
 // --- The table on the disk ----------------------------------------------------
 
 PX_COLD static void session_none(void);
+PX_COLD static void keyed_update(void);
 
 PX_COLD static void users_load(void) {
     if (uloaded) return;
@@ -125,12 +134,14 @@ PX_COLD static void users_load(void) {
     if (fat32_lookup(PX_STR("/SYSTEM/USERS"), &in, 0) != FSE_OK || in.size < 16 || in.size > 16 + U_MAX * REC) return;
     uint8_t* b = (uint8_t*)kmalloc(in.size);
     if (!b) return;
-    if (fat32_read_file(in.cluster, in.size, b) == in.size && !bdiff(b, PX_STR("PXUSERS1"), 8)) {
-        uint32_t n;
+    int v2 = 0;
+    if (fat32_read_file(in.cluster, in.size, b) == in.size
+        && (!bdiff(b, PX_STR("PXUSERS1"), 8) || (v2 = !bdiff(b, PX_STR("PXUSERS2"), 8)))) {
+        uint32_t n, rec = v2 ? REC : REC1;
         memcpy(&n, b + 8, 4);
-        if (n <= U_MAX && 16 + n * REC <= in.size) {
+        if (n <= U_MAX && 16 + n * rec <= in.size) {
             for (uint32_t i = 0; i < n; i++) {
-                const uint8_t* r = b + 16 + i * REC;
+                const uint8_t* r = b + 16 + i * rec;
                 uent_t* u = &utab[i];
                 memcpy(u->name, r, U_NAME);
                 u->name[U_NAME - 1] = 0;
@@ -138,6 +149,8 @@ PX_COLD static void users_load(void) {
                 memcpy(&u->flags, r + 20, 4);
                 memcpy(u->salt, r + 24, 16);
                 memcpy(u->hash, r + 40, 32);
+                if (v2) memcpy(u->wrap, r + 80, 72);
+                else u->flags &= (uint32_t)~(U_V2 | U_KEY);
                 u->fails = 0;
                 u->until = 0;
             }
@@ -147,6 +160,7 @@ PX_COLD static void users_load(void) {
     crypto_wipe(b, in.size);
     kfree(b);
     if (ucount) session_none();     // accounts: the console starts locked, with no abilities
+    keyed_update();
 }
 
 PX_COLD static int users_save(void) {
@@ -154,7 +168,7 @@ PX_COLD static int users_save(void) {
     uint8_t* b = (uint8_t*)kmalloc(size);
     if (!b) return 0;
     memset(b, 0, size);
-    memcpy(b, PX_STR("PXUSERS1"), 8);
+    memcpy(b, PX_STR("PXUSERS2"), 8);
     uint32_t n = (uint32_t)ucount;
     memcpy(b + 8, &n, 4);
     for (int i = 0; i < ucount; i++) {
@@ -164,10 +178,11 @@ PX_COLD static int users_save(void) {
         memcpy(r + 20, &utab[i].flags, 4);
         memcpy(r + 24, utab[i].salt, 16);
         memcpy(r + 40, utab[i].hash, 32);
+        memcpy(r + 80, utab[i].wrap, 72);
     }
     int rc = fat32_mkdir(PX_STR("/SYSTEM"), FSW_ROOT);
     uint32_t fl = FSW_ROOT | FSW_ATTR_SET | ((uint32_t)(FAT_ATTR_RO | FAT_ATTR_SYS | FAT_ATTR_HIDDEN) << 24);
-    rc = fat32_write_file(PX_STR("/SYSTEM/USERS"), b, size, fl);
+    rc = fat32_save(PX_STR("/SYSTEM/USERS"), b, size, fl);
     crypto_wipe(b, size);
     kfree(b);
     return rc == FSE_OK && fat32_sync();
@@ -316,11 +331,65 @@ PX_COLD static void ask(int mode, const char* text) {
     terminal_puts(text);
 }
 
+// --- Keys (stage 54) --------------------------------------------------------------
+// A = Argon2id(password, salt), never stored. The login verifier is
+// BLAKE2b keyed by A; the home key is sealed (XChaCha20-Poly1305) with a
+// key made from another BLAKE2b of A, the uid and the machine key, so the
+// disk alone (with a TPM) gives no way to try passwords against the files.
+PX_COLD static void kdf(const uint8_t key[32], const char* label, uint8_t out[32]) {
+    crypto_blake2b_keyed(out, 32, key, 32, (const uint8_t*)label, (size_t)ulen(label) + 1);
+}
+
+PX_COLD static int kek_of(int i, const uint8_t a[32], uint8_t kek[32]) {
+    uint8_t m[36];
+    kdf(a, PX_STR("proxima home wrap v1"), m);
+    memcpy(m + 32, &utab[i].uid, 4);
+    int ok = app_machine_kdf(PX_STR("proxima home kek v1"), m, sizeof m, kek);
+    crypto_wipe(m, sizeof m);
+    return ok;
+}
+
+PX_COLD static void wrap_ad(int i, uint8_t ad[20]) {
+    memcpy(ad, utab[i].name, 16);
+    memcpy(ad + 16, &utab[i].uid, 4);
+}
+
+PX_COLD static int key_wrap(int i, const uint8_t a[32], const uint8_t fk[32]) {
+    uint8_t kek[32], ad[20];
+    if (!kek_of(i, a, kek)) return 0;
+    wrap_ad(i, ad);
+    random_bytes(utab[i].wrap, 24);
+    crypto_aead_lock(utab[i].wrap + 40, utab[i].wrap + 24, kek, utab[i].wrap, ad, 20, fk, 32);
+    crypto_wipe(kek, sizeof kek);
+    utab[i].flags |= U_KEY;
+    return 1;
+}
+
+PX_COLD static int key_unwrap(int i, const uint8_t a[32], uint8_t fk[32]) {
+    uint8_t kek[32], ad[20];
+    if (!(utab[i].flags & U_KEY) || !kek_of(i, a, kek)) return 0;
+    wrap_ad(i, ad);
+    int ok = crypto_aead_unlock(fk, utab[i].wrap + 24, kek, utab[i].wrap, ad, 20, utab[i].wrap + 40, 32) == 0;
+    crypto_wipe(kek, sizeof kek);
+    return ok;
+}
+
+// The password is user i's: 1, and a := Argon2id of it (for the keys)
+PX_COLD static int pw_check_a(int i, const char* pw, int len, uint8_t a[32]) {
+    if (!pw_hash(utab[i].salt, pw, len, a)) return 0;
+    uint8_t v[32];
+    if (utab[i].flags & U_V2) kdf(a, PX_STR("proxima login v2"), v);
+    else memcpy(v, a, 32);
+    int ok = crypto_verify32(v, utab[i].hash) == 0;
+    crypto_wipe(v, sizeof v);
+    if (!ok) crypto_wipe(a, 32);
+    return ok;
+}
+
 PX_COLD static int pw_check(int i, const char* pw, int len) {
-    uint8_t h[32];
-    if (!pw_hash(utab[i].salt, pw, len, h)) return 0;
-    int ok = crypto_verify32(h, utab[i].hash) == 0;
-    crypto_wipe(h, sizeof h);
+    uint8_t a[32];
+    int ok = pw_check_a(i, pw, len, a);
+    crypto_wipe(a, sizeof a);
     return ok;
 }
 
@@ -345,11 +414,90 @@ PX_COLD static int locked_now(int i) {
     return 0;
 }
 
-// Sets user i's password (salt and hash) and saves the table
-PX_COLD static int pw_set(int i, const char* pw, int len) {
+// Sets user i's password (salt, verifier) and seals the home key with it:
+// fk, or a new key when fk is NULL. 0 (nothing changed) when there is no
+// memory, no disk, or a key to keep but no machine key to seal it with.
+PX_COLD static int pw_set(int i, const char* pw, int len, const uint8_t* fk) {
+    uent_t keep = utab[i];
+    uint8_t a[32], nk[32];
     random_bytes(utab[i].salt, 16);
-    if (!pw_hash(utab[i].salt, pw, len, utab[i].hash)) return 0;
-    return users_save();
+    int ok = pw_hash(utab[i].salt, pw, len, a);
+    if (ok) {
+        kdf(a, PX_STR("proxima login v2"), utab[i].hash);
+        utab[i].flags |= U_V2;
+        if (!fk) { random_bytes(nk, 32); fk = nk; }
+        if (!key_wrap(i, a, fk)) {
+            // no machine key this start: a key that exists can't be kept, a new one waits
+            if (keep.flags & U_KEY) ok = 0;
+            else utab[i].flags &= (uint32_t)~U_KEY;
+        }
+    }
+    crypto_wipe(a, sizeof a);
+    crypto_wipe(nk, sizeof nk);
+    if (ok) ok = users_save();
+    if (!ok) utab[i] = keep;
+    crypto_wipe(&keep, sizeof keep);
+    keyed_update();
+    return ok;
+}
+
+PX_COLD static void keyed_update(void) {
+    int any = 0;
+    for (int k = 0; k < ucount; k++) if (utab[k].flags & U_KEY) any = 1;
+    fcrypt_set_on(any);
+}
+
+PX_COLD int users_home_keyed(const char* name, int len) {
+    int r = 0;
+    uint64_t fl = spin_lock_irqsave(&ulock);
+    for (int k = 0; k < ucount && !r; k++) {
+        if (!(utab[k].flags & U_KEY) || ulen(utab[k].name) != len) continue;
+        int same = 1;
+        for (int j = 0; j < len; j++) if (lower(name[j]) != utab[k].name[j]) { same = 0; break; }
+        r = same;
+    }
+    spin_unlock_irqrestore(&ulock, fl);
+    return r;
+}
+
+PX_COLD void users_fs_ready(void) { users_load(); }
+
+// Login: open user i's home (a: Argon2id of the password just checked)
+PX_COLD static void home_open(int i, const uint8_t a[32]) {
+    char home[FS_PATH_MAX];
+    home_of(i, home, sizeof home);
+    uint8_t fk[32];
+    int dirty = 0;
+    if (!(utab[i].flags & U_V2)) {                // an older entry: the verifier from now on
+        kdf(a, PX_STR("proxima login v2"), utab[i].hash);
+        utab[i].flags |= U_V2;
+        dirty = 1;
+    }
+    if (utab[i].flags & U_KEY) {
+        if (key_unwrap(i, a, fk)) fcrypt_unlock(home, fk);
+        else terminal_puts(PX_STR("Your home folder's key can't be opened on this start (no machine key): its files stay locked.\n"));
+    } else {
+        random_bytes(fk, 32);
+        if (key_wrap(i, a, fk)) {
+            dirty = 1;
+            fcrypt_unlock(home, fk);
+            terminal_puts(PX_STR("Home folder encryption is on: from now on files saved there are encrypted.\n"));
+        }
+    }
+    crypto_wipe(fk, sizeof fk);
+    if (dirty && !users_save()) terminal_puts(PX_STR("Could not save the account change.\n"));
+    keyed_update();
+}
+
+// Logout: the user's programs end, the home key is wiped
+PX_COLD static void home_close(uint32_t uid) {
+    PX_BSS_LATE4 static sched_info_t info[16];
+    for (int round = 0; round < 8; round++) {
+        int n = sched_snapshot(info, 16), any = 0;
+        for (int k = 0; k < n; k++) if (info[k].uid == uid && sched_kill_side((int)info[k].id)) any = 1;
+        if (!any) break;
+    }
+    fcrypt_lock();
 }
 
 PX_COLD static void prompt_done(void) {
@@ -366,7 +514,8 @@ PX_COLD static void prompt_done(void) {
         write_serial(PX_STR("[USER] login refused\n"));
     } else if (mode == P_LOGIN) {
         int i = ptarget;
-        if (pw_check(i, pbuf, plen)) {
+        uint8_t a[32];
+        if (pw_check_a(i, pbuf, plen, a)) {
             utab[i].fails = 0;
             sess = i;
             elevated = 0;
@@ -374,6 +523,8 @@ PX_COLD static void prompt_done(void) {
             terminal_puts(PX_STR("Logged in as ")); terminal_puts(utab[i].name);
             terminal_puts(PX_STR(". Home folder: /HOME/")); terminal_puts(utab[i].name); terminal_putc('\n');
             put_serial_name(PX_STR("login"), utab[i].name);
+            home_open(i, a);
+            crypto_wipe(a, sizeof a);
         } else {
             pw_wrong(i);
             put_serial_name(PX_STR("login refused"), utab[i].name);
@@ -427,7 +578,7 @@ PX_COLD static void prompt_done(void) {
                 uint64_t fl = spin_lock_irqsave(&ulock);
                 ucount++;
                 spin_unlock_irqrestore(&ulock, fl);
-                if (!pw_set(ucount - 1, pbuf, plen)) {
+                if (!pw_set(ucount - 1, pbuf, plen, NULL)) {
                     fl = spin_lock_irqsave(&ulock);
                     ucount--;
                     memset(u, 0, sizeof *u);
@@ -447,14 +598,27 @@ PX_COLD static void prompt_done(void) {
                 }
             }
         } else {
-            if (pw_set(ptarget, pbuf, plen)) {
+            uint8_t fk[32];
+            const uint8_t* keep = NULL;
+            int okk = 1;
+            if (ptarget == sess && (utab[ptarget].flags & U_KEY)) {
+                if (fcrypt_key(fk)) keep = fk;
+                else okk = 0;          // its key isn't open this start: it can't be moved to the new password
+            } else if (!pforget && (utab[ptarget].flags & U_KEY)) {
+                okk = 0;
+            }
+            if (!okk) {
+                terminal_puts(PX_STR("Nothing changed: the home folder's key is not open now.\n"));
+            } else if (pw_set(ptarget, pbuf, plen, keep)) {
                 terminal_puts(PX_STR("Password changed.\n"));
                 put_serial_name(PX_STR("password changed"), utab[ptarget].name);
             } else {
                 terminal_puts(PX_STR("Could not save it. Nothing changed.\n"));
             }
+            crypto_wipe(fk, sizeof fk);
         }
     }
+    pforget = 0;
     wipe_prompt();
     terminal_puts(PX_STR("proxima> "));
 }
@@ -514,7 +678,9 @@ PX_COLD static int c_logout(void) {
         return 1;
     }
     if (sess >= 0) put_serial_name(PX_STR("logout"), utab[sess].name);
+    uint32_t uid = sess >= 0 ? utab[sess].uid : 0;
     session_none();
+    if (uid) home_close(uid);
     terminal_puts(PX_STR("Logged out. login NAME to go on.\n"));
     return 1;
 }
@@ -546,6 +712,18 @@ PX_COLD static int c_passwd(const char* arg) {
         return 1;
     }
     if (!console_is_root()) { terminal_puts(PX_STR("Not allowed: only an administrator changes another user's password.\n")); return 0; }
+    char opt[16];
+    word(&arg, opt, sizeof opt);
+    pforget = 0;
+    if ((utab[i].flags & U_KEY) && i != sess) {
+        if (!ueq(opt, PX_STR("forget"))) {
+            terminal_puts(PX_STR("This home folder is encrypted with a key only its user's password opens. A new password\n"
+                                 "from here makes the files there unreadable for good. To go on: passwd "));
+            terminal_puts(utab[i].name); terminal_puts(PX_STR(" forget\n"));
+            return 0;
+        }
+        pforget = 1;
+    }
     ptarget = i;
     ask(P_NEW1, PX_STR("New password: "));
     return 1;
@@ -565,8 +743,9 @@ PX_COLD static int c_userdel(const char* arg) {
     memset(&utab[ucount], 0, sizeof utab[ucount]);
     spin_unlock_irqrestore(&ulock, fl);
     if (sess > i) sess--;
+    keyed_update();
     if (!users_save()) { terminal_puts(PX_STR("Could not save the change.\n")); return 0; }
-    terminal_puts(PX_STR("Removed. Its home folder is still there.\n"));
+    terminal_puts(PX_STR("Removed. Its home folder is still there (its encrypted files can't be read any more).\n"));
     return 1;
 }
 
