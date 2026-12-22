@@ -115,10 +115,12 @@ void vmm_init() {
     // Swap CR3 to new page table
     __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)pml4_page));
     
-    // Switch physical memory offset to HHDM
+    // Switch physical memory offset to HHDM (from the loader's window, or
+    // already the direct map under Limine: stage 50)
+    uint64_t early = phys_mem_offset;
     phys_mem_offset = HHDM_OFFSET;
-    pmm_rebase_bitmap(BOOTLOADER_OFFSET, HHDM_OFFSET);
-    kernel_pml4 = (uint64_t*)((uint64_t)kernel_pml4 - BOOTLOADER_OFFSET + HHDM_OFFSET);
+    pmm_rebase_bitmap(early, HHDM_OFFSET);
+    kernel_pml4 = (uint64_t*)((uint64_t)kernel_pml4 - early + HHDM_OFFSET);
     if (fb_hhdm) {
         fb->address = (void*)fb_hhdm;
     }

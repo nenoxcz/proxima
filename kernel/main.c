@@ -50,7 +50,31 @@ static volatile struct limine_rsdp_request rsdp_request = {
     .revision = 0
 };
 
+// Stage 50: where the kernel's pages are in physical memory. Only Limine
+// answers this (our own loader puts the kernel at physical 1 MB and leaves
+// it unanswered); kmain then knows Limine started it (boot_limine_setup)
+__attribute__((used, section(".limine_reqs")))
+static volatile struct limine_kernel_address_request kaddr_request = {
+    .id = LIMINE_KERNEL_ADDRESS_REQUEST,
+    .revision = 0
+};
+
 static void halt(void);
+
+// Stage 50 (Fall Hop): started by Limine, the fallback loader, not ours.
+// Limine maps physical memory only at the direct map (HHDM), not in the
+// kernel's -2 GB window as our loader does, and puts the kernel wherever it
+// likes: early memory setup goes through the direct map, and the kernel
+// window maps the kernel's pages where Limine put them (arch/harden.c).
+PX_COLD static void boot_limine_setup(void) {
+    struct limine_kernel_address_response* k = kaddr_request.response;
+    if (!k) return;
+    kernel_phys_delta = k->physical_base - (k->virtual_base - BOOTLOADER_OFFSET);
+    phys_mem_offset = HHDM_OFFSET;
+    write_serial(PX_STR("[BOOT] started by Limine (the fallback loader): kernel at physical "));
+    write_serial_hex(k->physical_base);
+    write_serial(PX_STR("\n"));
+}
 
 // Physical address of the RSDP, whichever way the loader reported it
 static uint64_t rsdp_phys_address(void) {
@@ -126,6 +150,7 @@ void kmain(void) {
     fpu_cpu_init(1);       // AVX for programs, before the other cores copy CR4
     harden_cpu_early();    // NX and write protect on, before the kernel's page tables
     cpu_print_features();
+    boot_limine_setup();
     printk("[Kernel] Initializing physical memory bitmap...\n");
     pmm_init(memmap_request.response);
     
@@ -268,4 +293,4 @@ void kmain(void) {
 // Filler after kmain (kernel/layout.order): Order Hop's idle-loop check made
 // kmain shorter, and this keeps the memory and scheduler code after it where
 // stage 38 had it
-PX_PAD(kmain_pad, 4914)
+PX_PAD(kmain_pad, 4793)   // stage 50: kmain took 121 bytes more (Limine setup call, vmm_init inlined)

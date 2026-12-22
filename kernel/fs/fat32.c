@@ -742,7 +742,7 @@ static void free_chain(uint32_t c, uint8_t* scratch) {
             uint32_t next = fat_get_w(c, scratch);
             fat_set(c, FAT_FREE, scratch);
             mark_stale(c);
-            free_count++;
+            if (free_count >= 0) free_count++;   // not counted yet: the count will see it
             guard++;
             __atomic_add_fetch(&fat32_clusters_freed, 1, __ATOMIC_RELAXED);
             c = next;
@@ -760,7 +760,7 @@ static void free_chain(uint32_t c, uint8_t* scratch) {
             c = v & 0x0FFFFFFF;
         } while (c >= 2 && c < 0x0FFFFFF8 && c < fat32_clusters && guard < fat32_clusters &&
                  c / FAT_PER_SEC == here);
-        free_count += freed;
+        if (free_count >= 0) free_count += freed;
         __atomic_add_fetch(&fat32_clusters_freed, freed, __ATOMIC_RELAXED);
         __atomic_add_fetch(&fat32_fat_marks, freed, __ATOMIC_RELAXED);
         if (!fat_mark(lba, sec, scratch)) break;

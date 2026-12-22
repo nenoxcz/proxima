@@ -72,10 +72,17 @@ __attribute__((no_stack_protector)) PX_COLD void harden_cpu_early(void) {
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | CR0_WP) : "memory");
 }
 
+// Stage 50: where the kernel's pages really are, minus where our loader
+// puts them (physical 1 MB): 0 unless Limine started the kernel (main.c)
+PX_BSS_LATE3 uint64_t kernel_phys_delta;
+
 // Rights for one 4 KB page of the first 2 MB of physical memory, where the
 // kernel image sits. alias: the direct-map copy (never executable; code and
-// constants read only).
+// constants read only). Under Limine the kernel is elsewhere: the first 2 MB
+// of the direct map is then plain memory (and the direct-map copy of the
+// kernel stays writable, only never executable).
 PX_COLD static uint64_t low_page_rights(uint64_t phys, int alias) {
+    if (alias && kernel_phys_delta) return PTE_PRESENT | PTE_WRITE;
     uint64_t v = KBASE + phys;
     int text = (v >= (uint64_t)__kx_text && v < (uint64_t)__kx_text_end) ||
                (v >= (uint64_t)__kx_cold && v < (uint64_t)__kx_cold_end);
@@ -89,7 +96,12 @@ PX_COLD static uint64_t low_page_rights(uint64_t phys, int alias) {
 // A page table for physical 0 - 2 MB with the rights above
 PX_COLD static uint64_t low_table(int alias) {
     uint64_t* pt = (uint64_t*)((uint64_t)pmm_alloc_zeroed() + phys_mem_offset);
-    for (uint64_t i = 0; i < 512; i++) pt[i] = (i * PAGE_SIZE) | low_page_rights(i * PAGE_SIZE, alias);
+    for (uint64_t i = 0; i < 512; i++) {
+        uint64_t a = i * PAGE_SIZE, v = KBASE + a;
+        // the kernel window's kernel pages: where the loader put them
+        uint64_t at = (!alias && v >= (uint64_t)__kx_text && v < (uint64_t)__kx_cold_end) ? a + kernel_phys_delta : a;
+        pt[i] = at | low_page_rights(a, alias);
+    }
     return ((uint64_t)pt - phys_mem_offset) | PTE_PRESENT | PTE_WRITE;
 }
 
