@@ -6,6 +6,27 @@ import zlib
 def calculate_crc32(data):
     return zlib.crc32(data) & 0xFFFFFFFF
 
+def lfn_checksum(short11):
+    s = 0
+    for b in short11:
+        s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
+    return s
+
+# Stage 52: one VFAT long-name entry (names of up to 13 characters), put
+# just before the short entry it names
+def make_lfn_entry(long_name, short11):
+    u = list(long_name.encode('utf-16le')) + [0, 0]
+    while len(u) < 26:
+        u += [0xFF, 0xFF]
+    e = bytearray(32)
+    e[0] = 0x41                 # the first and last piece
+    e[1:11] = bytes(u[0:10])
+    e[11] = 0x0F
+    e[13] = lfn_checksum(short11)
+    e[14:26] = bytes(u[10:22])
+    e[28:32] = bytes(u[22:26])
+    return e
+
 def make_dir_entry(name, ext, attr, cluster, size):
     entry = bytearray(32)
     # FAT32 short name format
@@ -77,7 +98,12 @@ def limine_pinned(kernel_data):
     Secure Boot opens no way around the kernel check. Limine finds
     LIMINE.CFG (the disk has no long names, so it never sees limine.conf),
     so that one is enrolled; both carry the kernel hash. Without the host
-    tool (build/limine-tool) or sbsign the old files go on the disk."""
+    tool (build/limine-tool) or sbsign the old files go on the disk.
+    Stage 52: limine.conf now has its long name on the disk, so Limine
+    reads it (no 20-second warning about the old format) and its hash is
+    the one enrolled; LIMINE.CFG stays in /EFI/BOOT, with the kernel hash,
+    for old tools. The kernel keeps its short name: a new-format config
+    matches names case by case, so the path says KERNEL.ELF."""
     import hashlib, shutil, subprocess
     with open("limine.conf", "rb") as f:
         conf = f.read()
@@ -90,7 +116,7 @@ def limine_pinned(kernel_data):
         print("[make_esp] build/limine-tool not found: Limine goes on the disk without the kernel hash")
         return conf, cfg, efi
     khash = hashlib.blake2b(kernel_data).hexdigest()
-    conf_t, n1 = re.subn(r"(path:\s*boot:///kernel\.elf)\S*", r"\1#" + khash, conf.decode())
+    conf_t, n1 = re.subn(r"(path:\s*boot\(\):/KERNEL\.ELF)\S*", r"\1#" + khash, conf.decode())   # stage 52: Limine 8 path form
     cfg_t, n2 = re.subn(r"(KERNEL_PATH=boot:///kernel\.elf)\S*", r"\1#" + khash, cfg.decode())
     if n1 != 1 or n2 != 1:
         print("[make_esp] limine.conf or limine.cfg has no single kernel path: Limine goes on the disk without the kernel hash")
@@ -101,7 +127,7 @@ def limine_pinned(kernel_data):
     raw = os.path.join(d, "LIMINE.raw.EFI")
     with open(raw, "wb") as f:
         f.write(efi)
-    subprocess.run([tool, "enroll-config", raw, hashlib.blake2b(cfg).hexdigest()],
+    subprocess.run([tool, "enroll-config", raw, hashlib.blake2b(conf).hexdigest()],
                    check=True, stdout=subprocess.DEVNULL)
     key = os.path.join("keys", "sb", "db.key")
     crt = os.path.join("keys", "sb", "db.crt")
@@ -337,6 +363,8 @@ def main():
     boot_dir_data[32:64] = make_dir_entry("..", "", 0x10, 0, 0) # will be updated
     boot_dir_data[64:96] = make_dir_entry("BOOTX64", "EFI", 0x05, bootloader_cluster, bootloader_size)
     boot_dir_data[96:128] = make_dir_entry("LIMINE", "EFI", 0x05, limine_cluster, limine_size)
+    # Stage 52: the old-format config, kept for old tools (Limine reads limine.conf)
+    boot_dir_data[128:160] = make_dir_entry("LIMINE", "CFG", 0x05, cfg_cluster, cfg_size)
     _, _ = allocate_file(boot_dir_data)
     
     # Create EFI directory data (Cluster next_cluster)
@@ -359,8 +387,11 @@ def main():
     # (anyone reads them, only admin changes them). No program gets admin
     # unless tools/apps.txt gives it.
     root_dir_data[32:64] = make_dir_entry("KERNEL", "ELF", 0x05, kernel_cluster, kernel_size)
-    root_dir_data[64:96] = make_dir_entry("LIMINE", "CON", 0x05, conf_cluster, conf_size)
-    root_dir_data[96:128] = make_dir_entry("LIMINE", "CFG", 0x05, cfg_cluster, cfg_size)
+    # Stage 52: limine.conf under its long name, which is what Limine looks
+    # for; the old-format LIMINE.CFG went to /EFI/BOOT to make room, so the
+    # root holds as many entries as before (programs make files here)
+    root_dir_data[64:96] = make_lfn_entry("limine.conf", b"LIMINE  CON")
+    root_dir_data[96:128] = make_dir_entry("LIMINE", "CON", 0x05, conf_cluster, conf_size)
     root_dir_data[128:160] = make_dir_entry("HELLO", "ELF", 0x01, hello_cluster, hello_size)
     root_dir_data[160:192] = make_dir_entry("SPIN", "ELF", 0x01, spin_cluster, spin_size)
     root_dir_data[192:224] = make_dir_entry("NAP", "ELF", 0x01, nap_cluster, nap_size)

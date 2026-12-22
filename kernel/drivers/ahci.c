@@ -589,6 +589,15 @@ PX_COLD int ahci_flush(void) {
     uint32_t all = ahci_slots >= 32 ? 0xFFFFFFFFu : (1u << ahci_slots) - 1;
     uint32_t got = 0;
     while (got != all) {
+        // Stage 52: a batched read's slot may wait on one more slot before
+        // it goes back (a plain read before the batch settles). Taking every
+        // free slot then waiting for that one hung two cores for good, so
+        // none is held while any batch is out: they all come back first.
+        if (__atomic_load_n(&async_used, __ATOMIC_ACQUIRE)) {
+            if (got) { __atomic_fetch_and(&slot_busy, ~got, __ATOMIC_RELEASE); got = 0; }
+            if (may_sleep_now()) sched_yield(); else __asm__ volatile("pause");
+            continue;
+        }
         uint32_t busy = __atomic_load_n(&slot_busy, __ATOMIC_RELAXED);
         uint32_t free = ~busy & all;
         if (free && __atomic_compare_exchange_n(&slot_busy, &busy, busy | free, 0,

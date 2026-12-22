@@ -13,8 +13,8 @@ void _start() {
         : "rax", "rdi", "rcx", "r11", "memory"
     );
     
-    // 2. Open LIMINE.CFG file (sys_open = 3)
-    const char file_path[] = "LIMINE.CFG";
+    // 2. Open limine.conf (sys_open = 3; a long name since stage 52)
+    const char file_path[] = "limine.conf";
     long fd = -1;
     __asm__ volatile(
         "movq $3, %%rax\n\t"
@@ -27,7 +27,7 @@ void _start() {
     );
     
     if (fd >= 0) {
-        // 3. Read content from LIMINE.CFG (sys_read = 4)
+        // 3. Read content from limine.conf (sys_read = 4)
         char read_buf[64];
         // Ensure null termination for print
         for (int i = 0; i < 64; i++) read_buf[i] = 0;
@@ -47,7 +47,7 @@ void _start() {
         
         if (bytes_read > 0) {
             // Print out the content read
-            const char read_success_msg[] = "[Ring 3 User Program] Successfully read LIMINE.CFG: \n--- CONTENT ---\n";
+            const char read_success_msg[] = "[Ring 3 User Program] Successfully read limine.conf: \n--- CONTENT ---\n";
             __asm__ volatile(
                 "movq $1, %%rax\n\t"
                 "movq %0, %%rdi\n\t"
@@ -97,7 +97,7 @@ void _start() {
             : "rax", "rdi", "rcx", "r11", "memory"
         );
     } else {
-        const char err_open[] = "[Ring 3 User Program] Error opening LIMINE.CFG.\n";
+        const char err_open[] = "[Ring 3 User Program] Error opening limine.conf.\n";
         __asm__ volatile(
             "movq $1, %%rax\n\t"
             "movq %0, %%rdi\n\t"
