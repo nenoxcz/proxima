@@ -21,3 +21,4 @@
 #define PX_BSS_LATE __attribute__((section(".bss.px_late")))   // stage 41+: after every older PX_BSS variable
 #define PX_BSS_LATE2 __attribute__((section(".bss.px_late2")))  // stage 44+: after every PX_BSS_LATE variable
 #define PX_BSS_LATE3 __attribute__((section(".bss.px_late3")))  // stage 50+: after every PX_BSS_LATE2 variable
+#define PX_BSS_LATE4 __attribute__((section(".bss.px_late4")))  // stage 53+: after every PX_BSS_LATE3 variable

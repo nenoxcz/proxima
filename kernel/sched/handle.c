@@ -44,6 +44,7 @@
 #include "kstack.h"
 #include "serial.h"
 #include "app.h"
+#include "users.h"
 #include "net.h"
 #include "fcache.h"
 #include "fb.h"
@@ -478,13 +479,22 @@ PX_SIDE void app_finish(process_t* c) {
     c->caps &= a ? (a->ent & APP_ENT_CAPS) : (uint32_t)(CAP_FS_READ | CAP_FS_WRITE);
     c->caps_start = (uint8_t)c->caps;
     if (c->pg) return;
-    if (a && (a->ent & APP_ENT_FS_ALL)) return;
     char home[FS_PATH_MAX];
-    app_home(a, home);
+    int rc;
+    if (a && (a->ent & APP_ENT_FS_ALL)) {
+        // a tool that may use the whole disk: a user's run is kept in the
+        // user's home folder instead (stage 53); root's is not kept anywhere
+        if (!users_home(c->uid, home, FS_PATH_MAX)) return;
+        rc = FSE_EXISTS;
+    } else {
+        int hl = users_home(c->uid, home, FS_PATH_MAX - 8);
+        if (hl) memcpy(home + hl, PX_STR("/APPS"), 6); else memcpy(home, PX_STR("/APPS"), 6);
+        fat32_mkdir(home, 0);                    // there already: fine
+        app_home_uid(a, c->uid, home);
+        rc = fat32_mkdir(home, 0);
+    }
     int len = 0;
     while (home[len]) len++;
-    fat32_mkdir(PX_STR("/APPS"), 0);            // there already: fine
-    int rc = fat32_mkdir(home, 0);
     kobj_t* j = obj_new(KO_DIR);
     struct pgate* pg = (struct pgate*)kmalloc(sizeof *pg);
     if (!j || !pg || (rc != FSE_OK && rc != FSE_EXISTS)) {
@@ -1264,7 +1274,7 @@ void wm_handle_mouse(int rel_x, int rel_y, int left_button);   // gui/wm.c
 
 PX_SIDE void handle_key_route(char c) {
     if ((px_dev_focus & 1) && handle_key_in(c)) return;
-    terminal_on_char(c);
+    users_key(c);                                   // accounts first (stage 53)
 }
 
 PX_SIDE void handle_ptr_route(int dx, int dy, int buttons) {

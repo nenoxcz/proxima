@@ -38,6 +38,7 @@
 #include "spinlock.h"
 #include "px_cold.h"
 #include "app.h"
+#include "users.h"
 #include "fcache.h"
 #include "tpm.h"
 #include "monocypher.h"
@@ -326,6 +327,11 @@ PX_SIDE void app_home(const appid_t* a, char* out) {
     memcpy(out + 6, id, n + 1);
 }
 
+PX_COLD void app_home_uid(const appid_t* a, uint32_t uid, char* out) {
+    int h = users_home(uid, out, FS_PATH_MAX - PXSIG_ID_MAX - 8);
+    app_home(a, out + h);
+}
+
 // --- Which process is which app ----------------------------------------------
 
 typedef struct aent { struct aent* next; process_t* p; appid_t* a; } aent_t;
@@ -500,7 +506,7 @@ PX_SIDE long app_sys_info(process_t* g, uint64_t ubuf) {
         memcpy(in.id, a->id, sizeof in.id);
     }
     char home[FS_PATH_MAX];
-    app_home(a, home);
+    app_home_uid(a, g->uid, home);
     size_t n = slen(home);
     if (n >= sizeof in.home) return -PX_EINVAL;
     memcpy(in.home, home, n + 1);
@@ -523,6 +529,10 @@ PX_SIDE long app_sys_key(process_t* g, uint64_t uctx, uint64_t n, uint64_t uout)
     crypto_blake2b_keyed_init(&h, 32, mkey, 32);
     crypto_blake2b_update(&h, (const uint8_t*)PX_STR("proxima app key v1"), 19);   // with its NUL
     crypto_blake2b_update(&h, a->idh, 32);
+    if (g->uid) {                       // stage 53: each user's own keys (root's stay as they were)
+        uint8_t u[8] = { 'u', 'i', 'd', 0, (uint8_t)g->uid, (uint8_t)(g->uid >> 8), (uint8_t)(g->uid >> 16), (uint8_t)(g->uid >> 24) };
+        crypto_blake2b_update(&h, u, 8);
+    }
     crypto_blake2b_update(&h, len, 4);
     crypto_blake2b_update(&h, c, (size_t)n);
     crypto_blake2b_final(&h, k);

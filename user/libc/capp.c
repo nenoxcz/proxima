@@ -51,7 +51,11 @@ int main(void) {
 
     check(!strcmp(in.id, "proxima.test.capp"), "app id", 0);
     check(in.ent == (APP_ENT_FS_READ | APP_ENT_FS_WRITE), "entitlements: files only", in.ent);
-    check(!strcmp(in.home, "/APPS/proxima.test.capp"), "own folder", 0);
+    // root's run: /APPS/<id>; a user's (stage 53): /HOME/<user>/APPS/<id>
+    size_t hl = strlen(in.home), tl = strlen("/APPS/proxima.test.capp");
+    check(hl >= tl && !strcmp(in.home + hl - tl, "/APPS/proxima.test.capp")
+          && (hl == tl || (hl > tl + 6 && !strncasecmp(in.home, "/HOME/", 6)
+                           && !memchr(in.home + 6, '/', hl - tl - 6))), "own folder", 0);
     check(!strcasecmp(cwd, in.home), "starts in it", 0);
     check(caps == 3, "abilities cut to its entitlements", caps);
 

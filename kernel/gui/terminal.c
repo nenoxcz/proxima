@@ -27,6 +27,7 @@
 #include "e1000.h"
 #include "ahci.h"
 #include "acpi.h"
+#include "users.h"
 
 // --- GUI Terminal with a small built-in shell ---
 #define TERM_COLS 52
@@ -156,12 +157,15 @@ static int arg_word(const char** a, char* out, int cap) {
 }
 
 // The next argument made into an absolute path. 0 when there is none.
-static int arg_path(const char** a, char* out) {
-    char w[FS_PATH_MAX];
-    if (arg_word(a, w, sizeof w) < 0) return 0;
-    if (fs_path_join(sh_cwd, w, out, FS_PATH_MAX) < 0) { terminal_puts("Path too long.\n"); return 0; }
-    return 1;
-}
+// The home folder the session is kept in ("" for root: anywhere; stage 53)
+PX_BSS_LATE4 static char sh_home[FS_PATH_MAX];
+PX_COLD static int arg_path_at(const char** a, char* out);
+PX_COLD static int c_su_at(const char* a);
+PX_COLD static int c_cd_at(const char* a);
+
+// Stage 53: in sched/users.c's session a path must be inside the user's home
+__attribute__((noinline)) static int arg_path(const char** a, char* out) { return arg_path_at(a, out); }
+PX_PAD(arg_path_pad, 101)
 
 static int slen(const char* s) { int n = 0; while (s[n]) n++; return n; }
 
@@ -220,7 +224,11 @@ static int c_id(const char* a) {
     return 1;
 }
 
-static int c_su(const char* a) {
+__attribute__((noinline)) static int c_su(const char* a) { return c_su_at(a); }
+PX_PAD(c_su_pad, 117)
+
+PX_COLD static int c_su_at(const char* a) {
+    if (users_any()) { terminal_puts(PX_STR("Accounts are on: an administrator uses admin.\n")); return 0; }
     if (*a < '0' || *a > '9') { terminal_puts("Usage: su UID\n"); return 0; }
     uint32_t uid = 0;
     while (*a >= '0' && *a <= '9') uid = uid * 10 + (uint32_t)(*a++ - '0');
@@ -339,9 +347,12 @@ static int c_mv(const char* a) {
     return fs_report(fat32_rename(from, to, (sh_caps & CAP_ADMIN) ? FSW_ROOT : 0), NULL);
 }
 
-static int c_cd(const char* a) {
+__attribute__((noinline)) static int c_cd(const char* a) { return c_cd_at(a); }
+PX_PAD(c_cd_pad, 155)
+
+PX_COLD static int c_cd_at(const char* a) {
     char path[FS_PATH_MAX];
-    if (!arg_path(&a, path)) { sh_cwd[0] = 0; return 1; }
+    if (!arg_path(&a, path)) { memcpy(sh_cwd, sh_home, sizeof sh_cwd); return 1; }   // no word: home
     fat32_info_t in;
     int rc = fat32_lookup(path, &in, 0);
     if (rc != FSE_OK) return fs_report(rc, NULL);
@@ -1463,4 +1474,60 @@ void draw_terminal_content(struct window* win) {
     if ((timer_ticks / 9) % 2 == 0) {
         draw_fill_rect(cx + term_col * 8, cy + term_row * TERM_LINE_HEIGHT, 8, 9, 0x7CFC7C);
     }
+}
+
+// --- Stage 53 (User Hop): who is at the console --------------------------------
+
+
+PX_COLD static int home_refuses(const char* path) {
+    if (!sh_home[0]) return 0;
+    int i = 0;
+    for (; sh_home[i]; i++) {
+        char x = path[i], y = sh_home[i];
+        if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+        if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+        if (x != y) break;
+    }
+    if (!sh_home[i] && (path[i] == 0 || path[i] == '/')) return 0;
+    terminal_puts(PX_STR("Not allowed: outside your home folder ("));
+    terminal_puts(sh_home);
+    terminal_puts(PX_STR(")\n"));
+    return 1;
+}
+
+PX_COLD static int arg_path_at(const char** a, char* out) {
+    char w[FS_PATH_MAX];
+    if (arg_word(a, w, sizeof w) < 0) return 0;
+    if (fs_path_join(sh_cwd, w, out, FS_PATH_MAX) < 0) { terminal_puts("Path too long.\n"); return 0; }
+    return !home_refuses(out);
+}
+
+// A new session: its user, abilities and home; it starts at home, with no
+// aliases or history of the last one (one user's alias must never run as
+// the next, or as root)
+PX_COLD void terminal_set_session(uint32_t uid, uint32_t caps, const char* home) {
+    sh_uid = uid;
+    sh_caps = caps;
+    int n = 0;
+    while (home[n] && n < FS_PATH_MAX - 1) { sh_home[n] = home[n]; n++; }
+    sh_home[n] = 0;
+    memcpy(sh_cwd, sh_home, (size_t)n + 1);
+    memset(sh_alias_name, 0, sizeof sh_alias_name);
+    memset(sh_alias_body, 0, sizeof sh_alias_body);
+    memset(sh_hist, 0, sizeof sh_hist);
+    sh_hist_n = 0;
+}
+
+// The line typed so far (users_key reads it at Enter)
+PX_COLD const char* terminal_line(void) {
+    term_input[term_input_len] = 0;
+    return term_input;
+}
+
+// users_key took a whole line: the line ends, then a prompt unless a
+// password prompt is up now
+PX_COLD void terminal_line_taken(int prompt) {
+    term_input_len = 0;
+    if (prompt) terminal_prompt();
+    graphics_compose();
 }

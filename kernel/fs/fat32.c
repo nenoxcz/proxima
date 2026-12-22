@@ -2047,7 +2047,7 @@ out:
 
 // Close Hop moved parts of these out (beside the cold code): fillers keep
 // the code after each where stage 39 had it (kernel/layout.order)
-PX_PAD(fat32_write_file_pad, 16)
+PX_PAD(fat32_write_file_pad, 0)    // 16 before stage 53 (attributes now set by a caller)
 PX_PAD(wbegin_pad, 64)
 PX_PAD(wend_pad, 112)
 PX_PAD(add_entry_pad, 224)
