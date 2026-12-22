@@ -997,6 +997,18 @@ long sched_thread_create(uint64_t entry, uint64_t stack, uint64_t arg) {
     return id;
 }
 
+PX_SIDE int sched_with_proc(int pid, int (*fn)(process_t*, void*), void* arg) {
+    int ret = -2;              // PX_ENOENT
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    for (process_t* p = all_procs; p; p = p->all_next) {
+        if (p->id != pid || p->group) continue;
+        ret = fn(p, arg);
+        break;
+    }
+    spin_unlock_irqrestore(&proc_lock, fl);
+    return ret;
+}
+
 int sched_owner(int pid, uint32_t* uid) {
     int found = 0;
     uint64_t fl = spin_lock_irqsave(&proc_lock);

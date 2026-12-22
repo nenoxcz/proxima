@@ -511,7 +511,9 @@ PX_SIDE void app_finish(process_t* c) {
 }
 
 PX_SIDE static long h_spawn(process_t* g, uint64_t up, uint64_t uopts) {
-    if (!(g->caps & CAP_SPAWN)) { g->denied++; return -PX_EPERM; }
+    // stage 51: a lent CAP_SPAWN starts programs too (px_gate_more counts a
+    // refusal); the child gets only the parent's own abilities, never lent ones
+    if (!(g->caps & CAP_SPAWN) && !px_gate_more(g, CAP_SPAWN)) return -PX_EPERM;
     px_spawn_t o;
     if (copy_in(&o, uopts, sizeof o)) return -PX_EINVAL;
     if (o.nh > SPAWN_MAX_H || ((o.flags & SPAWN_JAIL) && (o.jail < 0 || (uint32_t)o.jail >= o.nh))) return -PX_EINVAL;
@@ -656,6 +658,44 @@ PX_SIDE static long h_kill(process_t* g, long hv) {
     obj_put(o);
     if (alive) sched_kill_side(pid);
     return 0;
+}
+
+// Stage 51: a handle to a program that is already running, by its number.
+// Stopping other programs is what CAP_KILL means, so this needs it (its own
+// or lent through a handle). Never a kernel task or a program with CAP_ADMIN,
+// unless the caller has CAP_ADMIN itself. The handle can wait and stop.
+struct proc_find { kobj_t* fresh; kobj_t* got; uint32_t mycaps; };
+
+// The live leader p with the wanted number (proc_lock held, interrupts off)
+PX_SIDE static int proc_attach(process_t* p, void* arg) {
+    struct proc_find* a = (struct proc_find*)arg;
+    if (p->group || p->state == TASK_DEAD || !p->cr3) return -PX_ENOENT;
+    if ((p->caps & CAP_ADMIN) && !(a->mycaps & CAP_ADMIN)) return -PX_EPERM;
+    spin_lock(&h_lock);
+    kobj_t* o = p->pobj;
+    if (!o) {                  // its first handle: the object lives with it
+        o = a->fresh;
+        a->fresh = NULL;
+        o->proc.pid = p->id;
+        o->refs++;             // one for the program, one for the handle
+        p->pobj = o;
+    } else {
+        o->refs++;
+    }
+    a->got = o;
+    spin_unlock(&h_lock);
+    return 0;
+}
+
+PX_SIDE static long h_proc(process_t* g, long pid, uint32_t rights) {
+    if (!(g->caps & CAP_KILL) && !px_gate_more(g, CAP_KILL)) return -PX_EPERM;
+    if (pid <= 0) return -PX_EINVAL;
+    struct proc_find a = { obj_new(KO_PROC), NULL, g->caps };
+    if (!a.fresh) return -PX_ENOMEM;
+    long r = sched_with_proc((int)pid, proc_attach, &a);
+    if (a.fresh) obj_put(a.fresh);
+    if (r) { if (r == -PX_EPERM) g->denied++; return r; }
+    return h_add(g, a.got, rights & (H_WAIT | H_KILL | H_TRANSFER | H_DUP | H_REVOKE), 0);
 }
 
 // --- Channels -----------------------------------------------------------------
@@ -1125,6 +1165,7 @@ PX_SIDE static uint32_t lend_ceiling(process_t* g) {
     if (g->pg) {
         if (!(g->pg->rights & H_READ)) c &= ~(uint32_t)CAP_FS_READ;
         if (!(g->pg->rights & H_WRITE)) c &= ~(uint32_t)CAP_FS_WRITE;
+        if (!(g->pg->rights & H_EXEC)) c &= ~(uint32_t)CAP_SPAWN;
     }
     c &= ~(g->caps_start & ~g->caps);           // given up
     return c & CAP_LENDABLE;
@@ -1414,6 +1455,7 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     case SYS_H_CAP:       ret = h_cap(g, (uint32_t)r->rdi, (uint32_t)r->rsi); break;
     case SYS_H_DEV:       ret = h_dev(g, (uint32_t)r->rdi, (uint32_t)r->rsi); break;
     case SYS_H_DEVIO:     ret = px_h_devio(g, a, r->rsi); break;
+    case SYS_H_PROC:      ret = h_proc(g, a, (uint32_t)r->rsi); break;
     default:              ret = chan_recv(g, a, r->rsi, r->rdx); break;
     }
     h_reap_now();               // close what dropped or revoked handles carried

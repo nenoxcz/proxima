@@ -37,7 +37,8 @@ struct process;
 #define SYS_H_CAP       86   // abilities (CAP_LENDABLE), rights: a handle that lends them
 #define SYS_H_DEV       87   // device kind, rights: a device handle (console only: CAP_ADMIN)
 #define SYS_H_DEVIO     88   // h, px_devio_t*: read keys or pointer moves, capture the screen
-#define SYS_H_END       89
+#define SYS_H_PROC      89   // pid, rights: handle to that running program (stage 51: needs CAP_KILL)
+#define SYS_H_END       90
 
 // Rights
 #define H_READ      0x001   // folder: open, list, stat; channel: receive; file: open to read
@@ -61,7 +62,7 @@ struct process;
 #define KO_DEV      8       // a device: keys, pointer, screen
 
 // Abilities a KO_CAP handle can lend: the ones the gate checks for each call
-#define CAP_LENDABLE  (CAP_FS_READ | CAP_FS_WRITE | CAP_NET)
+#define CAP_LENDABLE  (CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_SPAWN | CAP_KILL)   // stage 51: + start, stop
 
 // Device kinds (SYS_H_DEV)
 #define DEV_KEYS     1      // typed keys, while it has the input focus

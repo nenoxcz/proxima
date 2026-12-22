@@ -9,6 +9,9 @@
 // Stage 49 (Dev Hop): abilities lent as handles to a child with no network
 // ability: used, revoked, expired, closed, and never bringing back one the
 // child gave up; device handles are the console's to make.
+// Stage 51: starting and stopping programs lent too, to a child that has
+// neither: it starts a program (which doesn't get the lent abilities) and
+// stops a program it found by number, until the parent revokes them.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,7 +270,7 @@ static int lend_child(long ch, int* hs, unsigned nh) {
 static void lend_tests(void) {
     char buf[64];
     px_hinfo_t in;
-    check(px_h_cap(0x10, PX_H_READ) == -22 && px_h_cap(0, PX_H_READ) == -22, "only file and network abilities can be lent", 0);
+    check(px_h_cap(0x20, PX_H_READ) == -22 && px_h_cap(0, PX_H_READ) == -22, "the admin ability can't be lent", 0);
     long net = px_h_cap(0x08, PX_H_READ | PX_H_TRANSFER | PX_H_DUP | PX_H_REVOKE);
     check(net > 0 && px_h_info(net, &in) == 0 && in.kind == PX_KO_CAP, "network ability as a handle", net);
     check(px_h_dev(PX_DEV_KEYS, PX_H_READ) == PX_EPERM && px_h_dev(PX_DEV_CAMERA, PX_H_READ) == PX_EPERM, "device handles are the console's to make", 0);
@@ -306,6 +309,96 @@ static void lend_tests(void) {
     px_h_close(ends[0]);
 }
 
+// Stage 51: a child started without CAP_SPAWN and CAP_KILL
+static int run_child(long ch, long vpid) {
+    who = "HRUN";
+    char buf[64];
+    int hs[8];
+    unsigned nh;
+    px_spawn_t so = { 0, 0xFFFF, -1, 0, { 0 }, { 0 } };
+    check(px_h_proc(vpid, PX_H_WAIT | PX_H_KILL) == PX_EPERM, "no stop ability: no handle to another program", 0);
+    check(px_h_spawn("/hello.elf", &so) == PX_EPERM, "no start ability: can't start programs", 0);
+    check(px_h_cap(0x04, PX_H_READ) == PX_EPERM && px_h_cap(0x10, PX_H_READ) == PX_EPERM, "can't lend what it doesn't have", 0);
+    send_text(ch, "ready", 0, 0);
+    nh = 8;
+    long n = recv_text(ch, buf, sizeof buf, hs, &nh, 5000);
+    check(n > 0 && !strcmp(buf, "go") && nh == 2, "got start and stop abilities as handles", nh);
+    long h = px_h_spawn("/hello.elf", &so);
+    check(h > 0 && px_h_wait(h, 5000) == 0, "starts a program with the lent ability", h);
+    // its own child gets only the abilities it has itself
+    int e[2];
+    px_chan_create(e);
+    px_spawn_t sc = { 0, 0xFFFF, -1, 1, { e[1] }, { PX_H_READ | PX_H_WRITE } };
+    long g = px_h_spawn("/chandle.elf", &sc);
+    px_h_close(e[1]);
+    send_text(e[0], "caps", 0, 0);
+    unsigned k = 0;
+    n = recv_text(e[0], buf, sizeof buf, 0, &k, 5000);
+    long gc = n > 0 ? strtol(buf, 0, 10) : -1;
+    check(g > 0 && gc >= 0 && !(gc & 0x14), "its child doesn't get the lent abilities", gc);
+    px_h_wait(g, 5000);
+    px_h_close(e[0]);
+    long v = px_h_proc(vpid, PX_H_WAIT | PX_H_KILL | PX_H_TRANSFER);
+    px_hinfo_t in;
+    check(v > 0 && px_h_info(v, &in) == 0 && in.kind == PX_KO_PROC && in.rights == (PX_H_WAIT | PX_H_KILL | PX_H_TRANSFER), "a handle to the sleeper, by its number", v);
+    check(px_h_proc(0x7FFFFFF, PX_H_WAIT) == -2, "no program with that number", 0);
+    check(px_h_proc(1, PX_H_WAIT) < 0, "no handle to a kernel task", 0);
+    check(px_h_kill(v) == 0 && px_h_wait(v, 5000) == 1, "stops it with the lent ability", 0);
+    send_text(ch, "used", 0, 0);
+    k = 0;
+    n = recv_text(ch, buf, sizeof buf, 0, &k, 5000);
+    check(n > 0 && !strcmp(buf, "revoked"), "parent revoked both", n);
+    check(px_h_spawn("/hello.elf", &so) == PX_EPERM, "revoked: no starting at once", 0);
+    check(px_h_proc(px_getpid(), PX_H_WAIT) == PX_EPERM, "nor handles by number", 0);
+    printf("HRUN done, failures %d\n", failures);
+    send_text(ch, failures ? "run failed" : "run ok", 0, 0);
+    return failures ? 1 : 0;
+}
+
+// Stage 51 in the parent
+static void run_tests(void) {
+    char buf[64];
+    unsigned nh = 0;
+    // a sleeper that says its number
+    int ev[2];
+    px_chan_create(ev);
+    px_spawn_t sv = { 0, 0xFFFF, -1, 1, { ev[1] }, { PX_H_READ | PX_H_WRITE } };
+    long vk = px_h_spawn("/chandle.elf", &sv);
+    px_h_close(ev[1]);
+    send_text(ev[0], "pid", 0, 0);
+    long n = recv_text(ev[0], buf, sizeof buf, 0, &nh, 5000);
+    long vpid = n > 0 ? strtol(buf, 0, 10) : -1;
+    check(vk > 0 && vpid > 0, "a sleeper that told its number", vpid);
+    long own = px_h_proc(vpid, PX_H_WAIT);
+    check(own > 0 && px_h_kill(own) == PX_EPERM, "our own stop ability gives a handle; wait-only can't stop", own);
+    px_h_close(own);
+    int ends[2];
+    px_chan_create(ends);
+    // no start (0x04) and no stop (0x10) for the worker
+    px_spawn_t so = { 0, 0xFFFF & ~0x14u, -1, 1, { ends[1] }, { PX_H_READ | PX_H_WRITE } };
+    long kid = px_h_spawn("/chandle.elf", &so);
+    check(kid > 0, "child without start and stop abilities started", kid);
+    px_h_close(ends[1]);
+    snprintf(buf, sizeof buf, "run %ld", vpid);
+    send_text(ends[0], buf, 0, 0);
+    n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "ready"), "child checked it can do neither", n);
+    long sp = px_h_cap(0x04, PX_H_READ | PX_H_TRANSFER | PX_H_DUP | PX_H_REVOKE);
+    long st = px_h_cap(0x10, PX_H_READ | PX_H_TRANSFER | PX_H_DUP | PX_H_REVOKE);
+    int hv[2] = { (int)px_h_restrict(sp, PX_H_READ | PX_H_TRANSFER, 0), (int)px_h_restrict(st, PX_H_READ | PX_H_TRANSFER, 0) };
+    check(sp > 0 && st > 0 && send_text(ends[0], "go", hv, 2) > 0, "lent it starting and stopping", 0);
+    n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "used"), "it used them", n);
+    check(px_h_wait(vk, 3000) == 1, "the sleeper was stopped by the child", 0);
+    check(px_h_revoke(sp) == 0 && px_h_revoke(st) == 0, "revoked both", 0);
+    send_text(ends[0], "revoked", 0, 0);
+    n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "run ok"), "its checks passed", n);
+    check(px_h_wait(kid, 10000) == 0, "it exited", 0);
+    px_h_close(ends[0]);
+    px_h_close(ev[0]);
+}
+
 static int child(long ch) {
     who = "HCHILD";
     char buf[256];
@@ -315,6 +408,19 @@ static int child(long ch) {
     if (n >= 0 && !strcmp(buf, "sleep")) {
         for (;;) usleep(20000);          // until the parent stops it
     }
+    if (n >= 0 && !strcmp(buf, "pid")) {   // stage 51: says its number, then sleeps
+        char t[24];
+        snprintf(t, sizeof t, "%ld", px_getpid());
+        send_text(ch, t, 0, 0);
+        for (;;) usleep(20000);
+    }
+    if (n >= 0 && !strcmp(buf, "caps")) {  // stage 51: says its abilities
+        char t[24];
+        snprintf(t, sizeof t, "%ld", (long)((unsigned long)px_whoami() >> 32));
+        send_text(ch, t, 0, 0);
+        return 0;
+    }
+    if (n >= 0 && !strncmp(buf, "run ", 4)) return run_child(ch, strtol(buf + 4, 0, 10));
     if (n >= 0 && !strncmp(buf, "pass", 4)) return pass_child(ch, buf, hs, nh);
     if (n >= 0 && !strcmp(buf, "lend")) {
         px_dropcap(0x02);               // gives writing files up for good
@@ -469,6 +575,7 @@ int main(void) {
 
     pass_tests();
     lend_tests();
+    run_tests();
 
     unlink("/HBOX/NEW.TXT");
     check(px_h_at(d, "IN.TXT", PX_HAT_UNLINK, 0, 0) == 0, "delete through the handle", 0);

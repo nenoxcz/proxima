@@ -280,7 +280,7 @@ static inline long px_h_tcptake(long h) { return px_hcall(85, h, 0, 0, 0); }
 // pointer follow the input focus, which F12 takes back for the console.
 #define PX_KO_CAP 7
 #define PX_KO_DEV 8
-#define PX_CAP_LENDABLE 0x0B         /* files read, write, network */
+#define PX_CAP_LENDABLE 0x1F         /* files read, write, network; stage 51: start, stop */
 #define PX_DEV_KEYS    1
 #define PX_DEV_POINTER 2
 #define PX_DEV_SCREEN  3
@@ -299,5 +299,8 @@ typedef struct { short dx, dy; unsigned short buttons, pad; } px_ptr_ev_t;
 static inline long px_h_cap(long caps, long rights) { return px_hcall(86, caps, rights, 0, 0); }
 static inline long px_h_dev(long kind, long rights) { return px_hcall(87, kind, rights, 0, 0); }
 static inline long px_h_devio(long h, px_devio_t* d) { return px_hcall(88, h, (long)d, 0, 0); }
+// Stage 51: a handle (wait, stop) to a program already running, by its
+// number; needs the stop ability (CAP_KILL), its own or lent
+static inline long px_h_proc(long pid, long rights) { return px_hcall(89, pid, rights, 0, 0); }
 
 #endif

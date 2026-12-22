@@ -317,7 +317,7 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
 
     // The program keeps its reference to the cached file for as long as it
     // runs (its read-only pages are the cache's own pages)
-    elf_src_t src = { fcache_get(cluster, size, gen), NULL, size };
+    elf_src_t src = { .fc = fcache_get(cluster, size, gen), .buf = NULL, .size = size };
     if (!src.fc) {
         src.buf = (uint8_t*)kmalloc(size);
         if (!src.buf || fat32_read_file(cluster, size, src.buf) != size) {

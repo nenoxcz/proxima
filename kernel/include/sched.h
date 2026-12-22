@@ -133,6 +133,10 @@ typedef struct process {
 } process_t;
 
 // The process that owns p's memory and files
+// Stage 51: fn(p, arg) on the program with this number, under proc_lock;
+// -PX_ENOENT (-2) when there is none, else what fn returned
+int sched_with_proc(int pid, int (*fn)(process_t*, void*), void* arg);
+
 static inline process_t* proc_group(process_t* p) { return p && p->group ? p->group : p; }
 
 // Program running on this CPU (NULL when the CPU is idle)
