@@ -33,7 +33,11 @@ struct process;
 #define SYS_H_FDTAKE    83   // h: that open file in a new fd here (once)
 #define SYS_H_TCPMOVE   84   // tcp socket, rights: the connection or listener goes into a handle
 #define SYS_H_TCPTAKE   85   // h: that socket, owned here from now on (once)
-#define SYS_H_END       86
+// Stage 49 (Dev Hop): abilities and devices as handles
+#define SYS_H_CAP       86   // abilities (CAP_LENDABLE), rights: a handle that lends them
+#define SYS_H_DEV       87   // device kind, rights: a device handle (console only: CAP_ADMIN)
+#define SYS_H_DEVIO     88   // h, px_devio_t*: read keys or pointer moves, capture the screen
+#define SYS_H_END       89
 
 // Rights
 #define H_READ      0x001   // folder: open, list, stat; channel: receive; file: open to read
@@ -53,6 +57,35 @@ struct process;
 #define KO_FILE     4       // one file, by path (opened again each time)
 #define KO_FD       5       // an open file on its way to another process
 #define KO_TCP      6       // a TCP connection or listener on its way
+#define KO_CAP      7       // abilities lent: whoever holds it (H_READ) may use them
+#define KO_DEV      8       // a device: keys, pointer, screen
+
+// Abilities a KO_CAP handle can lend: the ones the gate checks for each call
+#define CAP_LENDABLE  (CAP_FS_READ | CAP_FS_WRITE | CAP_NET)
+
+// Device kinds (SYS_H_DEV)
+#define DEV_KEYS     1      // typed keys, while it has the input focus
+#define DEV_POINTER  2      // mouse moves and buttons, the same way
+#define DEV_SCREEN   3      // H_READ: capture what the screen shows
+#define DEV_CAMERA   4      // no driver yet: -PX_ENODEV
+#define DEV_MIC      5      // no driver yet: -PX_ENODEV
+
+// SYS_H_DEVIO ops
+#define DIO_INFO     1      // kind, w, h (screen), len: what waits to be read
+#define DIO_READ     2      // keys: bytes; pointer: px_ptr_ev_t records; waits up to timeout ms
+#define DIO_CAPTURE  3      // screen: x, y, w, h to buf (32-bit pixels, len bytes of room)
+#define DIO_RELEASE  4      // give the input focus back to the console
+
+typedef struct {
+    uint32_t op;
+    uint32_t kind;          // DIO_INFO: out
+    int32_t  x, y, w, h;    // DIO_CAPTURE: in; DIO_INFO: w, h out
+    uint64_t buf;
+    uint32_t len;           // room in buf; DIO_INFO: bytes waiting
+    uint32_t timeout_ms;    // DIO_READ: 0 waits forever
+} px_devio_t;
+
+typedef struct { int16_t dx, dy; uint16_t buttons, pad; } px_ptr_ev_t;
 
 // SYS_H_FOPEN modes
 #define HF_READ     0
@@ -99,5 +132,15 @@ void sys_other(struct regs* r);    // any call the main table lacks
 int handle_jail_ok(struct pgate* pg, const char* path);   // path: absolute, normalized
 void handle_process_gone(struct process* p);              // leader reaped (proc_lock held)
 void app_finish(struct process* c);                       // stage 44: entitlements and its folder, before it runs
+// Stage 49 (Dev Hop)
+int px_gate_more(struct process* g, uint32_t need);       // the gate refused: do lent abilities cover it? 1 yes
+extern volatile uint32_t px_dev_focus;                    // 1: a program has the keys, 2: the pointer
+int handle_key_in(char c);                                // interrupt: 1 if a program took the key
+int handle_ptr_in(int dx, int dy, int buttons);           // interrupt: 1 if a program took the move
+void handle_attention(void);                              // F12: the keys and pointer come back to the console
+void handle_key_route(char c);                            // keyboard interrupt: the terminal or the focus
+void handle_ptr_route(int dx, int dy, int buttons);       // mouse interrupt: the window manager or the focus
+int handle_shell_word(const char* w);                     // "+keys" etc. before a program in `run`
+void handle_shell_give(struct process* c);                // the devices named, as its start handles
 
 #endif

@@ -749,10 +749,12 @@ PX_SIDE static void start_as_shell(process_t* proc) {
     proc->uid = sh_uid;
     proc->caps = sh_caps;
     app_finish(proc);
+    handle_shell_give(proc);
     sched_add(proc);
 }
 
 static int cmd_run(const char* arg) {
+    if (*arg == '+') return handle_shell_word(arg);    // a device for the next program (stage 49)
     char w[FS_PATH_MAX];
     int n = arg_word(&arg, w, FS_PATH_MAX - 4);
     if (n < 0) { terminal_puts("Usage: run FILE.ELF\n"); return 0; }
@@ -774,8 +776,9 @@ static int cmd_run(const char* arg) {
     return 1;
 }
 
-// cmd_run lost 24 bytes to start_as_shell (stage 44): the code after it stays put
-PX_PAD(cmd_run_pad, 24)
+// cmd_run lost 24 bytes to start_as_shell (stage 44) and gained 19 for its
+// device words (stage 49): the code after it stays put
+PX_PAD(cmd_run_pad, 5)
 
 static void terminal_putpad(uint64_t v, int width) {
     char tmp[24];

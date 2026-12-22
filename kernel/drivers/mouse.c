@@ -2,6 +2,7 @@
 #include "io.h"
 #include "serial.h"
 #include "mouse.h"
+#include "handle.h"
 #include "gui.h"
 
 void mouse_wait(uint8_t type) {
@@ -82,7 +83,7 @@ void mouse_handler_byte(uint8_t data) {
             if (x_sign) rel_x -= 256;
             if (y_sign) rel_y -= 256;
 
-            wm_handle_mouse(rel_x, rel_y, (mouse_packet[0] & 1) != 0);
+            handle_ptr_route(rel_x, rel_y, mouse_packet[0] & 7);   // the window manager, or a program (stage 49)
             break;
         }
     }

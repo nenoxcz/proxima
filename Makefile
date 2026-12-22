@@ -144,7 +144,7 @@ LIBC_DIR := $(SYSROOT)/usr
 # BLAKE3 1.8.9 (third_party/, unchanged), plus our SHA-256. BLAKE3 picks
 # portable, SSE4.1 or AVX2 code at run time.
 PXCRYPTO := $(BUILD)/user/crypto/libpxcrypto.a
-LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf chandle.elf ccrypt.elf capp.elf capps.elf)
+LIBC_PROGS := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),chello.elf cthread.elf cbig.elf cbench.elf cdisk.elf cwrite.elf cmp.elf cdir.elf cmem.elf ccrash.elf cguard.elf csmash.elf chandle.elf ccrypt.elf capp.elf capps.elf cdev.elf)
 LIBC_CC ?= clang-20
 LIBC_CFLAGS := --target=x86_64-unknown-none-elf -nostdinc -isystem $(LIBC_DIR)/include \
                -isystem $(shell $(LIBC_CC) -print-resource-dir)/include -O2 -Wall -Wextra \

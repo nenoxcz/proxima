@@ -65,6 +65,9 @@ typedef struct process {
     struct process* next;       // link in its core's run queue, sleep list or inbox
     struct process* all_next;   // list of every program (proc_lock)
     char name[13];
+    uint8_t caps_start;         // Dev Hop (stage 49): its abilities when it started, so a
+                                // lent ability never gives back one it dropped (in the
+                                // padding after name: process_t keeps its size)
     uint32_t uid;
     uint32_t caps;              // CAP_* this program still has
     uint32_t denied;            // system calls the gate refused

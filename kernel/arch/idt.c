@@ -456,5 +456,5 @@ void idt_init() {
 // code after it where stage 37 had it, as elf_loader_pad does
 // (kernel/sched/elf.c, tools/kernel_layout.sh).
 __attribute__((naked, used, section(".text.ih_pad"))) static void ih_pad(void) {
-    __asm__ volatile(".fill 320, 1, 0xcc");
+    __asm__ volatile(".fill 1104, 1, 0xcc");   // stage 49: +784, the keyboard and mouse paths now leave through handle.c
 }

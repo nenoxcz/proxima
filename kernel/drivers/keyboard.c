@@ -4,6 +4,7 @@
 #include "mouse.h"
 #include "keyboard.h"
 #include "terminal.h"
+#include "handle.h"
 
 // --- PS/2 Keyboard Driver (scancode set 1, US layout) ---
 // The 8042 translates the keyboard to set 1 by default, which is what
@@ -39,9 +40,9 @@ void keyboard_handler_byte(uint8_t sc) {
     if (sc & 0x80) return;                                     // key release
 
     char c = kbd_shift ? kbd_map_shift[sc] : kbd_map[sc];
-    if (!c || c == 27) return;
+    if (!c || c == 27) { if (sc == 0x58) handle_attention(); return; }   // F12: keys back to the console (stage 49)
     if (kbd_caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
-    terminal_on_char(c);
+    handle_key_route(c);        // to the terminal, or to a program that has the keys (stage 49)
 }
 
 void keyboard_init(void) {

@@ -1028,18 +1028,28 @@ static const uint8_t syscall_flags[SYS_COUNT] = {
 };
 uint64_t syscall_denied;   // refusals, all programs, for `locks`
 
+// Stage 49 (Dev Hop): the process's own abilities don't cover the call.
+// Handles it holds may lend the rest (handle.c, px_gate_more, which also
+// counts a refusal); then the call runs as usual. Out of line and cold: a
+// call its abilities allow never comes here.
+PX_SIDE static void gate_slow(uint64_t nr, struct regs* t, process_t* g, uint32_t f) {
+    if (!px_gate_more(g, f & CAP_ALL)) { t->rax = (uint64_t)-PX_EPERM; return; }
+    if (f & SC_LOCK) {
+        uvm_lock(g);
+        syscall_table[nr](t);
+        uvm_unlock(g);
+    } else {
+        syscall_table[nr](t);
+    }
+}
+
 // Gate, then run (under the process lock for file and memory calls)
 static inline void run_call(uint64_t nr, struct regs* t) {
     uint32_t f = syscall_flags[nr];
     if (__builtin_expect(f == 0, 1)) { syscall_table[nr](t); return; }
     process_t* g = proc_group(current_process);
     uint32_t need = f & CAP_ALL;
-    if (need & ~g->caps) {
-        g->denied++;
-        __atomic_add_fetch(&syscall_denied, 1, __ATOMIC_RELAXED);
-        t->rax = (uint64_t)-PX_EPERM;
-        return;
-    }
+    if (need & ~g->caps) { gate_slow(nr, t, g, f); return; }   // stage 49: lent abilities
     if (f & SC_LOCK) {
         uvm_lock(g);
         syscall_table[nr](t);

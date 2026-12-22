@@ -383,7 +383,7 @@ def main():
     root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x01, vmtest_cluster, vmtest_size)
     # Programs built on mlibc, when they were built (see the Makefile)
     slot = 1
-    for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf", "capp.elf", "capps.elf"):
+    for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf", "capp.elf", "capps.elf", "cdev.elf"):
         if os.path.exists(fname):
             cl, sz = allocate_file(read_program(fname))
             base, ext = fname.upper().split(".")

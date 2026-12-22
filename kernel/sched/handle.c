@@ -46,8 +46,10 @@
 #include "app.h"
 #include "net.h"
 #include "fcache.h"
+#include "fb.h"
 
 #define PX_EPIPE 32
+#define DEVQ 240                // bytes a device object queues (stage 49)
 
 typedef struct kobj {
     uint32_t kind;
@@ -58,6 +60,8 @@ typedef struct kobj {
         struct { int pid; int state; } proc;              // 0 running, 1 exited, 2 killed
         struct { struct chan* c; int side; } chan;
         struct hrel* rel;                                 // KO_FD, KO_TCP: what it carries, NULL once taken
+        struct { uint32_t bits; } cap;                    // KO_CAP: the abilities it lends
+        struct { uint32_t kind, n; uint8_t q[DEVQ]; } dev; // KO_DEV: what came in, not read yet
     };
 } kobj_t;
 
@@ -104,6 +108,7 @@ PX_BSS_LATE2 static hrel_t* h_reap;      // carried things to close (h_lock)
 // --- Objects ---------------------------------------------------------------
 
 static void obj_put_locked(kobj_t* o);
+static void focus_drop_locked(kobj_t* o);
 
 PX_SIDE static void msg_free_locked(msg_t* m) {
     for (uint32_t i = 0; i < m->nh; i++) obj_put_locked(m->h[i]);
@@ -123,6 +128,7 @@ PX_SIDE static void release_locked(kobj_t* o) {
 PX_SIDE static void obj_put_locked(kobj_t* o) {
     if (!o || --o->refs) return;
     release_locked(o);
+    if (o->kind == KO_DEV) focus_drop_locked(o);
     if (o->kind == KO_CHAN) {
         chan_t* c = o->chan.c;
         int s = o->chan.side;
@@ -470,6 +476,7 @@ PX_SIDE void handle_process_gone(process_t* p) {
 PX_SIDE void app_finish(process_t* c) {
     appid_t* a = app_of(c);
     c->caps &= a ? (a->ent & APP_ENT_CAPS) : (uint32_t)(CAP_FS_READ | CAP_FS_WRITE);
+    c->caps_start = (uint8_t)c->caps;
     if (c->pg) return;
     if (a && (a->ent & APP_ENT_FS_ALL)) return;
     char home[FS_PATH_MAX];
@@ -485,6 +492,7 @@ PX_SIDE void app_finish(process_t* c) {
         kfree(j);
         kfree(pg);
         c->caps &= ~(uint32_t)(CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN);
+        c->caps_start = (uint8_t)c->caps;
         write_serial(PX_STR("[APP] no folder for it: it gets no files\n"));
         return;
     }
@@ -1059,6 +1067,7 @@ PX_SIDE static long h_revoke(process_t* g, long hv) {
     if (s) {
         s->o->gen = (s->o->gen + 1) ? s->o->gen + 1 : 1;
         release_locked(s->o);       // a file or connection on its way is closed at once
+        if (s->o->kind == KO_DEV) focus_drop_locked(s->o);   // and a device's focus ends
         ret = 0;
     }
     spin_unlock_irqrestore(&h_lock, fl);
@@ -1073,6 +1082,303 @@ PX_SIDE static long h_start(process_t* g, long i) {
     if (t && i >= 0 && i < (long)t->nstart && t->e[i].o) ret = h_value(t, (int)i);
     spin_unlock_irqrestore(&h_lock, fl);
     return ret;
+}
+
+// --- Abilities and devices (stage 49, Dev Hop) -------------------------------
+//
+// Abilities as handles. A process may make a KO_CAP handle from abilities it
+// has (CAP_LENDABLE: file reading and writing, the network) and pass it on,
+// with a ttl if it likes. Whoever holds such a handle with H_READ may use
+// those abilities as long as the handle lives: the abilities never go into
+// its caps word. The gate's refusal path (px_gate_more) looks at the
+// process's handles before it says no, so a revoke, a close or the deadline
+// ends the lent ability at the next call, with nothing to undo, and a call
+// that its own abilities allow never comes here. Two limits stay: an app
+// never gets more than its entitlements (app_finish's ceiling, and the
+// folder it is kept in for the file abilities), and an ability it gave up
+// (SYS_DROPCAP) does not come back through a handle.
+//
+// Devices as handles. Programs have no way at all to read the keyboard or
+// the pointer, or to look at the screen, except through a KO_DEV handle. The
+// console makes them (`run +keys +mouse +screen prog`: the person at the
+// machine says yes; SYS_H_DEV needs CAP_ADMIN, which only the console has)
+// and they go to that one program, without H_TRANSFER: it can't hand them
+// on. The keys and the pointer go to the program while it has the input
+// focus (its first DIO_READ takes it, if nobody else has it); the console
+// gets nothing then. F12 (Ctrl-] on a serial console) ends that handle for
+// good and the keys come back to the console: a program can't keep them.
+// The screen handle with H_READ copies out what the screen shows (a
+// screenshot: the right an infostealer would want, so nothing else gives
+// it). Camera and microphone have their kinds but no driver yet.
+
+PX_BSS_LATE2 volatile uint32_t px_dev_focus;   // 1 keys, 2 pointer: someone has the focus
+PX_BSS_LATE2 static kobj_t* focus_keys;        // h_lock; cleared when the object goes
+PX_BSS_LATE2 static kobj_t* focus_ptr;
+
+#define PTR_EV sizeof(px_ptr_ev_t)
+
+// The abilities g may not get from a handle: past its entitlements (and its
+// folder's rights for the file abilities), and what it dropped
+PX_SIDE static uint32_t lend_ceiling(process_t* g) {
+    appid_t* a = app_of(g);
+    uint32_t c = a ? (a->ent & APP_ENT_CAPS) : (uint32_t)(CAP_FS_READ | CAP_FS_WRITE);
+    if (g->pg) {
+        if (!(g->pg->rights & H_READ)) c &= ~(uint32_t)CAP_FS_READ;
+        if (!(g->pg->rights & H_WRITE)) c &= ~(uint32_t)CAP_FS_WRITE;
+    }
+    c &= ~(g->caps_start & ~g->caps);           // given up
+    return c & CAP_LENDABLE;
+}
+
+// The gate refused a call that needs `need`: do handles g holds lend the
+// rest? Counts the refusal when they don't.
+PX_SIDE int px_gate_more(process_t* g, uint32_t need) {
+    uint32_t lent = 0;
+    htab_t* t = g->ht;
+    if (t && (need & ~g->caps & ~(uint32_t)CAP_LENDABLE) == 0) {
+        uint64_t now = 0;
+        uint64_t fl = spin_lock_irqsave(&h_lock);
+        for (int i = 0; i < HT_MAX; i++) {
+            hent_t* e = &t->e[i];
+            if (!e->o || e->o->kind != KO_CAP || !(e->rights & H_READ) || e->ogen != e->o->gen) continue;
+            if (e->deadline) {
+                if (!now) now = sched_now_ms();
+                if (now >= e->deadline) continue;
+            }
+            lent |= e->o->cap.bits;
+        }
+        spin_unlock_irqrestore(&h_lock, fl);
+        lent &= lend_ceiling(g);
+    }
+    if (!(need & ~(g->caps | lent))) return 1;
+    g->denied++;
+    __atomic_add_fetch(&syscall_denied, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+PX_SIDE static long h_cap(process_t* g, uint32_t bits, uint32_t rights) {
+    if (!bits || (bits & ~(uint32_t)CAP_LENDABLE)) return -PX_EINVAL;
+    if (bits & ~g->caps) { g->denied++; return -PX_EPERM; }   // only what it has itself
+    kobj_t* o = obj_new(KO_CAP);
+    if (!o) return -PX_ENOMEM;
+    o->cap.bits = bits;
+    return h_add(g, o, rights & (H_READ | H_TRANSFER | H_DUP | H_REVOKE), 0);
+}
+
+PX_SIDE static kobj_t* dev_new(uint32_t kind) {
+    if (kind == DEV_SCREEN && !fb) return NULL;   // headless: no screen to show
+    if (kind != DEV_KEYS && kind != DEV_POINTER && kind != DEV_SCREEN) return NULL;
+    kobj_t* o = obj_new(KO_DEV);
+    if (o) o->dev.kind = kind;
+    return o;
+}
+
+PX_SIDE static long h_dev(process_t* g, uint32_t kind, uint32_t rights) {
+    if (!(g->caps & CAP_ADMIN)) { g->denied++; return -PX_EPERM; }
+    if (kind == DEV_CAMERA || kind == DEV_MIC) return -PX_ENODEV;
+    kobj_t* o = dev_new(kind);
+    if (!o) return (kind >= DEV_KEYS && kind <= DEV_SCREEN) ? -PX_ENODEV : -PX_EINVAL;
+    return h_add(g, o, rights & (H_READ | H_TRANSFER | H_DUP | H_REVOKE), 0);
+}
+
+// The object o no longer has the focus (h_lock)
+PX_SIDE static void focus_drop_locked(kobj_t* o) {
+    if (focus_keys == o) { focus_keys = NULL; __atomic_and_fetch(&px_dev_focus, ~1u, __ATOMIC_RELEASE); }
+    if (focus_ptr == o) { focus_ptr = NULL; __atomic_and_fetch(&px_dev_focus, ~2u, __ATOMIC_RELEASE); }
+}
+
+PX_SIDE static void devq_put_locked(kobj_t* o, const void* p, uint32_t n) {
+    if (o->dev.n + n > DEVQ) return;            // full: dropped
+    memcpy(o->dev.q + o->dev.n, p, n);
+    o->dev.n += n;
+}
+
+PX_SIDE int handle_key_in(char c) {
+    int took = 0;
+    spin_lock(&h_lock);
+    kobj_t* o = focus_keys;
+    if (o) { devq_put_locked(o, &c, 1); took = 1; }
+    spin_unlock(&h_lock);
+    return took;
+}
+
+PX_SIDE int handle_ptr_in(int dx, int dy, int buttons) {
+    int took = 0;
+    spin_lock(&h_lock);
+    kobj_t* o = focus_ptr;
+    if (o) {
+        px_ptr_ev_t ev = { (int16_t)dx, (int16_t)dy, (uint16_t)buttons, 0 };
+        devq_put_locked(o, &ev, PTR_EV);
+        took = 1;
+    }
+    spin_unlock(&h_lock);
+    return took;
+}
+
+// The keyboard and mouse interrupts hand every key and move here, out of
+// line, so the interrupt handler that the timer and the disk also go
+// through keeps its size
+void terminal_on_char(char c);                      // gui/terminal.c
+void wm_handle_mouse(int rel_x, int rel_y, int left_button);   // gui/wm.c
+
+PX_SIDE void handle_key_route(char c) {
+    if ((px_dev_focus & 1) && handle_key_in(c)) return;
+    terminal_on_char(c);
+}
+
+PX_SIDE void handle_ptr_route(int dx, int dy, int buttons) {
+    if ((px_dev_focus & 2) && handle_ptr_in(dx, dy, buttons)) return;
+    wm_handle_mouse(dx, dy, buttons & 1);
+}
+
+// Secure attention key: whoever had the keys or the pointer loses that
+// handle (every copy of it), and both come back to the console
+PX_SIDE void handle_attention(void) {
+    int had = 0;
+    spin_lock(&h_lock);
+    kobj_t* k[2] = { focus_keys, focus_ptr };
+    for (int i = 0; i < 2; i++) {
+        if (!k[i] || (i && k[i] == k[0])) continue;
+        k[i]->gen = (k[i]->gen + 1) ? k[i]->gen + 1 : 1;
+        k[i]->dev.n = 0;
+        focus_drop_locked(k[i]);
+        had = 1;
+    }
+    spin_unlock(&h_lock);
+    if (had) write_serial(PX_STR("[DEV] F12: keys and pointer back to the console\n"));
+}
+
+PX_SIDE static long dev_capture(kobj_t* o, px_devio_t* d) {
+    if (o->dev.kind != DEV_SCREEN) return -PX_EINVAL;
+    if (!fb) return -PX_ENODEV;
+    int32_t x = d->x, y = d->y, w = d->w, h = d->h;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || (uint32_t)x >= fb_w || (uint32_t)y >= fb_h) return -PX_EINVAL;
+    if ((uint32_t)(x + w) > fb_w) w = (int32_t)fb_w - x;
+    if ((uint32_t)(y + h) > fb_h) h = (int32_t)fb_h - y;
+    uint64_t row = (uint64_t)w * 4;
+    if ((uint64_t)d->len < row * (uint64_t)h || !user_range_ok(d->buf, row * (uint64_t)h, 1)) return -PX_EINVAL;
+    const uint32_t* src = fb_shadow ? fb_shadow : (const uint32_t*)(uintptr_t)fb->address;
+    for (int32_t r = 0; r < h; r++)
+        memcpy((uint8_t*)d->buf + (uint64_t)r * row, src + (size_t)(y + r) * fb_stride + x, row);
+    d->w = w;
+    d->h = h;
+    return (long)(row * (uint64_t)h);
+}
+
+PX_SIDE static long dev_read(kobj_t* o, px_devio_t* d, uint32_t gen) {
+    if (o->dev.kind != DEV_KEYS && o->dev.kind != DEV_POINTER) return -PX_EINVAL;
+    int keys = o->dev.kind == DEV_KEYS;
+    uint32_t unit = keys ? 1 : (uint32_t)PTR_EV;
+    if (d->len < unit || !user_range_ok(d->buf, d->len, 1)) return -PX_EINVAL;
+    uint64_t until = d->timeout_ms ? sched_now_ms() + d->timeout_ms : 0;
+    uint8_t tmp[DEVQ];
+    for (int first = 1;; first = 0) {
+        long ret = 0;
+        uint32_t n = 0;
+        uint64_t fl = spin_lock_irqsave(&h_lock);
+        kobj_t** f = keys ? &focus_keys : &focus_ptr;
+        if (o->gen != gen) ret = -PX_EBADF;          // F12 or revoke while it waited
+        else if (*f && *f != o) ret = -PX_EBUSY;          // another program has it
+        else {
+            if (!*f) { *f = o; __atomic_or_fetch(&px_dev_focus, keys ? 1u : 2u, __ATOMIC_RELEASE); }
+            n = o->dev.n;
+            if (n > d->len) n = d->len;
+            n -= n % unit;
+            memcpy(tmp, o->dev.q, n);
+            for (uint32_t i = n; i < o->dev.n; i++) o->dev.q[i - n] = o->dev.q[i];   // forward: safe
+            o->dev.n -= n;
+        }
+        spin_unlock_irqrestore(&h_lock, fl);
+        if (ret) return ret;
+        if (n) { memcpy((void*)d->buf, tmp, n); return (long)n; }
+        if ((ret = wait_step(until, first)) != 0) return ret;
+    }
+}
+
+PX_SIDE static long px_h_devio(process_t* g, long hv, uint64_t ud) {
+    px_devio_t d;
+    if (copy_in(&d, ud, sizeof d)) return -PX_EINVAL;
+    uint32_t need = d.op == DIO_INFO || d.op == DIO_RELEASE ? 0 : H_READ;
+    long err;
+    uint32_t gen = 0;
+    kobj_t* o = NULL;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* e = slot_get_locked(g->ht, hv, &err);
+    if (e && e->o->kind != KO_DEV) { e = NULL; err = -PX_EBADF; }
+    if (e && (e->rights & need) != need) { e = NULL; err = -PX_EPERM; }
+    if (e) { o = e->o; o->refs++; gen = o->gen; }
+    spin_unlock_irqrestore(&h_lock, fl);
+    if (!o) { if (err == -PX_EPERM) g->denied++; return err; }
+    long ret;
+    switch (d.op) {
+    case DIO_INFO:
+        d.kind = o->dev.kind;
+        d.w = o->dev.kind == DEV_SCREEN ? (int32_t)fb_w : 0;
+        d.h = o->dev.kind == DEV_SCREEN ? (int32_t)fb_h : 0;
+        d.len = o->dev.n;
+        ret = copy_out(ud, &d, sizeof d);
+        break;
+    case DIO_READ:
+        ret = dev_read(o, &d, gen);            // ends if the handle is revoked meanwhile
+        break;
+    case DIO_CAPTURE:
+        ret = dev_capture(o, &d);
+        if (ret > 0 && copy_out(ud, &d, sizeof d)) ret = -PX_EINVAL;
+        break;
+    case DIO_RELEASE:
+        fl = spin_lock_irqsave(&h_lock);
+        focus_drop_locked(o);
+        o->dev.n = 0;
+        spin_unlock_irqrestore(&h_lock, fl);
+        ret = 0;
+        break;
+    default:
+        ret = -PX_EINVAL;
+    }
+    obj_put(o);
+    return ret;
+}
+
+// The console's `run +keys +mouse +screen prog`: the devices named before a
+// program go to that one program
+PX_BSS_LATE2 static uint32_t shell_devs;       // bit per kind, for the next program
+
+PX_SIDE static int same_word(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+PX_SIDE int handle_shell_word(const char* w) {
+    uint32_t k = same_word(w, PX_STR("+keys")) ? DEV_KEYS
+               : same_word(w, PX_STR("+mouse")) ? DEV_POINTER
+               : same_word(w, PX_STR("+screen")) ? DEV_SCREEN : 0;
+    if (k) { shell_devs |= 1u << k; return 1; }
+    write_serial(PX_STR("[DEV] devices: +keys +mouse +screen\n"));
+    return 0;
+}
+
+PX_SIDE void handle_shell_give(process_t* c) {
+    uint32_t want = shell_devs;
+    shell_devs = 0;
+    if (!want) return;
+    htab_t* t = table_new();
+    if (!t) return;
+    uint32_t n = 0;
+    for (uint32_t k = DEV_KEYS; k <= DEV_SCREEN; k++) {
+        if (!(want & (1u << k))) continue;
+        kobj_t* o = dev_new(k);
+        if (!o) continue;
+        hent_t* s = &t->e[n];
+        do s->gen = (s->gen + 1) & GEN_MASK; while (!s->gen || !h_value(t, (int)n));
+        s->o = o;
+        s->rights = H_READ | H_DUP;             // its own: no H_TRANSFER
+        s->ogen = o->gen;
+        n++;
+    }
+    t->nstart = n;
+    c->ht = t;
+    kstack_set_owner(c->kernel_stack, c);       // the reaper lets its handles go
+    write_serial(PX_STR("[DEV] devices handed to the program as its start handles\n"));
 }
 
 // (px_ names: their jump tables go to the cold segment with them, .rodata.px*)
@@ -1105,6 +1411,9 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     case SYS_H_FDTAKE:    ret = h_fdtake(g, a); break;
     case SYS_H_TCPMOVE:   ret = h_tcpmove(g, a, (uint32_t)r->rsi); break;
     case SYS_H_TCPTAKE:   ret = h_tcptake(g, a); break;
+    case SYS_H_CAP:       ret = h_cap(g, (uint32_t)r->rdi, (uint32_t)r->rsi); break;
+    case SYS_H_DEV:       ret = h_dev(g, (uint32_t)r->rdi, (uint32_t)r->rsi); break;
+    case SYS_H_DEVIO:     ret = px_h_devio(g, a, r->rsi); break;
     default:              ret = chan_recv(g, a, r->rsi, r->rdx); break;
     }
     h_reap_now();               // close what dropped or revoked handles carried

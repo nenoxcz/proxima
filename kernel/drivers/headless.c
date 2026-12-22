@@ -13,6 +13,7 @@
 #include "terminal.h"
 #include "headless.h"
 #include "px_cold.h"
+#include "handle.h"
 
 #define COM1 0x3F8
 
@@ -44,6 +45,8 @@ PX_COLD static int headless_rx(void) {
         if (c == '\n' && prev == '\r') continue;   // \r\n: one Enter
         if (c == '\r') c = '\n';
         else if (c == 0x7F) c = '\b';
+        if (c == 0x1D) { handle_attention(); continue; }            // Ctrl-]: like F12
+        if ((px_dev_focus & 1) && handle_key_in(c)) continue;       // a program has the keys
         terminal_on_char(c);
     }
     terminal_headless_flush();   // the key's echo, or a prompt after a command

@@ -271,4 +271,33 @@ static inline long px_h_fdtake(long h) { return px_hcall(83, h, 0, 0, 0); }
 static inline long px_h_tcpmove(long sock, long rights) { return px_hcall(84, sock, rights, 0, 0); }
 static inline long px_h_tcptake(long h) { return px_hcall(85, h, 0, 0, 0); }
 
+// Dev Hop (stage 49): abilities and devices as handles. px_h_cap makes a
+// handle that lends some of this program's abilities (files, network);
+// whoever holds it (read right) may use them until it is closed, revoked or
+// expires, within its own entitlements, and never one it gave up. Programs
+// reach the keys, the pointer and the screen only through device handles,
+// which the console hands out (`run +keys +mouse +screen prog`); the keys and
+// pointer follow the input focus, which F12 takes back for the console.
+#define PX_KO_CAP 7
+#define PX_KO_DEV 8
+#define PX_CAP_LENDABLE 0x0B         /* files read, write, network */
+#define PX_DEV_KEYS    1
+#define PX_DEV_POINTER 2
+#define PX_DEV_SCREEN  3
+#define PX_DEV_CAMERA  4
+#define PX_DEV_MIC     5
+#define PX_DIO_INFO    1
+#define PX_DIO_READ    2
+#define PX_DIO_CAPTURE 3
+#define PX_DIO_RELEASE 4
+#define PX_EBADF   (-9)
+#define PX_EBUSY   (-16)
+#define PX_ENODEV  (-19)
+#define PX_ETIMEDOUT (-110)
+typedef struct { unsigned op, kind; int x, y, w, h; unsigned long buf; unsigned len, timeout_ms; } px_devio_t;
+typedef struct { short dx, dy; unsigned short buttons, pad; } px_ptr_ev_t;
+static inline long px_h_cap(long caps, long rights) { return px_hcall(86, caps, rights, 0, 0); }
+static inline long px_h_dev(long kind, long rights) { return px_hcall(87, kind, rights, 0, 0); }
+static inline long px_h_devio(long h, px_devio_t* d) { return px_hcall(88, h, (long)d, 0, 0); }
+
 #endif

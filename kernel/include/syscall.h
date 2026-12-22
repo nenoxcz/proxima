@@ -97,6 +97,7 @@ typedef struct {
 #define PX_ENAMETOOLONG 36
 #define PX_ENOTEMPTY 39
 #define PX_EINTR    4      // the program is being stopped
+#define PX_ENODEV  19      // no such device (stage 49)
 
 #define BATCH_MAX     64
 #define RING_SLOTS    64       // a power of two: slot = index & (RING_SLOTS-1)

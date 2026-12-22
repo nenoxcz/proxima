@@ -6,6 +6,9 @@
 // Stage 47 (Pass Hop): file handles, open files and TCP listeners moved
 // between processes, the last part handed to a child kept in PBOX with no
 // network ability.
+// Stage 49 (Dev Hop): abilities lent as handles to a child with no network
+// ability: used, revoked, expired, closed, and never bringing back one the
+// child gave up; device handles are the console's to make.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -223,6 +226,86 @@ static void pass_tests(void) {
     rmdir("/PBOX");
 }
 
+
+// Stage 49: a child started without CAP_NET (and that gave up writing
+// files), lent abilities through handles
+static int lend_child(long ch, int* hs, unsigned nh) {
+    who = "HLEND";
+    char buf[64];
+    check(nh == 1, "got one handle", nh);
+    px_hinfo_t in;
+    check(px_h_info(hs[0], &in) == 0 && in.kind == PX_KO_CAP && in.rights == (PX_H_READ | PX_H_TRANSFER), "an ability handle, read and pass-on rights", (long)in.rights);
+    long rtt = px_ping(0x0A000202, 1000);
+    check(rtt >= 0, "ping works with the lent network ability", rtt);
+    long t = px_tcp_listen(47021);
+    check(t >= 0 && px_tcp_close(t) == 0, "so does a TCP listener", t);
+    send_text(ch, "using", 0, 0);
+    unsigned k = 8;
+    long n = recv_text(ch, buf, sizeof buf, hs, &k, 5000);
+    check(n > 0 && !strcmp(buf, "revoked"), "parent revoked it", n);
+    check(px_ping(0x0A000202, 1000) == PX_EPERM, "revoked: no network at once", 0);
+    send_text(ch, "next", 0, 0);
+    k = 8;
+    n = recv_text(ch, buf, sizeof buf, hs, &k, 5000);
+    check(n > 0 && !strcmp(buf, "ttl") && k == 1, "one that lasts 300 ms", k);
+    check(px_ping(0x0A000202, 1000) >= 0, "the 300 ms one works", 0);
+    usleep(400000);
+    check(px_ping(0x0A000202, 1000) == PX_EPERM, "and stops when it expires", 0);
+    send_text(ch, "expired", 0, 0);
+    k = 8;
+    n = recv_text(ch, buf, sizeof buf, hs, &k, 5000);
+    check(n > 0 && !strcmp(buf, "more") && k == 2, "a network handle and a file-writing one", k);
+    check(px_ping(0x0A000202, 1000) >= 0, "network again", 0);
+    check(px_h_close(hs[0]) == 0 && px_ping(0x0A000202, 1000) == PX_EPERM, "closing the handle ends it", 0);
+    check(px_create("/HLEND.TXT", 0) == PX_EPERM, "it gave writing up: the handle can't give it back", 0);
+    printf("HLEND done, failures %d\n", failures);
+    send_text(ch, failures ? "lend failed" : "lend ok", 0, 0);
+    return failures ? 1 : 0;
+}
+
+// Stage 49 in the parent
+static void lend_tests(void) {
+    char buf[64];
+    px_hinfo_t in;
+    check(px_h_cap(0x10, PX_H_READ) == -22 && px_h_cap(0, PX_H_READ) == -22, "only file and network abilities can be lent", 0);
+    long net = px_h_cap(0x08, PX_H_READ | PX_H_TRANSFER | PX_H_DUP | PX_H_REVOKE);
+    check(net > 0 && px_h_info(net, &in) == 0 && in.kind == PX_KO_CAP, "network ability as a handle", net);
+    check(px_h_dev(PX_DEV_KEYS, PX_H_READ) == PX_EPERM && px_h_dev(PX_DEV_CAMERA, PX_H_READ) == PX_EPERM, "device handles are the console's to make", 0);
+    int ends[2];
+    px_chan_create(ends);
+    // no network ability (0x08) for the child
+    px_spawn_t so = { 0, 0xFFFF & ~0x08u, 0, 1, { ends[1] }, { PX_H_READ | PX_H_WRITE } };
+    long kid = px_h_spawn("/chandle.elf", &so);
+    check(kid > 0, "child without network ability started", kid);
+    px_h_close(ends[1]);
+    unsigned nh = 0;
+    send_text(ends[0], "lend", 0, 0);
+    long n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "ready"), "child checked it has no network", n);
+    long give = px_h_restrict(net, PX_H_READ | PX_H_TRANSFER, 0);
+    int hv[2] = { (int)give, 0 };
+    check(send_text(ends[0], "go", hv, 1) > 0, "lent it the network ability", 0);
+    n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "using"), "it uses it", n);
+    check(px_h_revoke(net) == 0, "revoked", 0);
+    send_text(ends[0], "revoked", 0, 0);
+    n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "next"), "it saw the network go", n);
+    long net2 = px_h_cap(0x08, PX_H_READ | PX_H_TRANSFER | PX_H_DUP);
+    hv[0] = (int)px_h_restrict(net2, PX_H_READ | PX_H_TRANSFER, 300);
+    send_text(ends[0], "ttl", hv, 1);
+    n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "expired"), "the 300 ms one ran out there", n);
+    hv[0] = (int)px_h_restrict(net2, PX_H_READ | PX_H_TRANSFER, 0);
+    hv[1] = (int)px_h_cap(0x02, PX_H_READ | PX_H_TRANSFER);
+    send_text(ends[0], "more", hv, 2);
+    n = recv_text(ends[0], buf, sizeof buf, 0, &nh, 10000);
+    check(n > 0 && !strcmp(buf, "lend ok"), "its checks passed", n);
+    check(px_h_wait(kid, 10000) == 0, "it exited", 0);
+    px_h_close(net2);
+    px_h_close(ends[0]);
+}
+
 static int child(long ch) {
     who = "HCHILD";
     char buf[256];
@@ -233,6 +316,16 @@ static int child(long ch) {
         for (;;) usleep(20000);          // until the parent stops it
     }
     if (n >= 0 && !strncmp(buf, "pass", 4)) return pass_child(ch, buf, hs, nh);
+    if (n >= 0 && !strcmp(buf, "lend")) {
+        px_dropcap(0x02);               // gives writing files up for good
+        check(px_ping(0x0A000202, 1000) == PX_EPERM, "no network ability of its own", 0);
+        check(px_h_cap(0x08, PX_H_READ) == PX_EPERM, "can't lend what it doesn't have", 0);
+        send_text(ch, "ready", 0, 0);
+        nh = 8;
+        n = recv_text(ch, buf, sizeof buf, hs, &nh, 5000);
+        check(n > 0 && !strcmp(buf, "go"), "parent sends the handle", n);
+        return lend_child(ch, hs, nh);
+    }
     check(n >= 0 && !strncmp(buf, "test ", 5) && nh == 1, "got the test message and one handle", n);
     long stolen = strtol(buf + 5, 0, 10);
     long gift = nh ? hs[0] : -1;
@@ -375,6 +468,7 @@ int main(void) {
     check(w == 1, "wait says it was stopped", w);
 
     pass_tests();
+    lend_tests();
 
     unlink("/HBOX/NEW.TXT");
     check(px_h_at(d, "IN.TXT", PX_HAT_UNLINK, 0, 0) == 0, "delete through the handle", 0);
