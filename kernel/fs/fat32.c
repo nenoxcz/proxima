@@ -2065,6 +2065,7 @@ PX_PAD(free_chain_pad, 208)
 // encrypted (a fresh random value in its directory entry, fcrypt.h), the
 // file cache gets the plain contents, and a save into another keyed home
 // is refused (its user is not logged in, so it could only be stored plain).
+#define CRYPT_PIECE (256u * 1024)        // stage 57: bytes encrypted before their write goes out
 PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
     void* given = (flags & FSW_GIFT) ? (void*)data : NULL;
     if (len > FAT32_WRITE_MAX) return give_back(given, FSE_SPACE);
@@ -2109,28 +2110,50 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
     uint32_t first = 0;
     const uint8_t* plain = data;
     uint8_t nonce[7];
+    int cached = 0;                      // the file cache has the plain contents already
     attr = (uint8_t)((attr & ~FCRYPT_MARK) | (st > 0 && len ? FCRYPT_MARK : 0));
     if (len) {
         uint32_t n = (len + fat32_cluster_bytes - 1) / fat32_cluster_bytes;
         first = alloc_chain(n, c.scratch);
         if (!first) { rc = FSE_SPACE; goto out; }
         if (st > 0) {
-            uint8_t* enc = (uint8_t*)kmalloc(len);
-            if (!enc) { free_chain(first, c.scratch); rc = FSE_SPACE; goto out; }
-            if (!fcrypt_new(first, len, data, enc, nonce)) {   // logged out meanwhile
-                kfree(enc);
+            // Stage 57: in pieces, each written as soon as it is encrypted,
+            // so the disk works while the rest is encrypted. When the buffer
+            // is ours (given or joined) the file cache takes its plain copy
+            // first and the buffer is encrypted where it is: no second
+            // buffer, and nothing plain left to wipe.
+            uint8_t* enc = (uint8_t*)data;
+            if (c.own == data && c.own_len >= len) {
+                fcache_put_written(first, len, fat32_cluster_gen(first), data);
+                cached = 1;
+            } else {
+                enc = (uint8_t*)kmalloc(len);
+                if (!enc) { free_chain(first, c.scratch); rc = FSE_SPACE; goto out; }
+                plain_own = c.own;       // given or joined: ours to wipe
+                plain_len = c.own_len;
+                c.own = enc;             // what goes to the disk, freed when its writes end
+                c.own_len = len;
+                c.waits = 0;             // the caller's memory is not what is being written
+            }
+            uint8_t key[32];
+            if (!fcrypt_begin(first, len, nonce, key)) {   // logged out meanwhile
+                if (cached) fcache_forget_cluster(first);
                 free_chain(first, c.scratch);
                 rc = FSE_PERM;
                 goto out;
             }
-            plain_own = c.own;           // given or joined: ours to wipe
-            plain_len = c.own_len;
-            c.own = enc;                 // what goes to the disk, freed when its writes end
-            c.own_len = len;
-            c.waits = 0;                 // the caller's memory is not what is being written
+            uint32_t cl = first, done = 0, ok = 1;
+            while (done < len && ok) {
+                uint32_t n = len - done < CRYPT_PIECE ? len - done : CRYPT_PIECE;
+                fcrypt_piece(key, nonce, first, data + done, enc + done, n, done);
+                ok = write_chain(cl, enc + done, n, c.page);
+                done += n;
+                for (uint32_t k = 0; ok && done < len && k < n / fat32_cluster_bytes; k++) cl = fat32_next_cluster(cl);
+            }
+            crypto_wipe_bytes(key, sizeof key);
+            if (!ok) goto out;
             data = enc;
-        }
-        if (!write_chain(first, data, len, c.page)) goto out;
+        } else if (!write_chain(first, data, len, c.page)) goto out;
     }
 
     if (f->s.found) {
@@ -2163,11 +2186,12 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
     }
 
     if (old_cluster) free_later(old_cluster);
-    if (first) fcache_put_written(first, len, fat32_cluster_gen(first), plain);
+    if (first && !cached) fcache_put_written(first, len, fat32_cluster_gen(first), plain);
     __atomic_add_fetch(&fat32_files_written, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&fat32_bytes_written, len, __ATOMIC_RELAXED);
     rc = FSE_OK;
 out:
+    if (rc != FSE_OK && cached && first) fcache_forget_cluster(first);
     if (plain_own) {
         crypto_wipe_bytes(plain_own, plain_len);
         kfree(plain_own);

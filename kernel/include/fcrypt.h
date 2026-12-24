@@ -41,9 +41,13 @@ int fcrypt_key(uint8_t out[32]);                // a copy of the key now, 1 if a
 // What a save to path is: 0 plain, 1 encrypted with the key now, -1 not
 // allowed (a home whose user is not logged in)
 int fcrypt_path(const char* path);
-// A new encrypted version: random value into nonce, data encrypted from in
-// to out (may be the same memory), and the version known for reading
-int fcrypt_new(uint32_t first, uint32_t size, const uint8_t* in, uint8_t* out, uint8_t nonce[7]);   // 0: no key now
+// A new encrypted version, in pieces (stage 57: a save writes each piece as
+// soon as it is encrypted): the version's random value into nonce, a copy of
+// the key (wipe it after) and the version known for reading; then each piece
+// encrypted from in to out (may be the same memory) at its offset (a multiple of 64)
+int fcrypt_begin(uint32_t first, uint32_t size, uint8_t nonce[7], uint8_t key[32]);   // 0: no key now
+void fcrypt_piece(const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
+                  const uint8_t* in, uint8_t* out, uint32_t len, uint64_t off);
 // Decrypt buf (bytes off .. off+len of the file at first/size) if that file
 // is a known encrypted version; 1 if it was
 int fcrypt_known(uint32_t first, uint32_t size, uint8_t* buf, uint32_t len, uint64_t off);

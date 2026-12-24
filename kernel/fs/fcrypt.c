@@ -138,19 +138,20 @@ PX_COLD int fcrypt_known(uint32_t first, uint32_t size, uint8_t* buf, uint32_t l
     return 1;
 }
 
-PX_COLD int fcrypt_new(uint32_t first, uint32_t size, const uint8_t* in, uint8_t* out, uint8_t nonce[7]) {
-    uint8_t key[32];
+PX_COLD int fcrypt_begin(uint32_t first, uint32_t size, uint8_t nonce[7], uint8_t key[32]) {
     random_bytes(nonce, 7);
     uint64_t fl = spin_lock_irqsave(&fr_lock);
     int ok = fkey_ok;
     memcpy(key, fkey, 32);
     spin_unlock_irqrestore(&fr_lock, fl);
-    if (ok) {
-        xor_at(key, nonce, first, in, out, size, 0);
-        add(first, size, nonce);
-    }
-    crypto_wipe(key, sizeof key);
+    if (ok) add(first, size, nonce);
+    else crypto_wipe(key, 32);
     return ok;           // 0: the user logged out meanwhile
+}
+
+PX_COLD void fcrypt_piece(const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
+                          const uint8_t* in, uint8_t* out, uint32_t len, uint64_t off) {
+    xor_at(key, nonce, first, in, out, len, off);
 }
 
 // --- Directory entries --------------------------------------------------------------
