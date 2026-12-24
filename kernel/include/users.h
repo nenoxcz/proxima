@@ -19,6 +19,9 @@ int users_locked(void);
 int users_any(void);
 // The home folder of uid ("/HOME/name"), its length; 0 for root or no such user
 int users_home(uint32_t uid, char* out, int cap);
+// Stage 55: who answers an app's question (consent.c): 0 the console is
+// locked; else the console's user and the uid its programs run as now
+int users_asker(uint32_t* uid, uint32_t* alt);
 
 // Every key typed at the console comes here first (the keyboard and the
 // serial console): passwords, account commands, the lock; the rest goes on

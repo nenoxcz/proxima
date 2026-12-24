@@ -15,6 +15,7 @@
 #include "px_cold.h"
 #include "users.h"
 #include "handle.h"
+#include "consent.h"
 
 #define COM1 0x3F8
 
@@ -27,6 +28,8 @@ PX_COLD void headless_start(void) {
     px_headless = 1;
     write_serial("[PROXIMA OS] No framebuffer, so running headless\r\n");
 }
+
+PX_COLD int headless_is_on(void) { return px_headless; }
 
 PX_COLD void headless_echo(char c) {
     uint64_t fl = spin_lock_irqsave(&serial_lock);
@@ -47,6 +50,7 @@ PX_COLD static int headless_rx(void) {
         if (c == '\r') c = '\n';
         else if (c == 0x7F) c = '\b';
         if (c == 0x1D) { handle_attention(); continue; }            // Ctrl-]: like F12
+        if (consent_asking && consent_key(c)) continue;             // stage 55: a question is up
         if ((px_dev_focus & 1) && handle_key_in(c)) continue;       // a program has the keys
         users_key(c);                                               // accounts first (stage 53)
     }

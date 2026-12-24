@@ -49,6 +49,10 @@ typedef struct {
 #define APP_ENT_ADMIN     0x20
 #define APP_ENT_CAPS      0x3F
 #define APP_ENT_FS_ALL    0x100           // not kept in its own folder (system tools)
+// Stage 55: devices it may ask the person for (SYS_ASK)
+#define APP_ENT_KEYS      0x200
+#define APP_ENT_POINTER   0x400
+#define APP_ENT_SCREEN    0x800
 
 // What SYS_APP_INFO returns
 typedef struct {

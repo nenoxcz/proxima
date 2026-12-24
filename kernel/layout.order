@@ -251,12 +251,12 @@ send_room
 close_locked
 spawn_elf_process
 elf_loader_pad
-spin_lock_slow.597
+spin_lock_slow.602
 hailmary_plan
 sched_now_ms
 sched_init_process
 sched_add
-spin_lock_slow.630
+spin_lock_slow.635
 schedule
 settle
 send_home
@@ -351,8 +351,8 @@ fcache_forget_cluster
 spin_lock_slow.456
 spin_lock_slow
 spin_lock_slow.579
-spin_lock_slow.600
-spin_lock_slow.679
+spin_lock_slow.605
+spin_lock_slow.684
 gdt
 ahci_slots
 free_count

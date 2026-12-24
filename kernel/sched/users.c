@@ -42,6 +42,7 @@
 #include "users.h"
 #include "fcrypt.h"
 #include "app.h"
+#include "consent.h"
 #include "../../third_party/monocypher/monocypher.h"
 
 #define U_MAX 16
@@ -279,6 +280,17 @@ PX_COLD int users_home(uint32_t uid, char* out, int cap) {
 PX_COLD int users_any(void) {
     users_load();
     return ucount > 0;
+}
+
+// Stage 55: who answers an app's question at the console. 0 when it is
+// locked; else *uid is the user logged in there (0 root) and *alt the uid
+// its programs run as now (0 while that user went admin)
+PX_COLD int users_asker(uint32_t* uid, uint32_t* alt) {
+    users_load();
+    if (ucount > 0 && sess < 0 && !elevated) return 0;
+    *uid = sess >= 0 ? utab[sess].uid : 0;
+    *alt = elevated ? 0 : *uid;
+    return 1;
 }
 
 PX_COLD int users_locked(void) {
@@ -737,6 +749,7 @@ PX_COLD static int c_userdel(const char* arg) {
     if (i < 0) { terminal_puts(PX_STR("No such user.\n")); return 0; }
     if (i == sess) { terminal_puts(PX_STR("Not the user who is logged in.\n")); return 0; }
     put_serial_name(PX_STR("removed"), utab[i].name);
+    uint32_t gone_uid = utab[i].uid;
     uint64_t fl = spin_lock_irqsave(&ulock);
     for (int k = i; k < ucount - 1; k++) utab[k] = utab[k + 1];
     ucount--;
@@ -744,6 +757,7 @@ PX_COLD static int c_userdel(const char* arg) {
     spin_unlock_irqrestore(&ulock, fl);
     if (sess > i) sess--;
     keyed_update();
+    consent_forget_uid(gone_uid);
     if (!users_save()) { terminal_puts(PX_STR("Could not save the change.\n")); return 0; }
     terminal_puts(PX_STR("Removed. Its home folder is still there (its encrypted files can't be read any more).\n"));
     return 1;
@@ -798,6 +812,12 @@ PX_COLD static int users_line(const char* line) {
     word(&a, cmd, sizeof cmd);
     while (*a == ' ') a++;
     if (!cmd[0]) return 0;
+    if (ueq(cmd, PX_STR("consent")) && !users_locked()) {   // stage 55: kept app decisions
+        terminal_putc('\n');
+        write_serial(PX_STR("[Term] > ")); write_serial(line); write_serial(PX_STR("\n"));
+        consent_cmd(a);
+        return 1;
+    }
     int acct = ueq(cmd, PX_STR("login")) || ueq(cmd, PX_STR("logout")) || ueq(cmd, PX_STR("useradd"))
             || ueq(cmd, PX_STR("passwd")) || ueq(cmd, PX_STR("userdel")) || ueq(cmd, PX_STR("users"))
             || ueq(cmd, PX_STR("admin"));

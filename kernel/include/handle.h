@@ -38,7 +38,9 @@ struct process;
 #define SYS_H_DEV       87   // device kind, rights: a device handle (console only: CAP_ADMIN)
 #define SYS_H_DEVIO     88   // h, px_devio_t*: read keys or pointer moves, capture the screen
 #define SYS_H_PROC      89   // pid, rights: handle to that running program (stage 51: needs CAP_KILL)
-#define SYS_H_END       90
+// Stage 55 (Ask Hop): ask the person at the console (consent.h)
+#define SYS_ASK         90   // kind (ASK_NET, ASK_DIR, ASK_DEV), path, rights or device: 0 or a handle
+#define SYS_H_END       91
 
 // Rights
 #define H_READ      0x001   // folder: open, list, stat; channel: receive; file: open to read

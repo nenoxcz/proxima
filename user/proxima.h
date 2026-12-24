@@ -303,4 +303,15 @@ static inline long px_h_devio(long h, px_devio_t* d) { return px_hcall(88, h, (l
 // number; needs the stop ability (CAP_KILL), its own or lent
 static inline long px_h_proc(long pid, long rights) { return px_hcall(89, pid, rights, 0, 0); }
 
+// Ask Hop (stage 55): ask the person at the console. PX_ASK_NET: the network
+// (an app entitled to it starts without it; its first network call also
+// asks); PX_ASK_DIR: a folder outside its own (path, PX_H_READ and/or
+// PX_H_WRITE): a folder handle on a yes; PX_ASK_DEV: a device it is entitled
+// to (PX_DEV_KEYS, _POINTER, _SCREEN): a device handle on a yes. A no is
+// PX_EPERM; a kept "always" or "never" answers at once.
+#define PX_ASK_NET 1
+#define PX_ASK_DIR 2
+#define PX_ASK_DEV 3
+static inline long px_ask(long kind, const char* path, long arg) { return px_hcall(90, kind, (long)path, arg, 0); }
+
 #endif

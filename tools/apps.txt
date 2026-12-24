@@ -7,7 +7,10 @@
 # tools and tests that use the whole disk). Admin is what may change the
 # read-only system files (programs, kernel, boot files); no program here has it.
 # A program not listed: the * line, with <name> its file name.
+# Stage 55: keys mouse screen are devices it may ask the person for (SYS_ASK);
+# an app (not fs-all) with net starts without it and asks first.
 kernel.elf     proxima.kernel        # (stage 45: the bootloader checks it; no entitlements)
 capp.elf       proxima.test.capp     fs-read fs-write
 capps.elf      proxima.test.capps    all fs-all
+cask.elf       proxima.test.cask     fs-read fs-write net keys screen
 *              proxima.<name>        all fs-all

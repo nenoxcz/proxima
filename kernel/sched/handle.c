@@ -48,6 +48,7 @@
 #include "net.h"
 #include "fcache.h"
 #include "fb.h"
+#include "consent.h"
 
 #define PX_EPIPE 32
 #define DEVQ 240                // bytes a device object queues (stage 49)
@@ -101,7 +102,8 @@ typedef struct chan {
 typedef struct { kobj_t* o; uint32_t rights, ogen, gen; uint64_t deadline; } hent_t;
 typedef struct htab { uint32_t key, nstart; hent_t e[HT_MAX]; } htab_t;
 
-struct pgate { kobj_t* jail; uint32_t ogen, rights; };
+struct pgate { kobj_t* jail; uint32_t ogen, rights; uint32_t ask; };
+#define PG_ASK_NET  1           // stage 55: entitled to the network, not asked yet this run
 
 PX_BSS_LATE static spinlock_t h_lock;
 PX_BSS_LATE2 static hrel_t* h_reap;      // carried things to close (h_lock)
@@ -477,8 +479,18 @@ PX_SIDE void handle_process_gone(process_t* p) {
 PX_SIDE void app_finish(process_t* c) {
     appid_t* a = app_of(c);
     c->caps &= a ? (a->ent & APP_ENT_CAPS) : (uint32_t)(CAP_FS_READ | CAP_FS_WRITE);
+    // stage 55: an app (not a system tool) starts without the network until
+    // the person says yes once (its first network call asks), or always
+    uint32_t ask = 0;
+    if (a && !(a->ent & APP_ENT_FS_ALL) && (c->caps & CAP_NET)) {
+        int d = consent_lookup(c->uid, a, ASK_NET, NULL, 0);
+        if (d <= 0) {
+            c->caps &= ~(uint32_t)CAP_NET;
+            if (!d) ask = PG_ASK_NET;
+        }
+    }
     c->caps_start = (uint8_t)c->caps;
-    if (c->pg) return;
+    if (c->pg) { c->pg->ask = ask; return; }
     char home[FS_PATH_MAX];
     int rc;
     if (a && (a->ent & APP_ENT_FS_ALL)) {
@@ -511,6 +523,7 @@ PX_SIDE void app_finish(process_t* c) {
     pg->jail = j;
     pg->ogen = j->gen;
     pg->rights = H_READ | H_WRITE | ((c->caps & CAP_SPAWN) ? H_EXEC : 0);
+    pg->ask = ask;
     memcpy(c->cwd, home, (size_t)len + 1);
     c->pg = pg;
     write_serial(PX_STR("[APP] "));
@@ -1181,6 +1194,17 @@ PX_SIDE static uint32_t lend_ceiling(process_t* g) {
     return c & CAP_LENDABLE;
 }
 
+// Stage 55: an app entitled to the network, not asked yet this run: ask the
+// person now (once a run, whatever the answer)
+PX_SIDE static int ask_net(process_t* g) {
+    uint32_t was = __atomic_fetch_and(&g->pg->ask, ~(uint32_t)PG_ASK_NET, __ATOMIC_ACQ_REL);
+    if (!(was & PG_ASK_NET)) return 0;          // another thread asked already
+    if (!consent_ask(g, app_of(g), ASK_NET, NULL, 0)) return 0;
+    __atomic_or_fetch(&g->caps, (uint32_t)CAP_NET, __ATOMIC_RELEASE);
+    g->caps_start |= CAP_NET;
+    return 1;
+}
+
 // The gate refused a call that needs `need`: do handles g holds lend the
 // rest? Counts the refusal when they don't.
 PX_SIDE int px_gate_more(process_t* g, uint32_t need) {
@@ -1201,7 +1225,9 @@ PX_SIDE int px_gate_more(process_t* g, uint32_t need) {
         spin_unlock_irqrestore(&h_lock, fl);
         lent &= lend_ceiling(g);
     }
-    if (!(need & ~(g->caps | lent))) return 1;
+    uint32_t miss = need & ~(g->caps | lent);
+    if (!miss) return 1;
+    if (miss == CAP_NET && g->pg && (g->pg->ask & PG_ASK_NET) && ask_net(g)) return 1;   // stage 55
     g->denied++;
     __atomic_add_fetch(&syscall_denied, 1, __ATOMIC_RELAXED);
     return 0;
@@ -1273,6 +1299,7 @@ void terminal_on_char(char c);                      // gui/terminal.c
 void wm_handle_mouse(int rel_x, int rel_y, int left_button);   // gui/wm.c
 
 PX_SIDE void handle_key_route(char c) {
+    if (consent_asking && consent_key(c)) return;  // stage 55: a question is up
     if ((px_dev_focus & 1) && handle_key_in(c)) return;
     users_key(c);                                   // accounts first (stage 53)
 }
@@ -1432,6 +1459,71 @@ PX_SIDE void handle_shell_give(process_t* c) {
     write_serial(PX_STR("[DEV] devices handed to the program as its start handles\n"));
 }
 
+// --- Stage 55 (Ask Hop): SYS_ASK -------------------------------------------------
+
+// A folder an app may ask for: not the whole disk, not the system's own
+// folders, not other apps' folders; a user's program only inside that
+// user's home (and not its APPS folder), root's nowhere under /HOME
+PX_SIDE static int ask_dir_ok(process_t* g, const char* path) {
+    if (!path[1]) return 0;
+    if (under(PX_STR("/SYSTEM"), 7, path) || under(PX_STR("/EFI"), 4, path) || under(PX_STR("/BOOT"), 5, path)
+        || under(PX_STR("/APPS"), 5, path)) return 0;
+    char home[FS_PATH_MAX];
+    int hl = users_home(g->uid, home, FS_PATH_MAX - 8);
+    if (!hl) return !under(PX_STR("/HOME"), 5, path);
+    if (!under(home, hl, path)) return 0;
+    memcpy(home + hl, PX_STR("/APPS"), 6);
+    return !under(home, hl + 5, path);
+}
+
+PX_SIDE static long h_ask(process_t* g, uint32_t kind, uint64_t up, uint32_t arg) {
+    appid_t* a = app_of(g);
+    if (!a) { g->denied++; return -PX_EPERM; }  // an unsigned program asks for nothing
+    if (kind == ASK_NET) {
+        if (g->caps & CAP_NET) return 0;
+        if (g->pg && (g->pg->ask & PG_ASK_NET) && ask_net(g)) return 0;
+        g->denied++;
+        return -PX_EPERM;
+    }
+    if (kind == ASK_DEV) {
+        // APP_ENT_KEYS, _POINTER, _SCREEN follow DEV_KEYS, _POINTER, _SCREEN
+        // (a shift, not a table: a table would land in .rodata)
+        uint32_t ent = (arg >= DEV_KEYS && arg <= DEV_SCREEN) ? (uint32_t)APP_ENT_KEYS << (arg - DEV_KEYS) : 0;
+        if (!ent) return (arg == DEV_CAMERA || arg == DEV_MIC) ? -PX_ENODEV : -PX_EINVAL;
+        if (!(a->ent & ent)) { g->denied++; return -PX_EPERM; }
+        if (arg == DEV_SCREEN && !fb) return -PX_ENODEV;
+        if (!consent_ask(g, a, ASK_DEV, NULL, arg)) { g->denied++; return -PX_EPERM; }
+        kobj_t* o = dev_new(arg);
+        if (!o) return -PX_ENOMEM;
+        return h_add(g, o, H_READ | H_DUP, 0);  // its own: no H_TRANSFER
+    }
+    if (kind != ASK_DIR) return -PX_EINVAL;
+    uint32_t rights = arg & (H_READ | H_WRITE), ent = 0;
+    if (!rights) return -PX_EINVAL;
+    if (rights & H_READ) ent |= APP_ENT_FS_READ;
+    if (rights & H_WRITE) ent |= APP_ENT_FS_WRITE;
+    if ((a->ent & ent) != ent) { g->denied++; return -PX_EPERM; }
+    char buf[FS_PATH_MAX], path[FS_PATH_MAX], up_path[FS_PATH_MAX];
+    long n = copy_str(buf, up, sizeof buf);
+    if (n < 0) return n;
+    if (fs_path_join(g->cwd, buf, path, FS_PATH_MAX) < 0) return -PX_ENAMETOOLONG;
+    if (!ask_dir_ok(g, path)) { g->denied++; return -PX_EPERM; }
+    fat32_info_t in;
+    int rc = fat32_lookup(path, &in, 0);
+    if (rc != FSE_OK) return px_fs_err(rc);
+    if (!(in.attr & 0x10)) return -PX_ENOTDIR;
+    int len = 0;
+    while (path[len]) { up_path[len] = up_ascii(path[len]); len++; }
+    up_path[len] = 0;
+    // a system tool that may use the whole disk already has it: no question
+    if (g->pg && !consent_ask(g, a, ASK_DIR, up_path, rights)) { g->denied++; return -PX_EPERM; }
+    kobj_t* o = obj_new(KO_DIR);
+    if (!o) return -PX_ENOMEM;
+    memcpy(o->dir.path, path, (size_t)len + 1);
+    o->dir.len = len;
+    return h_add(g, o, rights | H_DUP, 0);      // that folder only, and it can't hand it on
+}
+
 // (px_ names: their jump tables go to the cold segment with them, .rodata.px*)
 PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     process_t* me = current_process;
@@ -1466,6 +1558,7 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     case SYS_H_DEV:       ret = h_dev(g, (uint32_t)r->rdi, (uint32_t)r->rsi); break;
     case SYS_H_DEVIO:     ret = px_h_devio(g, a, r->rsi); break;
     case SYS_H_PROC:      ret = h_proc(g, a, (uint32_t)r->rsi); break;
+    case SYS_ASK:         ret = h_ask(g, (uint32_t)r->rdi, r->rsi, (uint32_t)r->rdx); break;
     default:              ret = chan_recv(g, a, r->rsi, r->rdx); break;
     }
     h_reap_now();               // close what dropped or revoked handles carried

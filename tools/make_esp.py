@@ -42,7 +42,8 @@ def make_dir_entry(name, ext, attr, cluster, size):
 
 # Stage 44: every program goes on the disk signed (tools/pxsign.c, tools/apps.txt)
 ENT_BITS = {"fs-read": 0x01, "fs-write": 0x02, "spawn": 0x04, "net": 0x08,
-            "kill": 0x10, "admin": 0x20, "all": 0x1F, "fs-all": 0x100}   # "all" leaves admin out (stage 45)
+            "kill": 0x10, "admin": 0x20, "all": 0x1F, "fs-all": 0x100,
+            "keys": 0x200, "mouse": 0x400, "screen": 0x800}   # "all" leaves admin out (stage 45); devices: stage 55
 
 def load_apps():
     apps = {}
@@ -414,7 +415,7 @@ def main():
     root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x01, vmtest_cluster, vmtest_size)
     # Programs built on mlibc, when they were built (see the Makefile)
     slot = 1
-    for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf", "capp.elf", "capps.elf", "cdev.elf"):
+    for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf", "capp.elf", "capps.elf", "cdev.elf", "cask.elf"):
         if os.path.exists(fname):
             cl, sz = allocate_file(read_program(fname))
             base, ext = fname.upper().split(".")
