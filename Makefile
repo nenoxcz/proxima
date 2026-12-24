@@ -237,6 +237,9 @@ $(SIGN_KEY): | $(PXSIGN)
 $(BUILD)/gen/px_keys.h: $(SIGN_KEY) $(PXSIGN)
 	@mkdir -p $(BUILD)/gen
 	$(PXSIGN) pubhdr $(SIGN_KEY) $@
+# Stage 56: the one kernel file allowed vector registers (ChaCha20 for the
+# home folder encryption); it runs only between sched_simd_begin and _end
+$(BUILD)/kernel/crypto/chacha_simd.o: KERNEL_CFLAGS := $(filter-out -mgeneral-regs-only,$(KERNEL_CFLAGS)) -msse2
 $(BUILD)/kernel/sched/appsig.o: $(BUILD)/gen/px_keys.h
 
 # Stage 48 (Lock Hop): UEFI Secure Boot. This machine's own PK, KEK and db
@@ -319,13 +322,20 @@ run-headless: proxima.img $(SB_RUN)
 
 # Host unit tests for pure kernel code (built with the host compiler)
 HOSTCC ?= cc
-test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test $(BUILD)/chacha_test $(BUILD)/crypto_test
+test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test $(BUILD)/chacha_test $(BUILD)/crypto_test $(BUILD)/chacha_fast_test
 	$(BUILD)/sched_plan_test
 	$(BUILD)/hailmary_test
 	$(BUILD)/fatname_test
 	$(BUILD)/string_test
 	$(BUILD)/chacha_test
 	$(BUILD)/crypto_test
+	$(BUILD)/chacha_fast_test
+
+# Stage 56: the kernel's vector ChaCha20 against Monocypher
+$(BUILD)/chacha_fast_test: tests/chacha_fast_test.c kernel/crypto/chacha_simd.c kernel/include/chacha_fast.h third_party/monocypher/monocypher.c
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -O2 -msse2 -std=gnu11 -Wall -Wextra -Wno-attributes -Ikernel/include -Ithird_party/monocypher \
+	    tests/chacha_fast_test.c third_party/monocypher/monocypher.c -o $@
 
 # libpxcrypto against published test vectors (tests/crypto_test.c)
 CRYPTO_TEST_SRC := tests/crypto_test.c user/crypto/px_crypto.c user/crypto/sha256.c \

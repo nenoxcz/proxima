@@ -20,6 +20,7 @@
 #include "px_cold.h"
 #include "serial.h"
 #include "fcrypt.h"
+#include "chacha_fast.h"
 #include "../../third_party/monocypher/monocypher.h"
 
 typedef struct {
@@ -55,7 +56,7 @@ PX_COLD static void xor_at(const uint8_t key[32], const uint8_t nonce[7], uint32
     memcpy(n + 4, nonce, 7);
     n[12] = (uint8_t)first; n[13] = (uint8_t)(first >> 8);
     n[14] = (uint8_t)(first >> 16); n[15] = (uint8_t)(first >> 24);
-    crypto_chacha20_x(out, in, len, key, n, off / 64);
+    px_chacha20_x(out, in, len, key, n, off / 64);      // stage 56: vector registers
 }
 
 // --- The table of versions --------------------------------------------------------

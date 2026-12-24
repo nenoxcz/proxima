@@ -50,7 +50,7 @@ ahci_read
 ahci_write
 ahci_write_pad
 find_cb
-spin_lock_slow.99
+spin_lock_slow.111
 e1000_send
 pci_for_each
 rtc_read
@@ -335,11 +335,11 @@ copy_user_string
 rd_put
 ring_drain
 syscall_init
-spin_lock_slow.101
-spin_lock_slow.143
-spin_lock_slow.150
-spin_lock_slow.200
-spin_lock_slow.247
+spin_lock_slow.113
+spin_lock_slow.155
+spin_lock_slow.162
+spin_lock_slow.212
+spin_lock_slow.259
 spin_lock_slow.451
 spin_lock_slow.470
 spin_lock_slow.512
@@ -352,7 +352,7 @@ spin_lock_slow.456
 spin_lock_slow
 spin_lock_slow.579
 spin_lock_slow.605
-spin_lock_slow.684
+spin_lock_slow.688
 gdt
 ahci_slots
 free_count

@@ -36,6 +36,7 @@
 #include "hailmary.h"
 #include "sched_plan.h"
 #include "sched.h"
+#include "chacha_fast.h"
 #include "futex.h"
 #include "syscall.h"
 #include "lapic.h"
@@ -600,6 +601,30 @@ static inline void fpu_arm(struct cpu* c) {
         __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | 8) : "memory");
         c->ts_set = 1;
     }
+}
+
+// Stage 56 (Fast Hop): the kernel borrows the vector registers on this core
+// (crypto/chacha_fast.c). Interrupts go off; the state of the program whose
+// registers these are is saved to its own area and no longer counts as
+// loaded, so its next vector instruction traps and loads it back (after
+// sched_simd_end sets CR0.TS again). Out of line and cold: nothing on a hot
+// path calls it.
+PX_COLD uint64_t sched_simd_begin(void) {
+    uint64_t fl;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) : : "memory");
+    struct cpu* c = this_cpu();
+    __asm__ volatile("clts" ::: "memory");
+    c->ts_set = 0;
+    if (c->fpu_live) {
+        fpu_save(c->fpu_live);
+        c->fpu_live = NULL;
+    }
+    return fl;
+}
+
+PX_COLD void sched_simd_end(uint64_t fl) {
+    fpu_arm(this_cpu());
+    if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
 // #NM: the program on this core used SSE/x87 for the first time this turn
