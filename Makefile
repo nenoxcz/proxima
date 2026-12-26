@@ -322,7 +322,7 @@ run-headless: proxima.img $(SB_RUN)
 
 # Host unit tests for pure kernel code (built with the host compiler)
 HOSTCC ?= cc
-test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test $(BUILD)/chacha_test $(BUILD)/crypto_test $(BUILD)/chacha_fast_test
+test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BUILD)/string_test $(BUILD)/chacha_test $(BUILD)/crypto_test $(BUILD)/chacha_fast_test $(BUILD)/poly1305_test
 	$(BUILD)/sched_plan_test
 	$(BUILD)/hailmary_test
 	$(BUILD)/fatname_test
@@ -330,6 +330,13 @@ test: $(BUILD)/sched_plan_test $(BUILD)/hailmary_test $(BUILD)/fatname_test $(BU
 	$(BUILD)/chacha_test
 	$(BUILD)/crypto_test
 	$(BUILD)/chacha_fast_test
+	$(BUILD)/poly1305_test
+
+# Stage 58: the 64-bit Poly1305 of sealed home files against Monocypher
+$(BUILD)/poly1305_test: tests/poly1305_test.c kernel/include/poly1305_64.h third_party/monocypher/monocypher.c
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -O2 -std=gnu11 -Wall -Wextra -Ikernel/include -Ithird_party/monocypher \
+	    tests/poly1305_test.c third_party/monocypher/monocypher.c -o $@
 
 # Stage 56: the kernel's vector ChaCha20 against Monocypher
 $(BUILD)/chacha_fast_test: tests/chacha_fast_test.c kernel/crypto/chacha_simd.c kernel/include/chacha_fast.h third_party/monocypher/monocypher.c

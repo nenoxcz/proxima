@@ -150,8 +150,16 @@ struct cpu* smp_this_cpu(void) {
     return this_cpu();
 }
 
+// The LAPIC timer fired: the armed shot is spent, so the scheduler must not
+// count on it any more. In count mode (no TSC deadline) a shot can come a
+// little before timer_deadline (the LAPIC and TSC rates are only measured),
+// and pick_timer would then keep a deadline no interrupt is left for: an idle
+// core with a sleeper never woke (stage 58). ~0 means the boot-time periodic
+// timer, which keeps running until the scheduler first arms a shot.
 void smp_timer_tick(void) {
-    this_cpu()->ticks++;
+    struct cpu* c = this_cpu();
+    c->ticks++;
+    if (c->timer_deadline != ~0ULL) c->timer_deadline = 0;
 }
 
 uint64_t tsc_per_ms = 0;

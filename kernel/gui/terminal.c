@@ -373,7 +373,7 @@ static int c_pwd(const char* a) {
 // at FILE +r -s +h: read-only, system, hidden (admin only)
 // Filler after c_attr (kernel/layout.order): keeps the commands after it
 // where stage 38 had them
-PX_PAD(c_attr_pad, 76)
+PX_PAD(c_attr_pad, 31)    // 76 before stage 58 (cat says when a home file changed)
 static int c_attr(const char* a) {
     if (!need(CAP_ADMIN)) return 0;
     char path[FS_PATH_MAX];
@@ -747,6 +747,11 @@ static int cmd_cat(const char* arg) {
     uint8_t* buf = (uint8_t*)kmalloc(size + 1);
     if (!buf) { terminal_puts("Out of memory.\n"); return 0; }
     uint32_t got = fcrypt_read_file(cluster, size, buf);
+    if (__builtin_expect(got != size, 0)) {          // stage 58: a home file changed on the disk
+        kfree(buf);
+        terminal_puts(PX_STR("Can't read it: changed on the disk, or not readable now.\n"));
+        return 0;
+    }
     uint32_t show = got > 2048 ? 2048 : got;
     for (uint32_t i = 0; i < show; i++) terminal_putc((char)buf[i]);
     if (show < size) terminal_puts("\n... (truncated)");

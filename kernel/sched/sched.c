@@ -306,6 +306,11 @@ void sched_add(process_t* p) {
     // Homed on the core that is creating it (a new thread next to its
     // creator): no IPI comes, and the creator may hold the core on a long
     // alone-timer. Cut that to one slice so the newcomer gets a turn soon.
+    // Interrupts stay off from the look to the store: the scheduler could
+    // otherwise run in between (and move this program to another core), arm
+    // or stop this core's timer, and then find timer_deadline promising an
+    // interrupt that will never come. A sleeper there would never wake.
+    uint64_t fl2 = irq_off();
     struct cpu* me = this_cpu();
     if (home == me->index && me->current) {
         uint64_t t = rdtsc(), want = t + SLICE_MS * tsc_ms();
@@ -315,6 +320,7 @@ void sched_add(process_t* p) {
             me->timer_deadline = want;
         }
     }
+    irq_restore(fl2);
 }
 
 // Free the user half of a page table tree and the PML4 itself

@@ -11,18 +11,36 @@
 // and mappings are the same as for any file. Reads from the disk are
 // decrypted before they reach the file cache or a caller; with nobody
 // logged in the files read as noise, and nobody can write into the home.
+//
+// Stage 58 (Veil Hop): inside the open home, names are stored encrypted
+// (fcrypt_name_enc: the same name in the same folder always gives the same
+// stored name, so lookups work), and a saved version is sealed
+// (FCRYPT_SEALED): its size on the disk is padded (fcrypt_disk_size), the
+// padding is keystream like the rest, and its last 64 bytes are the end
+// block: 48 encrypted bytes holding the real size (4 bytes little-endian,
+// then zeros), then a Poly1305 tag over the encrypted contents and those 48
+// bytes. Every read checks the tag before decrypting; a changed file, or one
+// under another key, is refused. Lookups and listings show the real size.
+// Versions written before stage 58 (only FCRYPT_MARK) still read as before.
 #ifndef PROXIMA_FCRYPT_H
 #define PROXIMA_FCRYPT_H
 #include <stdint.h>
+#include "fatname.h"
 #include "fat32.h"
 
 // In fat32_dirent_t.attr: contents encrypted. The FAT spec leaves this bit
 // (0x40) unused on disks; the driver keeps attr as it is when it adds an
 // entry, renames, sets the other attributes or rewrites a file
 #define FCRYPT_MARK 0x40
+#define FCRYPT_SEALED 0x80        // stage 58: padded, with the end block (with FCRYPT_MARK)
+#define FCRYPT_TAIL 64            // bytes of the end block
+#define FCRYPT_NAME_MAX 128       // bytes of a name inside the open home
 
 // There are users with a file key (fat32.c skips everything when 0)
 extern int fcrypt_on;
+// Stage 58: a home is open, so its paths and listings go through the names
+extern int fcrypt_names;
+extern int fcrypt_legacy;   // the open home has names stored as they are (before stage 58)
 
 // sched/users.c: the user whose home is /HOME/<name> has a file key;
 // the file system is up (accounts load)
@@ -45,12 +63,40 @@ int fcrypt_path(const char* path);
 // soon as it is encrypted): the version's random value into nonce, a copy of
 // the key (wipe it after) and the version known for reading; then each piece
 // encrypted from in to out (may be the same memory) at its offset (a multiple of 64)
-int fcrypt_begin(uint32_t first, uint32_t size, uint8_t nonce[7], uint8_t key[32]);   // 0: no key now
+int fcrypt_begin(uint32_t first, uint32_t disk, uint32_t len, uint8_t nonce[7], uint8_t key[32]);   // 0: no key now
 void fcrypt_piece(const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
                   const uint8_t* in, uint8_t* out, uint32_t len, uint64_t off);
-// Decrypt buf (bytes off .. off+len of the file at first/size) if that file
-// is a known encrypted version; 1 if it was
-int fcrypt_known(uint32_t first, uint32_t size, uint8_t* buf, uint32_t len, uint64_t off);
+// Stage 58: sealing. disk_size: the padded size for len (0: too big). The
+// tag goes over the encrypted contents in order (mac_add for each piece),
+// then seal_tail encrypts the last bytes base..disk (plain contents to len,
+// zeros after; base a multiple of the cluster size), fills in the end block
+// and finishes the tag.
+typedef struct { uint64_t opaque[12]; } fcrypt_mac_t;
+uint32_t fcrypt_disk_size(uint32_t len, uint32_t cluster_bytes);
+void fcrypt_mac_init(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first);
+void fcrypt_mac_add(fcrypt_mac_t* m, const uint8_t* p, uint32_t n);
+void fcrypt_seal_tail(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
+                      uint32_t disk, uint32_t len, uint32_t base, uint8_t* t);
+// The size to show for a sealed entry (its real size when known)
+uint32_t fcrypt_size(uint32_t cluster, uint32_t disk);
+// Decrypt the first len bytes of the file at first (as read from the disk)
+// if it is a known version: 1 done, 0 not ours, -1 refused (changed)
+int fcrypt_open_buf(uint32_t first, uint32_t len, uint8_t* buf);
+int fcrypt_open_pages(uint32_t first, uint32_t len, const uint64_t* phys);
+// Names: the stored form of name s (len bytes) in folder dir (its first
+// cluster) into out (at least 232 bytes), its length or -1; the name a
+// stored name s (n bytes) stands for, its length or 0 when it is not one
+int fcrypt_name_enc(uint32_t dir, const char* s, int len, char* out);
+int fcrypt_name_dec(uint32_t dir, const char* s, int n, char* out, int cap);
+// The plain name s in folder dir as the parsed name stored on the disk,
+// remembered for the next lookup. 0: not a valid name, or names not open.
+int fcrypt_name_stored(uint32_t dir, const char* s, int len, fat_name_t* out);
+int fcrypt_name_looks_stored(const char* s, int n);   // the shape of a stored name
+int fcrypt_name_plain(uint32_t dir, const char* s, int len, fat_name_t* out);  // a name outside the home, cached
+// The byte where the hidden part of a tidy path starts (0: not in the open home)
+int fcrypt_home_prefix(const char* path);
+// fat32.c: the last 64 bytes of the file at first whose size on the disk is disk
+int fat32_read_tail(uint32_t first, uint32_t disk, uint8_t out[64]);
 // The nonce of directory entry d (1 if it is marked)
 int fcrypt_entry_nonce(const fat32_dirent_t* d, uint8_t nonce[7]);
 void fcrypt_entry_put(fat32_dirent_t* d, const uint8_t nonce[7]);

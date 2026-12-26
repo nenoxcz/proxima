@@ -42,6 +42,8 @@ SECTIONS
         *(.bss.px_late2)   /* stage 44+: after every px_late variable */
         *(.bss.px_late3)   /* stage 50+: after every px_late2 variable */
         *(.bss.px_late4)   /* stage 53+: after every px_late3 variable */
+        *(.bss.px_late5)   /* stage 58+: after every px_late4 variable */
+        *(.bss.px_late6)   /* stage 58 name cache: after every px_late5 variable */
     } :data
 
     /* New code that runs rarely (PX_COLD: .text.px_cold) and its strings

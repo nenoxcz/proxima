@@ -283,7 +283,7 @@ PX_COLD static int isa_refused(const elf_src_t* src, const Elf64_Phdr* phdr, int
 // under QEMU the cmp open+read item moves by about 5% with that placement.
 // Change the size together with spawn_elf_process (tools/kernel_layout.sh).
 __attribute__((naked, used, section(".text.elf_loader_pad"))) static void elf_loader_pad(void) {
-    __asm__ volatile(".fill 4752, 1, 0xcc");   // + 4704 where spawn_elf_process was (stage 41: PX_SIDE)
+    __asm__ volatile(".fill 4736, 1, 0xcc");   // + 4704 where spawn_elf_process was (stage 41: PX_SIDE); stage 58: -16 for sched_add
 }
 
 // The line in the serial log for each program started (taken out of

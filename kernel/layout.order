@@ -339,7 +339,7 @@ spin_lock_slow.113
 spin_lock_slow.155
 spin_lock_slow.162
 spin_lock_slow.212
-spin_lock_slow.261
+spin_lock_slow.286
 spin_lock_slow.451
 spin_lock_slow.470
 spin_lock_slow.512
@@ -353,6 +353,11 @@ spin_lock_slow
 spin_lock_slow.579
 spin_lock_slow.605
 spin_lock_slow.688
+ahci_write_drain
+spin_lock_slow.224
+veil_pad
+terminal_post
+spin_lock_slow.582
 gdt
 ahci_slots
 free_count
