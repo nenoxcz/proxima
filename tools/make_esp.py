@@ -85,9 +85,39 @@ def read_signed(plain, signed):
     with open(plain, "rb") as f:
         return f.read()
 
+# Stage 61: KERNEL.ELF on the disk always has this many bytes (stage 60's
+# size): its symbols are left out (nothing reads them there) and zeros fill
+# it up to here before it is signed. The size moved three things that the
+# kernel's speed under QEMU swings with: the loader's memory for the file
+# (and so where everything after it goes), the clusters of every file after
+# it, and the kernel's own read of it at boot (heap). 12 KB more kernel made
+# stat in an encrypted home 13% slower with no code changed.
+KERNEL_FILE_BYTES = 470040
+
+def kernel_fixed(data):
+    import subprocess, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "k.elf")
+        dst = os.path.join(d, "s.elf")
+        with open(src, "wb") as f:
+            f.write(data)
+        subprocess.run([os.environ.get("STRIP", "llvm-strip-20"), "--strip-all", "-o", dst, src], check=True)
+        with open(dst, "rb") as f:
+            stripped = f.read()
+    trailer = len(sign("kernel.elf", stripped)) - len(stripped)
+    pad = KERNEL_FILE_BYTES - trailer - len(stripped)
+    assert pad >= 0, "kernel.elf without symbols is over %d bytes: raise KERNEL_FILE_BYTES" % KERNEL_FILE_BYTES
+    out = sign("kernel.elf", stripped + bytes(pad))
+    assert len(out) == KERNEL_FILE_BYTES
+    print("[make_esp] KERNEL.ELF: %d bytes of kernel, %d of filler" % (len(stripped), pad))
+    return out
+
 def read_program(fname):
     with open(fname, "rb") as f:
-        return sign(fname, f.read())
+        data = f.read()
+    if fname == "kernel.elf":
+        return kernel_fixed(data)
+    return sign(fname, data)
 
 def limine_pinned(kernel_data):
     """Stage 48: Limine with the kernel's BLAKE2B written into limine.conf

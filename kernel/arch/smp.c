@@ -17,6 +17,7 @@
 #include "px_cold.h"
 #include "syscall.h"
 #include "sched.h"
+#include "fcrypt.h"
 
 struct cpu cpus[SMP_MAX_CPUS] __attribute__((aligned(64)));
 int cpu_count = 1;
@@ -234,13 +235,23 @@ static inline void reload_cr3(void) {
 
 // What another core asked of this one (cpu.svc_req), out of line so that the
 // check below stays a load and a branch in every caller
-PX_COLD static void smp_serve(struct cpu* c, uint32_t req) {
+PX_LATE static void smp_serve_late(struct cpu* c, uint32_t req) {
     if ((req & SMP_SVC_DRAIN) && !pmm_drain_local()) req &= ~SMP_SVC_DRAIN;
+    if (req & SMP_SVC_CREW) {        // stage 61: another core's save or read wants help
+        __atomic_fetch_and(&c->svc_req, ~SMP_SVC_CREW, __ATOMIC_ACQ_REL);
+        req &= ~SMP_SVC_CREW;
+        fcrypt_crew_help();
+    }
     if (req & SMP_SVC_TLB) {
         reload_cr3();
         c->tlb_flushes++;
     }
     __atomic_fetch_and(&c->svc_req, ~req, __ATOMIC_RELEASE);   // only what was done
+}
+// stage 61: the body is smp_serve_late (.pxl_text); this stub keeps the old size here
+PX_COLD static void smp_serve(struct cpu* c, uint32_t req) {
+    PX_FILL(55);
+    smp_serve_late(c, req);
 }
 
 void smp_tlb_service(void) {

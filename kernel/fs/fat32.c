@@ -2279,7 +2279,7 @@ PX_COLD int fat32_read_tail(uint32_t first, uint32_t disk, uint8_t out[64]) {
 // is refused (its user is not logged in, so it could only be stored plain).
 #define CRYPT_PIECE (256u * 1024)        // stage 57: bytes encrypted before their write goes out
 #define CRYPT_INPLACE_MIN (256u * 1024)  // stage 58: smaller saves are padded in a new buffer
-PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
+PX_LATE static int crypt_write_late(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
     void* given = (flags & FSW_GIFT) ? (void*)data : NULL;
     if (len > FAT32_WRITE_MAX) return give_back(given, FSE_SPACE);
     int st = fcrypt_path(path);
@@ -2379,14 +2379,20 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
             fcrypt_mac_t m;
             fcrypt_mac_init(&m, key, nonce, first);
             uint32_t cl = first, done = 0, ok = 1;
+            int crew = fcrypt_crew_save(&m, key, nonce, first, data, enc, base);   // stage 61: idle cores help
             while (done < base && ok) {
                 uint32_t n = base - done < CRYPT_PIECE ? base - done : CRYPT_PIECE;
-                fcrypt_piece(key, nonce, first, data + done, enc + done, n, done);
-                fcrypt_mac_add(&m, enc + done, n);
+                if (crew) {
+                    fcrypt_crew_wait(&m, done + n);       // encrypted, and in the tag
+                } else {
+                    fcrypt_piece(key, nonce, first, data + done, enc + done, n, done);
+                    fcrypt_mac_add(&m, enc + done, n);
+                }
                 ok = write_chain(cl, enc + done, n, c.page);
                 done += n;
                 for (uint32_t k = 0; ok && k < n / fat32_cluster_bytes; k++) cl = fat32_next_cluster(cl);
             }
+            if (crew) fcrypt_crew_end();
             if (ok) {
                 fcrypt_seal_tail(&m, key, nonce, first, disk, len, base, t, gen);
                 ok = inplace ? write_chain_staged(cl, t, disk - base, c.page)   // copied: t can go now
@@ -2446,6 +2452,11 @@ out:
         kfree(plain_own);
     }
     return wend(&c, rc);
+}
+// stage 61: the body is crypt_write_late (.pxl_text); this stub keeps the old size here
+PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
+    PX_FILL(2814);
+    return crypt_write_late(path, data, len, flags);
 }
 
 // Stage 54: a save of 4 KB or more starts on a 4 KB boundary of the disk,

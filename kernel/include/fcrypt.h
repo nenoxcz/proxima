@@ -126,6 +126,18 @@ void fcrypt_map_forget(const char* user);
 // fat32.c: nobody holds the file system's lock now
 int fat32_lock_free(void);
 
+// Stage 61: other cores share the encryption and the tag of a big save
+// (fat32.c): crew_save posts the job (1) or leaves it to the caller (0); then
+// wait until the first upto bytes are encrypted and in the tag before each
+// piece goes out, and end.
+// crew_help: an idle core asked to help (arch/smp.c, interrupts off)
+int fcrypt_crew_save(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
+                     const uint8_t* in, uint8_t* out, uint32_t len);
+void fcrypt_crew_wait(fcrypt_mac_t* m, uint32_t upto);
+void fcrypt_crew_end(void);
+void fcrypt_crew_help(void);
+extern uint64_t fcrypt_crew_jobs, fcrypt_crew_chunks;
+
 // The readers of file contents call these in place of fat32's own
 uint32_t fcrypt_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out);
 int fcrypt_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys);

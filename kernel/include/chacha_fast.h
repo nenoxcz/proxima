@@ -12,6 +12,8 @@ uint64_t px_chacha20_djb(uint8_t* out, const uint8_t* in, size_t len,
 uint64_t px_chacha20_x(uint8_t* out, const uint8_t* in, size_t len,
                        const uint8_t key[32], const uint8_t nonce[24], uint64_t ctr);
 
+void px_chacha_ready(void);    // stage 61: pick SSE2 / AVX2 now (before cores share a job)
+
 // chacha_simd.c: only between sched_simd_begin and sched_simd_end
 void chacha_sse2(const uint32_t k[8], uint64_t ctr, const uint32_t n[2],
                  const uint8_t* in, uint8_t* out, size_t groups);   // 256 bytes a group

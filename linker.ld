@@ -45,6 +45,7 @@ SECTIONS
         *(.bss.px_late5)   /* stage 58+: after every px_late4 variable */
         *(.bss.px_late6)   /* stage 58 name cache: after every px_late5 variable */
         *(.bss.px_late7)   /* stage 59 home map: after every px_late6 variable */
+        *(.bss.px_late8)   /* stage 61 shared jobs: after every px_late7 variable */
     } :data
 
     /* New code that runs rarely (PX_COLD: .text.px_cold) and its strings
@@ -62,6 +63,9 @@ SECTIONS
         KEEP(*(.rodata.px_smap))
         __px_smap_sites_end = .;
         *(.rodata.px*)
+        /* stage 61+: after every older cold function and string */
+        *(.pxl_text*)
+        *(.pxl_rodata*)
     } :cold
 
     /* Segment edges for the page rights (kernel/arch/harden.c) */

@@ -24,6 +24,8 @@
 #include "px_cold.h"
 #include "serial.h"
 #include "sched.h"
+#include "smp.h"
+#include "lapic.h"
 #include "terminal.h"
 #include "fcrypt.h"
 #include "chacha_fast.h"
@@ -253,48 +255,308 @@ PX_COLD static void refused(const fent_t* e) {
     else write_serial(PX_STR("[VAULT] read refused: contents changed, or not this key\n"));
 }
 
+// --- Stage 61: other cores share the encryption --------------------------------------
+//
+// XChaCha20 under QEMU runs at about 190 MB/s on one core (stage 56), and
+// Poly1305 at about 570: together most of a big save's or read's time in the
+// open home. A save or read of 512 KB or more, in kernel memory, is cut in
+// 64 KB chunks that idle cores take as well: the core doing it posts the
+// job, asks the idle cores with an interrupt (SMP_SVC_CREW: they help from
+// smp_serve with interrupts off, so nothing else runs on them meanwhile,
+// and leave when no chunk is left), and takes chunks itself.
+// Poly1305 is h = (h + m_i) * r over the blocks in order, so it splits too:
+// the core that does a chunk also works out the chunk's own h_j from 0, and
+// the saving core joins them in order, h = h * r^n_j + h_j (r^4096 for a full
+// chunk, made once per job by squaring). The tag is the very same as one
+// core's: the format does not change. A save encrypts a chunk and then takes
+// h_j over its ciphertext; a read takes h_j over the ciphertext first and
+// then decrypts it where it is. The read's last chunk (whose last block runs
+// into the end block) stays with the reading core, which joins the rest,
+// adds that chunk to the tag itself, checks it and decrypts the chunk, and
+// wipes everything decrypted when the tag does not match. One job at a time;
+// with one core, or another job running, it all runs on the one core as
+// before.
+
+#define CREW_CHUNK (64u * 1024)
+#define CREW_MAX 2048                  // chunks: 128 MB
+#define CREW_MIN (512u * 1024)
+#define CREW_SAVE 1
+#define CREW_READ 2
+typedef struct {
+    uint8_t key[32], nonce[7];
+    uint32_t first;
+    const uint8_t* in;                 // contiguous: in -> out (may be the same)
+    uint8_t* out;
+    const uint64_t* phys;              // or pages (each 4 KB, decrypted where they are)
+    uint32_t len, n;
+    int mode;
+    uint64_t r[3];                     // the tag's r
+    uint32_t next;                     // the next chunk to take
+    uint32_t limit;                    // chunks below this may be taken
+    uint32_t users;                    // helpers inside
+    int active;
+    uint32_t helped;                   // chunks other cores did
+    uint32_t joined;                   // chunks joined into the tag (the posting core)
+    uint64_t rn[3];                    // r^4096
+    uint8_t done[CREW_MAX];
+    uint64_t hs[CREW_MAX][3];          // each chunk's h_j
+} crew_t;
+// On the heap, made at the first shared job, and the rest in .bss.px_late8:
+// in px_late7 they moved the home map's variables, and 51 KB in .bss moved the
+// cold code (either made encrypted-home stat 4-12% slower under QEMU)
+PX_BSS_LATE8 static crew_t* crew_p;
+#define crew (*crew_p)
+PX_BSS_LATE8 static int crew_busy;
+PX_BSS_LATE8 uint64_t fcrypt_crew_jobs, fcrypt_crew_chunks;
+
+PX_LATE static int kaddr(const void* p) { return (uint64_t)p >> 47 == 0x1FFFF; }
+
+// a = a * b mod 2^130 - 5 (limbs of 44, 44, 42 bits, as px_poly_blocks keeps h)
+PX_LATE static void pm_mul(uint64_t a[3], const uint64_t b[3]) {
+    uint64_t s1 = b[1] * (5 << 2), s2 = b[2] * (5 << 2);
+    unsigned __int128 d0 = (unsigned __int128)a[0] * b[0] + (unsigned __int128)a[1] * s2 + (unsigned __int128)a[2] * s1;
+    unsigned __int128 d1 = (unsigned __int128)a[0] * b[1] + (unsigned __int128)a[1] * b[0] + (unsigned __int128)a[2] * s2;
+    unsigned __int128 d2 = (unsigned __int128)a[0] * b[2] + (unsigned __int128)a[1] * b[1] + (unsigned __int128)a[2] * b[0];
+    uint64_t c = (uint64_t)(d0 >> 44), h0 = (uint64_t)d0 & PXP_M44, h1, h2;
+    d1 += c; c = (uint64_t)(d1 >> 44); h1 = (uint64_t)d1 & PXP_M44;
+    d2 += c; c = (uint64_t)(d2 >> 42); h2 = (uint64_t)d2 & PXP_M42;
+    h0 += c * 5; c = h0 >> 44; h0 &= PXP_M44;
+    h1 += c;
+    a[0] = h0; a[1] = h1; a[2] = h2;
+}
+// r^k
+PX_LATE static void pm_pow(const uint64_t r[3], uint32_t k, uint64_t out[3]) {
+    uint64_t x[3] = { r[0], r[1], r[2] };
+    out[0] = 1; out[1] = 0; out[2] = 0;
+    while (k) {
+        if (k & 1) pm_mul(out, x);
+        k >>= 1;
+        if (k) pm_mul(x, x);
+    }
+}
+// The chunk's h over its whole 16-byte blocks, from 0
+PX_LATE static void pm_part(const uint8_t* p, uint32_t n, uint64_t h[3]) {
+    px_poly_t t;
+    t.r[0] = crew.r[0]; t.r[1] = crew.r[1]; t.r[2] = crew.r[2];
+    t.h[0] = h[0]; t.h[1] = h[1]; t.h[2] = h[2];
+    px_poly_blocks(&t, p, n, 1ull << 40);
+    h[0] = t.h[0]; h[1] = t.h[1]; h[2] = t.h[2];
+}
+
+PX_LATE static uint32_t chunk_len(uint32_t i) {
+    uint32_t off = i * CREW_CHUNK;
+    return crew.len - off < CREW_CHUNK ? crew.len - off : CREW_CHUNK;
+}
+
+PX_LATE static void crew_chunk(uint32_t i) {
+    uint64_t off = (uint64_t)i * CREW_CHUNK;
+    uint32_t n = chunk_len(i);
+    uint64_t h[3] = { 0, 0, 0 };
+    if (crew.phys) {
+        for (uint32_t k = 0; k < n; k += 4096) {
+            uint32_t m = n - k < 4096 ? n - k : 4096;
+            uint8_t* pg = (uint8_t*)(crew.phys[(off + k) / 4096] + HHDM_OFFSET);
+            if (crew.mode == CREW_READ) pm_part(pg, m, h);
+            xor_at(crew.key, crew.nonce, crew.first, pg, pg, m, off + k);
+            if (crew.mode == CREW_SAVE) pm_part(pg, m, h);
+        }
+    } else {
+        if (crew.mode == CREW_READ) pm_part(crew.in + off, n, h);
+        xor_at(crew.key, crew.nonce, crew.first, crew.in + off, crew.out + off, n, off);
+        if (crew.mode == CREW_SAVE) pm_part(crew.out + off, n, h);
+    }
+    crew.hs[i][0] = h[0]; crew.hs[i][1] = h[1]; crew.hs[i][2] = h[2];
+    __atomic_store_n(&crew.done[i], 1, __ATOMIC_RELEASE);
+}
+
+// A chunk to do: its number, -1 none left
+PX_LATE static int crew_take(void) {
+    for (;;) {
+        if (!__atomic_load_n(&crew.active, __ATOMIC_ACQUIRE)) return -1;
+        uint32_t i = __atomic_load_n(&crew.next, __ATOMIC_ACQUIRE);
+        if (i >= crew.limit) return -1;
+        if (__atomic_compare_exchange_n(&crew.next, &i, i + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return (int)i;
+    }
+}
+
+// smp_serve on an idle core that was asked (interrupts off)
+PX_LATE void fcrypt_crew_help(void) {
+    if (!__atomic_load_n(&crew_p, __ATOMIC_ACQUIRE)) return;
+    __atomic_add_fetch(&crew.users, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&crew.active, __ATOMIC_SEQ_CST)) {
+        for (int i; (i = crew_take()) >= 0;) {
+            crew_chunk((uint32_t)i);
+            __atomic_add_fetch(&crew.helped, 1, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_sub_fetch(&crew.users, 1, __ATOMIC_SEQ_CST);
+}
+
+// Post a job of len bytes (in -> out, or the pages phys) for the tag m (just
+// made: nothing added yet) and ask the idle cores; 1 if it was posted (then
+// crew_wait and crew_end), 0: do it alone
+PX_LATE static int crew_begin(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
+                              const uint8_t* in, uint8_t* out, const uint64_t* phys, uint32_t len, int mode) {
+    if (len < CREW_MIN || cpus_online < 2 || !smp_percpu_ready) return 0;
+    if (!phys && (!kaddr(in) || !kaddr(out))) return 0;   // a program's memory: not in the other cores' page tables
+    px_poly_t* p = (px_poly_t*)m;
+    if (p->left || p->h[0] || p->h[1] || p->h[2]) return 0;
+    uint32_t n = (len + CREW_CHUNK - 1) / CREW_CHUNK;
+    if (n > CREW_MAX) return 0;
+    struct cpu* me = this_cpu();
+    uint64_t idle = 0;
+    for (int i = 0; i < cpu_count && i < 64; i++) {
+        struct cpu* c = &cpus[i];
+        if (c != me && c->online && !__atomic_load_n(&c->current, __ATOMIC_ACQUIRE)) idle |= 1ull << i;
+    }
+    if (!idle) return 0;
+    int z = 0;
+    if (!__atomic_compare_exchange_n(&crew_busy, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    if (!crew_p) {
+        crew_t* c = (crew_t*)kmalloc(sizeof *c);
+        if (!c) { __atomic_store_n(&crew_busy, 0, __ATOMIC_RELEASE); return 0; }
+        memset(c, 0, sizeof *c);
+        __atomic_store_n(&crew_p, c, __ATOMIC_RELEASE);
+    }
+    px_chacha_ready();
+    memcpy(crew.key, key, 32);
+    memcpy(crew.nonce, nonce, 7);
+    crew.first = first;
+    crew.in = in; crew.out = out; crew.phys = phys;
+    crew.len = len; crew.n = n; crew.mode = mode;
+    crew.r[0] = p->r[0]; crew.r[1] = p->r[1]; crew.r[2] = p->r[2];
+    memset(crew.done, 0, n);
+    crew.helped = 0;
+    crew.joined = 0;
+    __atomic_store_n(&crew.next, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&crew.limit, mode == CREW_READ ? n - 1 : n, __ATOMIC_RELAXED);
+    __atomic_store_n(&crew.active, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 64; i++) {
+        if (!(idle & (1ull << i))) continue;
+        __atomic_fetch_or(&cpus[i].svc_req, SMP_SVC_CREW, __ATOMIC_RELEASE);
+        lapic_send_ipi(cpus[i].lapic_id, LAPIC_RESCHED_VECTOR);
+    }
+    pm_pow(crew.r, CREW_CHUNK / 16, crew.rn);   // meanwhile
+    fcrypt_crew_jobs++;
+    return 1;
+}
+
+// Every chunk below upto bytes done (this core takes chunks meanwhile) and
+// joined into the tag m, in order
+PX_LATE static void crew_wait(fcrypt_mac_t* m, uint32_t upto) {
+    px_poly_t* p = (px_poly_t*)m;
+    uint32_t need = upto >= crew.len ? crew.limit : upto / CREW_CHUNK;
+    if (need > crew.limit) need = crew.limit;
+    while (crew.joined < need) {
+        uint32_t j = crew.joined;
+        if (!__atomic_load_n(&crew.done[j], __ATOMIC_ACQUIRE)) {
+            int i = crew_take();
+            if (i >= 0) crew_chunk((uint32_t)i);
+            else __asm__ volatile("pause");
+            continue;
+        }
+        uint32_t n = chunk_len(j);
+        if (n == CREW_CHUNK) pm_mul(p->h, crew.rn);
+        else { uint64_t rk[3]; pm_pow(crew.r, n / 16, rk); pm_mul(p->h, rk); }
+        p->h[0] += crew.hs[j][0]; p->h[1] += crew.hs[j][1]; p->h[2] += crew.hs[j][2];
+        crew.joined = j + 1;
+    }
+}
+
+PX_LATE static void crew_end(void) {
+    __atomic_store_n(&crew.active, 0, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&crew.users, __ATOMIC_SEQ_CST)) __asm__ volatile("pause");
+    fcrypt_crew_chunks += crew.helped;
+    crypto_wipe(crew.key, sizeof crew.key);
+    crypto_wipe(crew.r, sizeof crew.r);
+    crew.in = NULL; crew.out = NULL; crew.phys = NULL;
+    __atomic_store_n(&crew_busy, 0, __ATOMIC_RELEASE);
+}
+
+// The save path (fat32.c): the first len bytes (a multiple of 16) in -> out
+// and into the tag m, shared when it pays; then fcrypt_crew_wait before each
+// piece goes out (its bytes are then encrypted and in the tag) and
+// fcrypt_crew_end after
+PX_LATE int fcrypt_crew_save(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
+                             const uint8_t* in, uint8_t* out, uint32_t len) {
+    if (len % 16) return 0;
+    return crew_begin(m, key, nonce, first, in, out, NULL, len, CREW_SAVE);
+}
+PX_LATE void fcrypt_crew_wait(fcrypt_mac_t* m, uint32_t upto) { crew_wait(m, upto); }
+PX_LATE void fcrypt_crew_end(void) { crew_end(); }
+
 // Decrypt buf (the first len bytes of the file at first, as read from the
 // disk) if it is a known version: 1 done, 0 not one of ours, -1 refused
 // (sealed and changed, or read with the wrong size)
-PX_COLD int fcrypt_open_buf(uint32_t first, uint32_t len, uint8_t* buf) {
+PX_LATE static int open_buf_late(uint32_t first, uint32_t len, uint8_t* buf) {
     fent_t e;
     uint8_t key[32];
     if (!lookup(first, &e, key)) return 0;
-    int r = 1;
+    int r = 1, opened = 0;
     if (e.sealed) {
         fcrypt_mac_t m;
         fcrypt_mac_init(&m, key, e.nonce, first);
-        px_poly_update((px_poly_t*)&m, buf, len);
+        // Stage 61: idle cores take chunks (their part of the tag, then decrypted);
+        // the last one stays here
+        int shared = !(e.bad || e.held || e.len != len) && crew_begin(&m, key, e.nonce, first, buf, buf, NULL, len, CREW_READ);
+        if (shared) {
+            uint32_t last = (crew.n - 1) * CREW_CHUNK;
+            crew_wait(&m, len);
+            crew_end();
+            px_poly_update((px_poly_t*)&m, buf + last, len - last);
+            xor_at(key, e.nonce, first, buf + last, buf + last, len - last, last);
+            opened = 1;
+        } else {
+            px_poly_update((px_poly_t*)&m, buf, len);
+        }
         if (e.bad || e.held || e.len != len || !tail_ok(&m, key, &e, len)) r = -1;
         crypto_wipe(&m, sizeof m);
+        if (r < 0 && opened) crypto_wipe(buf, len);
     } else if (e.disk != len) {
         r = 0;                         // not this version's size: leave it
     }
-    if (r > 0) xor_at(key, e.nonce, first, buf, buf, len, 0);
+    if (r > 0 && !opened) xor_at(key, e.nonce, first, buf, buf, len, 0);
     else if (r < 0) refused(&e);
     crypto_wipe(key, sizeof key);
     return r;
 }
+// stage 61: the body is open_buf_late (.pxl_text); this stub keeps the old size here
+PX_COLD int fcrypt_open_buf(uint32_t first, uint32_t len, uint8_t* buf) {
+    PX_FILL(281);
+    return open_buf_late(first, len, buf);
+}
 
 // The same for a file read into pages (the file cache)
-PX_COLD int fcrypt_open_pages(uint32_t first, uint32_t len, const uint64_t* phys) {
+PX_LATE static int open_pages_late(uint32_t first, uint32_t len, const uint64_t* phys) {
     fent_t e;
     uint8_t key[32];
     if (!lookup(first, &e, key)) return 0;
-    int r = 1;
+    int r = 1, opened = 0;
     if (e.sealed) {
         fcrypt_mac_t m;
         fcrypt_mac_init(&m, key, e.nonce, first);
-        for (uint32_t i = 0; (uint64_t)i * 4096 < len; i++) {
+        int shared = !(e.bad || e.held || e.len != len) && crew_begin(&m, key, e.nonce, first, NULL, NULL, phys, len, CREW_READ);
+        uint32_t from = 0;
+        if (shared) {                  // stage 61: all but the last chunk on several cores
+            from = (crew.n - 1) * (CREW_CHUNK / 4096);
+            crew_wait(&m, len);
+            crew_end();
+            opened = 1;
+        }
+        for (uint32_t i = from; (uint64_t)i * 4096 < len; i++) {
             uint32_t n = len - i * 4096 < 4096 ? len - i * 4096 : 4096;
-            px_poly_update((px_poly_t*)&m, (uint8_t*)(phys[i] + HHDM_OFFSET), n);
+            uint8_t* pg = (uint8_t*)(phys[i] + HHDM_OFFSET);
+            px_poly_update((px_poly_t*)&m, pg, n);
+            if (shared) xor_at(key, e.nonce, first, pg, pg, n, (uint64_t)i * 4096);
         }
         if (e.bad || e.held || e.len != len || !tail_ok(&m, key, &e, len)) r = -1;
         crypto_wipe(&m, sizeof m);
+        if (r < 0 && opened)
+            for (uint32_t i = 0; (uint64_t)i * 4096 < len; i++) crypto_wipe((uint8_t*)(phys[i] + HHDM_OFFSET), 4096);
     } else if (e.disk != len) {
         r = 0;
     }
-    if (r > 0) {
+    if (r > 0 && !opened) {
         for (uint32_t i = 0; (uint64_t)i * 4096 < len; i++) {
             uint32_t n = len - i * 4096 < 4096 ? len - i * 4096 : 4096;
             uint8_t* pg = (uint8_t*)(phys[i] + HHDM_OFFSET);
@@ -305,6 +567,11 @@ PX_COLD int fcrypt_open_pages(uint32_t first, uint32_t len, const uint64_t* phys
     }
     crypto_wipe(key, sizeof key);
     return r;
+}
+// stage 61: the body is open_pages_late (.pxl_text); this stub keeps the old size here
+PX_COLD int fcrypt_open_pages(uint32_t first, uint32_t len, const uint64_t* phys) {
+    PX_FILL(439);
+    return open_pages_late(first, len, phys);
 }
 
 PX_BSS_LATE7 static uint64_t hgen;    // stage 59: the open home's last version number
@@ -1481,7 +1748,7 @@ PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
     return 1;
 }
 
-PX_COLD void fcrypt_lock(void) {
+PX_LATE static void lock_late(void) {
     if (__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) map_write(1);   // stage 59: the session ends here
     uint64_t fl = spin_lock_irqsave(&map_lock);
     __atomic_store_n(&map_on, 0, __ATOMIC_RELEASE);
@@ -1516,17 +1783,110 @@ PX_COLD void fcrypt_lock(void) {
     // one keep it until they let go: the user's programs end at logout)
     for (uint32_t i = 0; i < cap; i++) if (t[i].used) fcache_forget_cluster(t[i].cluster);
     if (t) { crypto_wipe(t, cap * sizeof(fent_t)); kfree(t); }
-    if (was) write_serial(PX_STR("[VAULT] home closed\n"));
+    if (was) {
+        write_serial(PX_STRL("[VAULT] home closed, shared jobs "));
+        write_serial_hex(fcrypt_crew_jobs);
+        write_serial(PX_STRL(" chunks by other cores "));
+        write_serial_hex(fcrypt_crew_chunks);
+        write_serial(PX_STRL("\n"));
+    }
+}
+// stage 61: the body is lock_late (.pxl_text); this stub keeps the old size here
+PX_COLD void fcrypt_lock(void) {
+    PX_FILL(572);
+    lock_late();
+}
+
+// `vault bench` (stage 61): save a 4 MB file in the open home, read it back
+// from the disk both ways the kernel does (into one buffer, into pages),
+// check every byte, and say how fast; then it goes
+PX_LATE static uint64_t vb_tsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return (uint64_t)hi << 32 | lo;
+}
+PX_LATE static void vb_rate(const char* what, uint32_t bytes, uint64_t cycles) {
+    terminal_puts(what);
+    uint64_t us = tsc_per_ms ? cycles * 1000 / tsc_per_ms : 0;
+    tputn(us ? (uint64_t)bytes / us : 0);         // bytes per us = MB/s
+    terminal_puts(PX_STRL(" MB/s "));
+    write_serial(PX_STRL("[VAULT] bench ")); write_serial(what);
+    write_serial_hex(us ? (uint64_t)bytes / us : 0); write_serial(PX_STRL("\n"));
+}
+PX_LATE static void vault_bench(void) {
+    const uint32_t len = 4u << 20;
+    char path[FS_PATH_MAX];
+    int o = 0;
+    for (int i = 0; fhome[i] && o < FS_PATH_MAX - 20; i++) path[o++] = fhome[i];
+    static const char nm[] __attribute__((section(".pxl_rodata"))) = "/vault-bench.bin";
+    for (int i = 0; nm[i]; i++) path[o++] = nm[i];
+    path[o] = 0;
+    uint8_t* want = (uint8_t*)kmalloc(len);
+    uint8_t* b = (uint8_t*)kmalloc(len);
+    uint64_t* ph = (uint64_t*)kmalloc((len / 4096) * 8);
+    uint32_t np = 0, bad = 0;
+    int ok = want && b && ph;
+    if (ok) {
+        uint64_t x = 0x9E3779B97F4A7C15ull ^ vb_tsc();
+        for (uint32_t i = 0; i < len; i += 8) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; memcpy(want + i, &x, 8); }
+        memcpy(b, want, len);
+        uint64_t j0 = fcrypt_crew_jobs, c0 = fcrypt_crew_chunks;
+        uint64_t t0 = vb_tsc();
+        ok = fat32_save(path, b, len, FSW_GIFT) == FSE_OK && fat32_sync();
+        uint64_t t1 = vb_tsc();
+        b = (uint8_t*)kmalloc(len);
+        fat32_info_t in;
+        ok = ok && b && fat32_lookup(path, &in, 0) == FSE_OK && in.size == len;
+        if (ok) {
+            vb_rate(PX_STRL("save+sync "), len, t1 - t0);
+            fcache_forget_cluster(in.cluster);
+            uint64_t t2 = vb_tsc();
+            uint32_t got = fcrypt_read_file(in.cluster, in.size, b);
+            uint64_t t3 = vb_tsc();
+            for (uint32_t i = 0; i < len; i++) bad += b[i] != want[i];
+            if (got != len) bad = len;
+            vb_rate(PX_STRL("read "), len, t3 - t2);
+            for (np = 0; np < len / 4096; np++) {
+                void* pg = pmm_alloc_page();
+                if (!pg) break;
+                ph[np] = (uint64_t)pg;
+            }
+            if (np == len / 4096) {
+                uint64_t t4 = vb_tsc();
+                int pok = fcrypt_read_pages(in.cluster, in.size, ph);
+                uint64_t t5 = vb_tsc();
+                for (uint32_t i = 0; pok && i < np; i++) {
+                    const uint8_t* pg = (const uint8_t*)(ph[i] + HHDM_OFFSET);
+                    for (uint32_t k = 0; k < 4096; k++) bad += pg[k] != want[i * 4096 + k];
+                }
+                if (!pok) bad = len;
+                vb_rate(PX_STRL("read into pages "), len, t5 - t4);
+            }
+            for (uint32_t i = 0; i < np; i++) { crypto_wipe((void*)(ph[i] + HHDM_OFFSET), 4096); pmm_free_page((void*)ph[i]); }
+            terminal_putc('\n');
+            terminal_puts(bad ? PX_STRL("Bench: the file read back differs.\n") : PX_STRL("Bench: every byte read back as saved. Other cores did "));
+            if (!bad) { tputn(fcrypt_crew_chunks - c0); terminal_puts(PX_STRL(" chunks of 64 KB in ")); tputn(fcrypt_crew_jobs - j0); terminal_puts(PX_STRL(" shared jobs.\n")); }
+            write_serial(PX_STRL("[VAULT] bench bad ")); write_serial_hex(bad);
+            write_serial(PX_STRL(" jobs ")); write_serial_hex(fcrypt_crew_jobs - j0);
+            write_serial(PX_STRL(" chunks ")); write_serial_hex(fcrypt_crew_chunks - c0); write_serial(PX_STRL("\n"));
+        }
+        fat32_delete(path, 0);
+    }
+    if (!ok) terminal_puts(PX_STRL("Bench: could not save or find the test file.\n"));
+    if (want) { crypto_wipe(want, len); kfree(want); }
+    if (b) { crypto_wipe(b, len); kfree(b); }
+    if (ph) kfree(ph);
 }
 
 // `vault`: the login check's result and the files kept closed; `vault
 // accept` opens them (the user knows why they changed: a backup put back)
-PX_COLD int fcrypt_vault_cmd(const char* arg) {
+PX_LATE static int vault_cmd_late(const char* arg) {
     while (*arg == ' ') arg++;
     if (!__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) {
         terminal_puts(PX_STR("No encrypted home folder is open: log in first.\n"));
         return 0;
     }
+    if (arg[0] == 'b' && arg[1] == 'e' && arg[2] == 'n') { vault_bench(); return 1; }
     int accept = arg[0] == 'a' && arg[1] == 'c' && arg[2] == 'c';
     uint32_t root = 0, held = 0, shown = 0;
     {
@@ -1568,6 +1928,11 @@ PX_COLD int fcrypt_vault_cmd(const char* arg) {
     }
     if (!accept && held) terminal_puts(PX_STR("To open them: vault accept\n"));
     return 1;
+}
+// stage 61: the body is vault_cmd_late (.pxl_text); this stub keeps the old size here
+PX_COLD int fcrypt_vault_cmd(const char* arg) {
+    PX_FILL(1063);
+    return vault_cmd_late(arg);
 }
 
 // userdel, and passwd NAME forget (a new key: the old map can't open): the map file goes

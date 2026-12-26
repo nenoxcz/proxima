@@ -12,6 +12,7 @@ struct process;
 #define SMP_PAGE_BATCH   16   // pages moved to or from the shared pool at once
 #define SMP_SVC_TLB    1u     // cpu.svc_req: flush the TLB
 #define SMP_SVC_DRAIN  2u     // cpu.svc_req: give cached free pages back
+#define SMP_SVC_CREW   4u     // cpu.svc_req: help encrypt (stage 61, fs/fcrypt.c)
 #define SMP_HEAP_CLASSES 10   // blocks of 32, 64, ... 16384 bytes (a kernel stack)
 #define SMP_HEAP_KEEP    32   // freed blocks a core keeps per size class
 

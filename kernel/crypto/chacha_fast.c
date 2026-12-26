@@ -106,6 +106,14 @@ PX_COLD static int choose(void) {
     return a < s ? 2 : 1;
 }
 
+// Stage 61: the choice made now, before other cores share a job (the self
+// check and the timing use buffers of their own, one core at a time)
+PX_LATE void px_chacha_ready(void) {
+    uint8_t k[32], n[8], b[64];
+    memset(k, 0, sizeof k); memset(n, 0, sizeof n); memset(b, 0, sizeof b);
+    if (!__atomic_load_n(&cf_state, __ATOMIC_ACQUIRE)) px_chacha20_djb(b, b, sizeof b, k, n, 0);
+}
+
 PX_COLD uint64_t px_chacha20_djb(uint8_t* out, const uint8_t* in, size_t len,
                                  const uint8_t key[32], const uint8_t nonce[8], uint64_t ctr) {
     int st = __atomic_load_n(&cf_state, __ATOMIC_ACQUIRE);

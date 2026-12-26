@@ -14,6 +14,14 @@
 #define PX_PAD(name, n) \
     __attribute__((naked, used, section(".text." #name))) static void name(void) { \
         __asm__ volatile(".fill " #n ", 1, 0xcc"); }
+// Stage 61+: new code and strings after all of the above (.pxl_text,
+// .pxl_rodata). A changed cold function moves there too and leaves a stub
+// of its old size (PX_FILL, then a jump to it), so that no older cold
+// function or string moves (under QEMU the file items swing with where code
+// lands; the kernel file's size is kept fixed too: tools/make_esp.py)
+#define PX_LATE __attribute__((cold, noinline, section(".pxl_text")))
+#define PX_STRL(s) ({ static const char px_strl_[] __attribute__((section(".pxl_rodata"))) = s; px_strl_; })
+#define PX_FILL(n) __asm__ volatile("jmp 1f\n\t.fill " #n ", 1, 0xcc\n1:")
 // A string literal kept in .rodata.px
 #define PX_STR(s) ({ static const char px_str_[] __attribute__((section(".rodata.px"))) = s; px_str_; })
 // A variable kept in .bss.px (last in .bss)
@@ -25,3 +33,4 @@
 #define PX_BSS_LATE5 __attribute__((section(".bss.px_late5")))  // stage 58+: after every PX_BSS_LATE4 variable
 #define PX_BSS_LATE6 __attribute__((section(".bss.px_late6")))  // stage 58 (name cache): after every PX_BSS_LATE5 variable
 #define PX_BSS_LATE7 __attribute__((section(".bss.px_late7")))  // stage 59 (home map): after every PX_BSS_LATE6 variable
+#define PX_BSS_LATE8 __attribute__((section(".bss.px_late8")))  // stage 61 (shared jobs): after every PX_BSS_LATE7 variable
