@@ -22,6 +22,12 @@
 // bytes. Every read checks the tag before decrypting; a changed file, or one
 // under another key, is refused. Lookups and listings show the real size.
 // Versions written before stage 58 (only FCRYPT_MARK) still read as before.
+//
+// Stage 59 (Map Hop): the end block also holds "PXV2" and the version's
+// number in the home (8 bytes after the size); the home's map
+// (/SYSTEM/<user>.VLT, fcrypt.c) keeps which version each name points at,
+// so the login check finds files deleted, swapped or put back from before.
+// Stage 58 end blocks (zeros there) still read.
 #ifndef PROXIMA_FCRYPT_H
 #define PROXIMA_FCRYPT_H
 #include <stdint.h>
@@ -63,7 +69,8 @@ int fcrypt_path(const char* path);
 // soon as it is encrypted): the version's random value into nonce, a copy of
 // the key (wipe it after) and the version known for reading; then each piece
 // encrypted from in to out (may be the same memory) at its offset (a multiple of 64)
-int fcrypt_begin(uint32_t first, uint32_t disk, uint32_t len, uint8_t nonce[7], uint8_t key[32]);   // 0: no key now
+int fcrypt_begin(uint32_t first, uint32_t disk, uint32_t len, uint8_t nonce[7], uint8_t key[32],
+                 uint64_t* gen);   // 0: no key now. Stage 59: the version's number into *gen
 void fcrypt_piece(const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
                   const uint8_t* in, uint8_t* out, uint32_t len, uint64_t off);
 // Stage 58: sealing. disk_size: the padded size for len (0: too big). The
@@ -76,7 +83,7 @@ uint32_t fcrypt_disk_size(uint32_t len, uint32_t cluster_bytes);
 void fcrypt_mac_init(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first);
 void fcrypt_mac_add(fcrypt_mac_t* m, const uint8_t* p, uint32_t n);
 void fcrypt_seal_tail(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
-                      uint32_t disk, uint32_t len, uint32_t base, uint8_t* t);
+                      uint32_t disk, uint32_t len, uint32_t base, uint8_t* t, uint64_t gen);
 // The size to show for a sealed entry (its real size when known)
 uint32_t fcrypt_size(uint32_t cluster, uint32_t disk);
 // Decrypt the first len bytes of the file at first (as read from the disk)
@@ -100,6 +107,19 @@ int fat32_read_tail(uint32_t first, uint32_t disk, uint8_t out[64]);
 // The nonce of directory entry d (1 if it is marked)
 int fcrypt_entry_nonce(const fat32_dirent_t* d, uint8_t nonce[7]);
 void fcrypt_entry_put(fat32_dirent_t* d, const uint8_t nonce[7]);
+
+// Stage 59 (home map, fcrypt.c): fat32.c tells the open home's map of each
+// entry added or rewritten in it (nm: its stored name) and each one that
+// goes; core 0's idle loop writes the map while fcrypt_map_due. vault: the
+// shell command; map_forget: the map file of a user goes (userdel, a reset key)
+extern int fcrypt_map_due;
+void fcrypt_map_put(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d);
+void fcrypt_map_drop(uint32_t dir, const fat_name_t* nm);
+void fcrypt_map_idle(void);
+int fcrypt_vault_cmd(const char* arg);
+void fcrypt_map_forget(const char* user);
+// fat32.c: nobody holds the file system's lock now
+int fat32_lock_free(void);
 
 // The readers of file contents call these in place of fat32's own
 uint32_t fcrypt_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out);

@@ -23,6 +23,8 @@
 #include "spinlock.h"
 #include "px_cold.h"
 #include "serial.h"
+#include "sched.h"
+#include "terminal.h"
 #include "fcrypt.h"
 #include "chacha_fast.h"
 #include "poly1305_64.h"
@@ -35,6 +37,8 @@ typedef struct {
     uint8_t gen, used, nonce[7];
     uint8_t sealed;            // stage 58 format (FCRYPT_SEALED)
     uint8_t bad;               // sealed, but its end block did not open with the key
+    uint8_t held;              // stage 59: kept closed by the home check (vault accept)
+    uint64_t vgen;             // stage 59: the version's number in the home (0: older format)
 } fent_t;
 
 PX_BSS_LATE4 int fcrypt_on;
@@ -56,6 +60,8 @@ PX_COLD void crypto_wipe_bytes(void* p, uint32_t n) { if (p) crypto_wipe(p, n); 
 PX_COLD void fcrypt_set_on(int on) { __atomic_store_n(&fcrypt_on, on, __ATOMIC_RELEASE); }
 
 PX_COLD static char up(char c) { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; }
+PX_COLD static int bdiff7(const uint8_t* a, const uint8_t* b) { uint8_t z = 0; for (int i = 0; i < 7; i++) z |= a[i] ^ b[i]; return z; }
+PX_COLD static int bdiff8(const uint8_t* a, const uint8_t* b) { return bdiff7(a, b) | (a[7] ^ b[7]); }
 
 // --- The cipher -------------------------------------------------------------------
 
@@ -111,7 +117,7 @@ PX_COLD static int grow_locked(void) {
     return 1;
 }
 
-PX_COLD static void add(uint32_t cluster, uint32_t disk, uint32_t len, int sealed, const uint8_t nonce[7]) {
+PX_COLD static void add(uint32_t cluster, uint32_t disk, uint32_t len, int sealed, const uint8_t nonce[7], uint64_t vg) {
     if (!cluster || !disk) return;
     uint8_t gen = fat32_cluster_gen(cluster);
     uint64_t fl = spin_lock_irqsave(&fr_lock);
@@ -126,6 +132,8 @@ PX_COLD static void add(uint32_t cluster, uint32_t disk, uint32_t len, int seale
         e->used = 1;
         e->sealed = (uint8_t)sealed;
         e->bad = 0;
+        e->held = 0;
+        e->vgen = vg;
         memcpy(e->nonce, nonce, 7);
     }
     spin_unlock_irqrestore(&fr_lock, fl);
@@ -197,10 +205,12 @@ PX_COLD void fcrypt_mac_add(fcrypt_mac_t* m, const uint8_t* p, uint32_t n) {
 // keystream, which looks like the rest), puts the real size in the end
 // block, and the tag over the contents and the end block at its end.
 PX_COLD void fcrypt_seal_tail(fcrypt_mac_t* m, const uint8_t key[32], const uint8_t nonce[7], uint32_t first,
-                              uint32_t disk, uint32_t len, uint32_t base, uint8_t* t) {
+                              uint32_t disk, uint32_t len, uint32_t base, uint8_t* t, uint64_t gen) {
     uint8_t* end = t + (disk - FCRYPT_TAIL - base);
     memset(end, 0, FCRYPT_TAIL);
     for (int i = 0; i < 4; i++) end[i] = (uint8_t)(len >> (8 * i));
+    end[4] = 'P'; end[5] = 'X'; end[6] = 'V'; end[7] = '2';            // stage 59: the version's number
+    for (int i = 0; i < 8; i++) end[8 + i] = (uint8_t)(gen >> (8 * i));
     xor_at(key, nonce, first, t, t, disk - 16 - base, base);
     if (len > base) px_poly_update((px_poly_t*)m, t, len - base);
     px_poly_update((px_poly_t*)m, end, FCRYPT_TAIL - 16);
@@ -208,15 +218,21 @@ PX_COLD void fcrypt_seal_tail(fcrypt_mac_t* m, const uint8_t key[32], const uint
 }
 
 // Open a sealed version's end block (read from the disk): its real size,
-// or -1 when it is not this version's under this key
-PX_COLD static int64_t tail_len(const uint8_t key[32], const fent_t* e, const uint8_t tail[FCRYPT_TAIL]) {
+// or -1 when it is not this version's under this key. Stage 59 end blocks
+// say "PXV2" and the version's number after the size (into *gen; 0 for a
+// stage 58 one, all zeros there)
+PX_COLD static int64_t tail_len(const uint8_t key[32], const fent_t* e, const uint8_t tail[FCRYPT_TAIL], uint64_t* gen) {
     uint8_t b[FCRYPT_TAIL - 16];
     xor_at(key, e->nonce, e->cluster, tail, b, sizeof b, e->disk - FCRYPT_TAIL);
     uint32_t len = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
     uint8_t z = 0;
-    for (uint32_t i = 4; i < sizeof b; i++) z |= b[i];
+    int v2 = b[4] == 'P' && b[5] == 'X' && b[6] == 'V' && b[7] == '2';
+    uint64_t g = 0;
+    for (int i = 7; i >= 0; i--) g = (g << 8) | b[8 + i];
+    for (uint32_t i = v2 ? 16 : 4; i < sizeof b; i++) z |= b[i];
     crypto_wipe(b, sizeof b);
     if (z || len > e->disk - FCRYPT_TAIL) return -1;
+    if (gen) *gen = v2 ? g : 0;
     return len;
 }
 
@@ -227,16 +243,14 @@ PX_COLD static int tail_ok(fcrypt_mac_t* m, const uint8_t key[32], const fent_t*
     if (!fat32_read_tail(e->cluster, e->disk, tail)) return 0;
     px_poly_update((px_poly_t*)m, tail, FCRYPT_TAIL - 16);
     px_poly_final((px_poly_t*)m, tag);
-    int ok = !crypto_verify16(tag, tail + FCRYPT_TAIL - 16) && tail_len(key, e, tail) == (int64_t)len;
-    write_serial(PX_STR(" tl ")); write_serial_hex((uint64_t)tail_len(key, e, tail));
-    write_serial(PX_STR(" len ")); write_serial_hex(len); write_serial(PX_STR(" disk ")); write_serial_hex(e->disk);
-    write_serial(PX_STR(" t0 ")); write_serial_hex(*(uint64_t*)tail); write_serial(PX_STR("\n"));
+    int ok = !crypto_verify16(tag, tail + FCRYPT_TAIL - 16) && tail_len(key, e, tail, NULL) == (int64_t)len;
     crypto_wipe(tag, sizeof tag);
     return ok;
 }
 
-PX_COLD static void refused(void) {
-    write_serial(PX_STR("[VAULT] read refused: contents changed, or not this key\n"));
+PX_COLD static void refused(const fent_t* e) {
+    if (e->held) write_serial(PX_STR("[VAULT] read refused: kept closed by the home check (vault accept)\n"));
+    else write_serial(PX_STR("[VAULT] read refused: contents changed, or not this key\n"));
 }
 
 // Decrypt buf (the first len bytes of the file at first, as read from the
@@ -251,13 +265,13 @@ PX_COLD int fcrypt_open_buf(uint32_t first, uint32_t len, uint8_t* buf) {
         fcrypt_mac_t m;
         fcrypt_mac_init(&m, key, e.nonce, first);
         px_poly_update((px_poly_t*)&m, buf, len);
-        if (e.bad || e.len != len || !tail_ok(&m, key, &e, len)) r = -1;
+        if (e.bad || e.held || e.len != len || !tail_ok(&m, key, &e, len)) r = -1;
         crypto_wipe(&m, sizeof m);
     } else if (e.disk != len) {
         r = 0;                         // not this version's size: leave it
     }
     if (r > 0) xor_at(key, e.nonce, first, buf, buf, len, 0);
-    else if (r < 0) refused();
+    else if (r < 0) refused(&e);
     crypto_wipe(key, sizeof key);
     return r;
 }
@@ -275,7 +289,7 @@ PX_COLD int fcrypt_open_pages(uint32_t first, uint32_t len, const uint64_t* phys
             uint32_t n = len - i * 4096 < 4096 ? len - i * 4096 : 4096;
             px_poly_update((px_poly_t*)&m, (uint8_t*)(phys[i] + HHDM_OFFSET), n);
         }
-        if (e.bad || e.len != len || !tail_ok(&m, key, &e, len)) r = -1;
+        if (e.bad || e.held || e.len != len || !tail_ok(&m, key, &e, len)) r = -1;
         crypto_wipe(&m, sizeof m);
     } else if (e.disk != len) {
         r = 0;
@@ -287,19 +301,22 @@ PX_COLD int fcrypt_open_pages(uint32_t first, uint32_t len, const uint64_t* phys
             xor_at(key, e.nonce, first, pg, pg, n, (uint64_t)i * 4096);
         }
     } else if (r < 0) {
-        refused();
+        refused(&e);
     }
     crypto_wipe(key, sizeof key);
     return r;
 }
 
-PX_COLD int fcrypt_begin(uint32_t first, uint32_t disk, uint32_t len, uint8_t nonce[7], uint8_t key[32]) {
+PX_BSS_LATE7 static uint64_t hgen;    // stage 59: the open home's last version number
+
+PX_COLD int fcrypt_begin(uint32_t first, uint32_t disk, uint32_t len, uint8_t nonce[7], uint8_t key[32], uint64_t* gen) {
     random_bytes(nonce, 7);
+    *gen = __atomic_add_fetch(&hgen, 1, __ATOMIC_RELAXED);
     uint64_t fl = spin_lock_irqsave(&fr_lock);
     int ok = fkey_ok;
     memcpy(key, fkey, 32);
     spin_unlock_irqrestore(&fr_lock, fl);
-    if (ok) add(first, disk, len, 1, nonce);
+    if (ok) add(first, disk, len, 1, nonce, *gen);
     else crypto_wipe(key, 32);
     return ok;           // 0: the user logged out meanwhile
 }
@@ -363,14 +380,20 @@ PX_COLD int fcrypt_path(const char* path) {
 
 PX_COLD static void ec_wipe(void);
 
+// (fr_lock held) the name keys from fkey; stage 59: made before the login
+// scan, which reads the names with them before lookups use them
+PX_COLD static void name_keys_make(void) {
+    static const char m[] __attribute__((section(".rodata.px"))) = "proxima name tag v1";
+    static const char e[] __attribute__((section(".rodata.px"))) = "proxima name key v1";
+    crypto_blake2b_keyed(nmac, 32, fkey, 32, (const uint8_t*)m, sizeof m - 1);
+    crypto_blake2b_keyed(nenc, 32, fkey, 32, (const uint8_t*)e, sizeof e - 1);
+}
+
 PX_COLD static void names_on(void) {
     ec_wipe();     // names made with keys of an earlier home
     uint64_t fl = spin_lock_irqsave(&fr_lock);
     if (fkey_ok) {
-        static const char m[] __attribute__((section(".rodata.px"))) = "proxima name tag v1";
-        static const char e[] __attribute__((section(".rodata.px"))) = "proxima name key v1";
-        crypto_blake2b_keyed(nmac, 32, fkey, 32, (const uint8_t*)m, sizeof m - 1);
-        crypto_blake2b_keyed(nenc, 32, fkey, 32, (const uint8_t*)e, sizeof e - 1);
+        name_keys_make();
         __atomic_fetch_add(&fhome_gen, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&fcrypt_names, 1, __ATOMIC_RELEASE);
     }
@@ -531,10 +554,11 @@ PX_COLD int fcrypt_name_stored(uint32_t dir, const char* s, int len, fat_name_t*
     return 1;
 }
 
-PX_COLD int fcrypt_name_dec(uint32_t dir, const char* s, int n, char* out, int cap) {
+PX_COLD static int name_dec_with(const uint8_t mk[32], const uint8_t ek[32], uint32_t dir,
+                                 const char* s, int n, char* out, int cap) {
     uint32_t bytes = (uint32_t)n * 5 / 8;
     if (n < 52 || bytes % 16 || bytes > 16 + FCRYPT_NAME_MAX || (bytes * 8 + 4) / 5 != (uint32_t)n) return 0;
-    uint8_t b[16 + FCRYPT_NAME_MAX], mk[32], ek[32], nn[24], tag[16];
+    uint8_t b[16 + FCRYPT_NAME_MAX], nn[24], tag[16];
     uint32_t acc = 0, bits = 0, o = 0;
     for (int i = 0; i < n; i++) {
         char c = s[i];
@@ -548,7 +572,6 @@ PX_COLD int fcrypt_name_dec(uint32_t dir, const char* s, int n, char* out, int c
         if (bits >= 8) { b[o++] = (uint8_t)(acc >> (bits - 8)); bits -= 8; }
     }
     if (acc & ((1u << bits) - 1)) return 0;          // left-over bits must be zero
-    if (!name_keys(mk, ek)) return 0;
     uint32_t pl = bytes - 16;
     name_nonce(b, nn);
     crypto_chacha20_x(b + 16, b + 16, pl, ek, nn, 0);
@@ -563,10 +586,17 @@ PX_COLD int fcrypt_name_dec(uint32_t dir, const char* s, int n, char* out, int c
     } else {
         ok = 0;
     }
-    crypto_wipe(mk, sizeof mk);
-    crypto_wipe(ek, sizeof ek);
     crypto_wipe(b, sizeof b);
     return ok ? (int)len : 0;
+}
+
+PX_COLD int fcrypt_name_dec(uint32_t dir, const char* s, int n, char* out, int cap) {
+    uint8_t mk[32], ek[32];
+    if (!name_keys(mk, ek)) return 0;
+    int r = name_dec_with(mk, ek, dir, s, n, out, cap);
+    crypto_wipe(mk, sizeof mk);
+    crypto_wipe(ek, sizeof ek);
+    return r;
 }
 
 // Where the hidden part of path starts: the byte after "/HOME/<name>/" when
@@ -614,48 +644,609 @@ PX_COLD static uint32_t sizes_from_tails(void) {
         spin_unlock_irqrestore(&fr_lock, fl);
         if (!more) break;
         if (!take) continue;
-        int64_t len = fat32_read_tail(e.cluster, e.disk, tail) ? tail_len(key, &e, tail) : -1;
+        uint64_t g = 0;
+        int64_t len = fat32_read_tail(e.cluster, e.disk, tail) ? tail_len(key, &e, tail, &g) : -1;
         crypto_wipe(key, sizeof key);
         fl = spin_lock_irqsave(&fr_lock);
         fent_t* f = find_locked(e.cluster, 0);
         if (f && f->gen == e.gen) {
             if (len < 0) { f->bad = 1; bad++; }
-            else f->len = (uint32_t)len;
+            else { f->len = (uint32_t)len; f->vgen = g; }
         }
         spin_unlock_irqrestore(&fr_lock, fl);
     }
     return bad;
 }
 
-// --- Login and logout ---------------------------------------------------------------
+// --- Stage 59: the home's map -----------------------------------------------------
+//
+// The end blocks say whether each file is untouched; the map says whether
+// the home as a whole is: which names it has in which folders, and which
+// version of each. It is one file outside the home, /SYSTEM/<user>.VLT,
+// XChaCha20-Poly1305 under a key made from the home key: "PXHM", a version
+// byte, three zeros, the 24-byte nonce, the 16-byte tag, then encrypted:
+// the last version number, a flag word (bit 0: the session ended with a
+// logout), the count, and the records (mrec_t, 88 bytes each, sorted by
+// nothing). Every save in the home has a number one more than the one
+// before (hgen, in the end block, so it can't be changed without the key);
+// the map keeps, for each stored name (by its 16-byte tag, which already
+// binds the folder), the version it pointed at.
+//
+// While the home is open the map lives in memory, changed by every save,
+// delete, rename and new or removed folder in it (cold hooks in fat32.c),
+// and is written once changes pause (core 0's idle loop: the disk is
+// synced first, so the map never names a version the disk may lose) and at
+// logout. At login the home's entries (the login scan reads every end block
+// already) are held against it:
+// - a name the map has that is gone: deleted while away (or in the last
+//   moments before a power cut, when the session did not end with logout)
+// - a name pointing at another version whose number is not newer than the
+//   map's: an older version put back, or another file's contents: kept
+//   closed (refused like a changed file) until the user saves over it,
+//   deletes it or says `vault accept`
+// - a file the map does not have, with an old number: put back from
+//   before; kept closed. Two entries on one first cluster: a copy; both closed
+// - a folder whose name points at another folder: reported
+// Newer numbers are saves after the last map write (a power cut): taken as
+// they are. What the map can't see is the whole disk put back with its map
+// (that needs a counter the disk can't hold, docs/SECURITY_PLAN.md).
+// The cost while the home is open: a hash lookup per change in it, and a
+// map write (a sync and one small save) at most once a second after a pause.
 
-#define SCAN_DIRS 512
+#define MK_FILE 1
+#define MK_DIR  2
+#define MK_SEEN 0x40              // at login: an entry on the disk has this record
+#define MK_HELD 0x80              // kept closed (file)
+#define MNAME 47
+typedef struct {
+    uint8_t tag[16];              // the stored name's tag (binds folder and name)
+    uint32_t dir;                 // the folder it is in (first cluster)
+    uint32_t cluster;             // file: its first cluster (0: empty); folder: its own
+    uint64_t gen;                 // file: the version's number (0: before stage 59, or empty)
+    uint8_t nonce[7];             // file: the version's random value
+    uint8_t kind;                 // MK_FILE / MK_DIR, with MK_HELD
+    uint8_t nlen;
+    char name[MNAME];             // the plain name (cut), for the report
+} mrec_t;
+_Static_assert(sizeof(mrec_t) == 88, "mrec_t is the map file's record");
+
+#define MAP_HDR 48                // "PXHM" 1 0 0 0, nonce 24, tag 16, then 4 more to 8-align: hgen at 48
+#define MAP_PLAIN_HDR 16          // hgen 8, flags 4, count 4
+
+PX_BSS_LATE7 static mrec_t* mtab;            // open addressing by tag, backward-shift deletes
+PX_BSS_LATE7 static uint32_t mcap, mcount;
+PX_BSS_LATE7 static uint32_t* dtab;          // the home's folders (first clusters), the same way
+PX_BSS_LATE7 static uint32_t dcap, dcount;
+PX_BSS_LATE7 static spinlock_t map_lock;
+PX_BSS_LATE7 static int map_on;              // the map of the open home is in memory
+PX_BSS_LATE7 int fcrypt_map_due;             // changed since it was written (core 0's idle loop)
+PX_BSS_LATE7 static uint64_t map_changed_ms, map_saved_ms;
+PX_BSS_LATE7 static int map_busy;
+PX_BSS_LATE7 static uint8_t hmap_key[32];
+PX_BSS_LATE7 static char mpath[48];          // "/SYSTEM/<user>.VLT"
+PX_BSS_LATE7 static uint32_t chk_missing, chk_older, chk_held, chk_dirs, chk_moved, chk_new;
+PX_BSS_LATE7 static int chk_state;           // 0 no map yet, 1 read, 2 did not open, 3 none to check
+
+PX_COLD static uint32_t th(const uint8_t tag[16], uint32_t cap) {
+    uint32_t h = (uint32_t)tag[0] | (uint32_t)tag[1] << 8 | (uint32_t)tag[2] << 16 | (uint32_t)tag[3] << 24;
+    return (h ^ (h >> 13)) & (cap - 1);
+}
+PX_COLD static uint32_t ch(uint32_t c, uint32_t cap) {
+    uint32_t h = c * 0x9E3779B1u;
+    return (h ^ (h >> 15)) & (cap - 1);
+}
+PX_COLD static int tag_eq(const uint8_t* a, const uint8_t* b) {
+    uint8_t z = 0;
+    for (int i = 0; i < 16; i++) z |= a[i] ^ b[i];
+    return !z;
+}
+PX_COLD static int rec_used(const mrec_t* r) { return r->kind != 0; }
+
+// (map_lock held) the record for tag, or the free slot where it would go
+PX_COLD static mrec_t* m_find(const uint8_t tag[16]) {
+    if (!mcap) return NULL;
+    for (uint32_t i = th(tag, mcap), k = 0; k < mcap; k++, i = (i + 1) & (mcap - 1))
+        if (!rec_used(&mtab[i]) || tag_eq(mtab[i].tag, tag)) return &mtab[i];
+    return NULL;
+}
+PX_COLD static int m_grow(void) {
+    uint32_t cap = mcap ? mcap * 2 : 256;
+    if (cap > (1u << 20)) return 0;
+    mrec_t* t = (mrec_t*)kmalloc(cap * sizeof(mrec_t));
+    if (!t) return 0;
+    memset(t, 0, cap * sizeof(mrec_t));
+    mrec_t* old = mtab;
+    uint32_t oc = mcap;
+    mtab = t; mcap = cap;
+    for (uint32_t i = 0; i < oc; i++) if (rec_used(&old[i])) *m_find(old[i].tag) = old[i];
+    if (old) { crypto_wipe(old, oc * sizeof(mrec_t)); kfree(old); }
+    return 1;
+}
+PX_COLD static mrec_t* m_put(const mrec_t* r) {
+    if ((mcount + 1) * 4 > mcap * 3 && !m_grow()) return NULL;
+    mrec_t* s = m_find(r->tag);
+    if (!s) return NULL;
+    if (!rec_used(s)) mcount++;
+    *s = *r;
+    return s;
+}
+PX_COLD static void m_del(mrec_t* s) {
+    uint32_t i = (uint32_t)(s - mtab);
+    memset(s, 0, sizeof *s);
+    mcount--;
+    // Backward shift: the records after it in its run move up when they may
+    for (uint32_t j = (i + 1) & (mcap - 1); rec_used(&mtab[j]); j = (j + 1) & (mcap - 1)) {
+        uint32_t h = th(mtab[j].tag, mcap);
+        if (((j - h) & (mcap - 1)) >= ((j - i) & (mcap - 1))) {
+            mtab[i] = mtab[j];
+            memset(&mtab[j], 0, sizeof mtab[j]);
+            i = j;
+        }
+    }
+}
+PX_COLD static int d_has(uint32_t c) {
+    if (!dcap || c < 2) return 0;
+    for (uint32_t i = ch(c, dcap), k = 0; k < dcap && dtab[i]; k++, i = (i + 1) & (dcap - 1))
+        if (dtab[i] == c) return 1;
+    return 0;
+}
+PX_COLD static void d_add(uint32_t c) {
+    if (c < 2 || d_has(c)) return;
+    if ((dcount + 1) * 2 > dcap) {
+        uint32_t cap = dcap ? dcap * 2 : 64;
+        uint32_t* t = (uint32_t*)kmalloc(cap * 4);
+        if (!t) return;
+        memset(t, 0, cap * 4);
+        uint32_t* old = dtab, oc = dcap;
+        dtab = t; dcap = cap; dcount = 0;
+        for (uint32_t i = 0; i < oc; i++) if (old[i]) d_add(old[i]);
+        if (old) kfree(old);
+    }
+    uint32_t i = ch(c, dcap);
+    while (dtab[i]) i = (i + 1) & (dcap - 1);
+    dtab[i] = c;
+    dcount++;
+}
+PX_COLD static void d_del(uint32_t c) {
+    if (!dcap) return;
+    uint32_t i = ch(c, dcap);
+    while (dtab[i] && dtab[i] != c) i = (i + 1) & (dcap - 1);
+    if (!dtab[i]) return;
+    dtab[i] = 0;
+    dcount--;
+    for (uint32_t j = (i + 1) & (dcap - 1); dtab[j]; j = (j + 1) & (dcap - 1)) {
+        uint32_t h = ch(dtab[j], dcap);
+        if (((j - h) & (dcap - 1)) >= ((j - i) & (dcap - 1))) { dtab[i] = dtab[j]; dtab[j] = 0; i = j; }
+    }
+}
+
+// The 16-byte tag of a stored name (base32, at least 52 characters), 1 if
+// it has that shape
+PX_COLD static int b32v(uint32_t c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a');
+    if (c >= '2' && c <= '7') return (int)(c - '2') + 26;
+    return -1;
+}
+PX_COLD static int tag_of_units(const uint16_t* u, int n, uint8_t tag[16]) {
+    if (n < 52) return 0;
+    uint32_t acc = 0, bits = 0, o = 0;
+    for (int i = 0; i < n; i++) {
+        int v = b32v(u[i]);
+        if (v < 0) return 0;
+        if (o < 16) {
+            acc = (acc << 5) | (uint32_t)v;
+            bits += 5;
+            if (bits >= 8) { tag[o++] = (uint8_t)(acc >> (bits - 8)); bits -= 8; }
+        }
+    }
+    return o == 16;
+}
+PX_COLD static int tag_of_str(const char* s, int n, uint8_t tag[16]) {
+    uint16_t u[64];
+    if (n < 52) return 0;
+    for (int i = 0; i < 52; i++) u[i] = (uint8_t)s[i];
+    for (int i = 52; i < n; i++) if (b32v((uint8_t)s[i]) < 0) return 0;
+    return tag_of_units(u, 52, tag);
+}
+
+PX_COLD static void map_touch(void) {
+    map_changed_ms = sched_now_ms();
+    __atomic_store_n(&fcrypt_map_due, 1, __ATOMIC_RELEASE);
+}
+
+// A record for the entry d whose stored name is nm in folder dir
+PX_COLD static int rec_make(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d, mrec_t* r) {
+    memset(r, 0, sizeof *r);
+    if (!tag_of_units(nm->u, nm->n, r->tag)) return 0;
+    r->dir = dir;
+    r->cluster = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
+    if (d->attr & 0x10) {
+        r->kind = MK_DIR;
+    } else {
+        r->kind = MK_FILE;
+        if (fcrypt_entry_nonce(d, r->nonce) && r->cluster >= 2) {
+            fent_t e;
+            if (lookup(r->cluster, &e, NULL)) r->gen = e.vgen;
+        }
+    }
+    char s[240], p[FCRYPT_NAME_MAX + 1];
+    int n = nm->n < 239 ? nm->n : 239;
+    for (int i = 0; i < n; i++) s[i] = (char)nm->u[i];
+    s[n] = 0;
+    int pl = fcrypt_name_dec(dir, s, n, p, sizeof p);
+    if (pl > MNAME) pl = MNAME;
+    if (pl > 0) memcpy(r->name, p, (size_t)pl);
+    r->nlen = (uint8_t)(pl > 0 ? pl : 0);
+    crypto_wipe(p, sizeof p);
+    return 1;
+}
+
+// fat32.c, after an entry in the open home was added or rewritten (a save,
+// a new folder, a rename's new name)
+PX_COLD void fcrypt_map_put(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d) {
+    if (!__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) return;
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    int in = map_on && d_has(dir);
+    spin_unlock_irqrestore(&map_lock, fl);
+    mrec_t r;
+    if (!in || !rec_make(dir, nm, d, &r)) return;
+    fl = spin_lock_irqsave(&map_lock);
+    if (map_on) {
+        mrec_t* s = m_find(r.tag);
+        if (s && rec_used(s) && (s->kind & 3) == MK_DIR && s->cluster != r.cluster) d_del(s->cluster);
+        if (m_put(&r) && r.kind == MK_DIR) d_add(r.cluster);
+        map_touch();
+    }
+    spin_unlock_irqrestore(&map_lock, fl);
+    crypto_wipe(&r, sizeof r);
+}
+
+// fat32.c, as an entry in the open home goes (delete, rmdir, a rename's old name)
+PX_COLD void fcrypt_map_drop(uint32_t dir, const fat_name_t* nm) {
+    if (!__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) return;
+    uint8_t tag[16];
+    if (!tag_of_units(nm->u, nm->n, tag)) return;
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    if (map_on && d_has(dir)) {
+        mrec_t* s = m_find(tag);
+        if (s && rec_used(s) && s->dir == dir) {
+            if ((s->kind & 3) == MK_DIR) d_del(s->cluster);
+            m_del(s);
+            map_touch();
+        }
+    }
+    spin_unlock_irqrestore(&map_lock, fl);
+}
+
+// Write the map: the records as they are now, after a sync (so every
+// version it names is on the disk). clean: the session ends here (logout).
+PX_COLD static int map_write(int clean) {
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    if (!map_on || map_busy) { spin_unlock_irqrestore(&map_lock, fl); return 0; }
+    map_busy = 1;
+    uint32_t n = mcount, size = MAP_HDR + MAP_PLAIN_HDR + n * (uint32_t)sizeof(mrec_t);
+    spin_unlock_irqrestore(&map_lock, fl);
+    uint8_t* b = (uint8_t*)kmalloc(size + 64 * (uint32_t)sizeof(mrec_t));   // room for a few more meanwhile
+    if (!b) { map_busy = 0; return 0; }
+    uint8_t k[32], ad[8] = { 'P', 'X', 'H', 'M', 1, 0, 0, 0 };
+    fl = spin_lock_irqsave(&map_lock);
+    uint32_t got = 0, room = n + 64;
+    uint64_t g = __atomic_load_n(&hgen, __ATOMIC_RELAXED);
+    mrec_t* out = (mrec_t*)(b + MAP_HDR + MAP_PLAIN_HDR);
+    for (uint32_t i = 0; i < mcap && got < room; i++) if (rec_used(&mtab[i])) out[got++] = mtab[i];
+    __atomic_store_n(&fcrypt_map_due, 0, __ATOMIC_RELEASE);   // a change after this copy sets it again
+    memcpy(k, hmap_key, 32);
+    spin_unlock_irqrestore(&map_lock, fl);
+    uint8_t* p = b + MAP_HDR;
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(g >> (8 * i));
+    uint32_t flags = clean ? 1 : 0;
+    for (int i = 0; i < 4; i++) { p[8 + i] = (uint8_t)(flags >> (8 * i)); p[12 + i] = (uint8_t)(got >> (8 * i)); }
+    size = MAP_HDR + MAP_PLAIN_HDR + got * (uint32_t)sizeof(mrec_t);
+    memset(b, 0, MAP_HDR);
+    memcpy(b, ad, 8);
+    random_bytes(b + 8, 24);
+    crypto_aead_lock(p, b + 32, k, b + 8, ad, 8, p, size - MAP_HDR);
+    crypto_wipe(k, sizeof k);
+    fat32_sync();                         // every version the map names is on the disk first
+    uint32_t wf = FSW_ROOT | FSW_GIFT | FSW_ATTR_SET | ((uint32_t)(FAT_ATTR_RO | FAT_ATTR_SYS | FAT_ATTR_HIDDEN) << 24);
+    int rc = fat32_save(mpath, b, size, wf);
+    if (rc != FSE_OK) __atomic_store_n(&fcrypt_map_due, 1, __ATOMIC_RELEASE);   // try again later
+    map_saved_ms = sched_now_ms();
+    map_busy = 0;
+    return rc == FSE_OK;
+}
+
+// Core 0's idle loop while the map has changes: written once changes have
+// paused for 200 ms, and not more than once a second
+PX_COLD void fcrypt_map_idle(void) {
+    uint64_t now = sched_now_ms();
+    if (now - map_changed_ms < 200 || now - map_saved_ms < 1000) return;
+    if (!fat32_lock_free()) return;
+    map_write(0);
+}
+
+// Read the map file into the table: 1 read, 0 none, -1 did not open (*clean, *mg from it)
+PX_COLD static int map_read(int* clean, uint64_t* mg) {
+    fat32_info_t in;
+    if (fat32_lookup(mpath, &in, 0) != FSE_OK || (in.attr & 0x10)) return 0;
+    if (in.size < MAP_HDR + MAP_PLAIN_HDR || (in.size - MAP_HDR - MAP_PLAIN_HDR) % sizeof(mrec_t)) return -1;
+    uint8_t* b = (uint8_t*)kmalloc(in.size);
+    if (!b) return -1;
+    int r = -1;
+    uint8_t ad[8] = { 'P', 'X', 'H', 'M', 1, 0, 0, 0 };
+    if (fat32_read_file(in.cluster, in.size, b) == in.size && !bdiff8(b, ad)
+        && !crypto_aead_unlock(b + MAP_HDR, b + 32, hmap_key, b + 8, ad, 8, b + MAP_HDR, in.size - MAP_HDR)) {
+        uint8_t* p = b + MAP_HDR;
+        uint64_t g = 0;
+        for (int i = 7; i >= 0; i--) g = (g << 8) | p[i];
+        uint32_t flags = (uint32_t)p[8] | (uint32_t)p[9] << 8 | (uint32_t)p[10] << 16 | (uint32_t)p[11] << 24;
+        uint32_t cnt = (uint32_t)p[12] | (uint32_t)p[13] << 8 | (uint32_t)p[14] << 16 | (uint32_t)p[15] << 24;
+        if ((uint64_t)cnt * sizeof(mrec_t) == in.size - MAP_HDR - MAP_PLAIN_HDR) {
+            const mrec_t* rs = (const mrec_t*)(p + MAP_PLAIN_HDR);
+            uint64_t fl = spin_lock_irqsave(&map_lock);
+            for (uint32_t i = 0; i < cnt; i++) if ((rs[i].kind & 3) == MK_FILE || (rs[i].kind & 3) == MK_DIR) m_put(&rs[i]);
+            spin_unlock_irqrestore(&map_lock, fl);
+            *clean = flags & 1;
+            *mg = g;
+            r = 1;
+        }
+    }
+    crypto_wipe(b, in.size);
+    kfree(b);
+    return r;
+}
+
+// What the login scan saw of one entry inside the home
+typedef struct {
+    uint8_t tag[16];
+    uint32_t dir, cluster;
+    uint64_t gen;
+    uint8_t nonce[7], kind;       // MK_FILE / MK_DIR
+    uint8_t sealed, flags;        // flags: 1 held, 2 copy (cluster seen twice)
+    uint8_t nlen;
+    char name[MNAME];             // its plain name (cut)
+} mobs_t;
+
+#define SCAN_DIRS 4096
 struct scan {
     uint32_t dirs[SCAN_DIRS];
     int n, base;
     uint32_t files;
+    uint32_t cur;                 // the folder being listed
+    mobs_t* obs;
+    uint32_t on, ocap, obase;
 };
 
+PX_COLD static void obs_add(struct scan* s, const mobs_t* o) {
+    if (s->on == s->ocap) {
+        uint32_t cap = s->ocap ? s->ocap * 2 : 256;
+        mobs_t* t = (mobs_t*)kmalloc(cap * sizeof(mobs_t));
+        if (!t) return;
+        if (s->obs) { memcpy(t, s->obs, s->on * sizeof(mobs_t)); kfree(s->obs); }
+        s->obs = t;
+        s->ocap = cap;
+    }
+    s->obs[s->on++] = *o;
+}
+
+// Stage 59: the scan reads the stored names with the name keys made but
+// not yet in use (fcrypt_names still 0, so the listing hands over names as
+// stored): the map keeps each one's plain name for its report
 PX_COLD static int scan_cb(const char* name, int len, const fat32_dirent_t* d, uint32_t slot, void* x) {
     (void)slot;
     struct scan* s = (struct scan*)x;
-    if (!name) { s->n = s->base; return 0; }        // the folder changed: start it over
+    if (!name) { s->n = s->base; s->on = s->obase; return 0; }   // the folder changed: start it over
     // A name kept from before stage 58 is found only by a second search as it is
-    if (!fcrypt_name_looks_stored(name, len)) __atomic_store_n(&fcrypt_legacy, 1, __ATOMIC_RELAXED);
+    int stored = fcrypt_name_looks_stored(name, len);
+    if (!stored) __atomic_store_n(&fcrypt_legacy, 1, __ATOMIC_RELAXED);
     uint32_t c = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
+    mobs_t o;
+    memset(&o, 0, sizeof o);
+    int keep = stored && tag_of_str(name, len, o.tag);
+    if (keep) {
+        char p[FCRYPT_NAME_MAX + 1];
+        int pl = name_dec_with(nmac, nenc, s->cur, name, len, p, sizeof p);
+        if (pl > MNAME) pl = MNAME;
+        if (pl > 0) { memcpy(o.name, p, (size_t)pl); o.nlen = (uint8_t)pl; }
+        crypto_wipe(p, sizeof p);
+    }
+    o.dir = s->cur;
+    o.cluster = c;
     if (d->attr & 0x10) {
         if (c >= 2 && s->n < SCAN_DIRS) s->dirs[s->n++] = c;
         else if (c >= 2) __atomic_store_n(&fcrypt_legacy, 1, __ATOMIC_RELAXED);   // not looked at: may have some
-        return 0;
+        o.kind = MK_DIR;
+    } else {
+        uint8_t nonce[7];
+        o.kind = MK_FILE;
+        if (c >= 2 && d->file_size && fcrypt_entry_nonce(d, nonce)) {
+            int sealed = (d->attr & FCRYPT_SEALED) != 0;
+            fent_t e;
+            if (lookup(c, &e, NULL)) o.flags |= 2;          // another entry starts on this cluster: a copy
+            add(c, d->file_size, sealed ? 0 : d->file_size, sealed, nonce, 0);   // sealed: size and number from its end block
+            fcache_forget_cluster(c);     // a copy cached while locked holds the encrypted bytes
+            s->files++;
+            o.sealed = (uint8_t)sealed;
+            memcpy(o.nonce, nonce, 7);
+        }
     }
-    uint8_t nonce[7];
-    if (c >= 2 && d->file_size && fcrypt_entry_nonce(d, nonce)) {
-        int sealed = (d->attr & FCRYPT_SEALED) != 0;
-        add(c, d->file_size, sealed ? 0 : d->file_size, sealed, nonce);   // sealed: size from its end block
-        fcache_forget_cluster(c);     // a copy cached while locked holds the encrypted bytes
-        s->files++;
-    }
+    if (keep) obs_add(s, &o);
     return 0;
+}
+
+// The path of a record (from the map's own folder records), for the report
+PX_COLD static void rec_path(uint32_t root, const mrec_t* r, char* out, int cap) {
+    const mrec_t* chain[12];
+    int depth = 0;
+    uint32_t d = r->dir;
+    while (d != root && depth < 12) {
+        const mrec_t* up = NULL;
+        for (uint32_t i = 0; i < mcap && !up; i++)
+            if ((mtab[i].kind & 3) == MK_DIR && mtab[i].cluster == d) up = &mtab[i];
+        if (!up) break;
+        chain[depth++] = up;
+        d = up->dir;
+    }
+    int o = 0;
+    for (int i = 0; fhome[i] && o < cap - 1; i++) out[o++] = fhome[i];
+    if (d != root && o < cap - 4) { out[o++] = '/'; out[o++] = '.'; out[o++] = '.'; }
+    for (int k = depth; k >= 0; k--) {
+        const mrec_t* x = k ? chain[k - 1] : r;
+        if (o < cap - 1) out[o++] = '/';
+        for (int i = 0; i < x->nlen && o < cap - 1; i++) out[o++] = x->name[i];
+    }
+    out[o] = 0;
+}
+
+PX_COLD static void tputn(uint64_t v) {
+    char b[24];
+    int i = 23;
+    b[i] = 0;
+    do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    terminal_puts(b + i);
+}
+
+PX_COLD static void say_rec(uint32_t root, const char* what, const mrec_t* r, uint32_t* shown) {
+    if ((*shown)++ >= 8) return;
+    char p[160];
+    rec_path(root, r, p, sizeof p);
+    terminal_puts(PX_STR("  ")); terminal_puts(what); terminal_puts(p); terminal_putc('\n');
+    crypto_wipe(p, sizeof p);
+}
+
+// Hold the home's entries against its map; build the map anew from them
+PX_COLD static void home_check(struct scan* s, uint32_t root) {
+    int clean = 0;
+    uint64_t mg = 0;
+    int st = map_read(&clean, &mg);
+    chk_missing = chk_older = chk_held = chk_dirs = chk_moved = chk_new = 0;
+    chk_state = st > 0 ? 1 : st < 0 ? 2 : 0;
+    uint64_t top = mg;
+    uint32_t shown = 0;
+    int full = s->n < SCAN_DIRS;
+    // the version numbers from the end blocks
+    for (uint32_t i = 0; i < s->on; i++) {
+        mobs_t* o = &s->obs[i];
+        fent_t e;
+        if (o->kind == MK_FILE && o->sealed && lookup(o->cluster, &e, NULL)) o->gen = e.vgen;
+        if (o->gen > top) top = o->gen;
+        if (o->flags & 2)        // a copy: the first entry on that cluster is one too
+            for (uint32_t j = 0; j < i; j++) if (s->obs[j].cluster == o->cluster) s->obs[j].flags |= 2;
+    }
+    __atomic_store_n(&hgen, top, __ATOMIC_RELAXED);
+    if (st > 0) {
+        int head = 0;
+#define HEAD() do { if (!head) { head = 1; terminal_puts(PX_STR("Home check: your home folder changed since your last session.\n")); } } while (0)
+        for (uint32_t i = 0; i < s->on; i++) {
+            mobs_t* o = &s->obs[i];
+            mrec_t* r = m_find(o->tag);
+            if (o->flags & 2) {
+                o->flags |= 1; chk_new++;
+                if (r && rec_used(r)) r->kind |= MK_SEEN;
+                HEAD(); mrec_t t; memset(&t, 0, sizeof t); t.dir = o->dir; memcpy(t.name, o->name, o->nlen); t.nlen = o->nlen;
+                say_rec(root, PX_STR("Copied onto another file's contents, kept closed: "), &t, &shown);
+                continue;
+            }
+            if (r && rec_used(r)) {
+                r->kind |= MK_SEEN;
+                if (o->kind == MK_DIR) {
+                    if ((r->kind & 3) != MK_DIR) {
+                        chk_dirs++; HEAD(); say_rec(root, PX_STR("A file's name now leads to a folder: "), r, &shown);
+                    } else if (r->cluster != o->cluster) {
+                        chk_dirs++; HEAD(); say_rec(root, PX_STR("Folder now leads to another folder: "), r, &shown);
+                    }
+                    continue;
+                }
+                if ((r->kind & 3) == MK_DIR) {
+                    o->flags |= 1; chk_dirs++;
+                    HEAD(); say_rec(root, PX_STR("A folder's name now leads to a file, kept closed: "), r, &shown);
+                    continue;
+                }
+                int same = r->cluster == o->cluster && !bdiff7(r->nonce, o->nonce);
+                if (same) {
+                    if (r->kind & MK_HELD) { o->flags |= 1; chk_held++; }
+                } else if (o->sealed && o->gen > mg) {
+                    // saved after the map was written (a power cut): as it is
+                } else if (o->sealed) {
+                    o->flags |= 1; chk_older++;
+                    HEAD(); say_rec(root, PX_STR("Older or other version put back, kept closed: "), r, &shown);
+                } else if (clean) {
+                    chk_moved++; HEAD(); say_rec(root, PX_STR("Changed while you were away: "), r, &shown);
+                }
+                continue;
+            }
+            if (o->kind == MK_DIR || !o->sealed || o->gen > mg) continue;   // new since the map was written
+            // an old number under a name the map does not have: a rename the
+            // map missed (the same version, its old name gone), or put back
+            mrec_t* was = NULL;
+            for (uint32_t k = 0; k < mcap && !was; k++)
+                if ((mtab[k].kind & 3) == MK_FILE && !(mtab[k].kind & MK_SEEN) && mtab[k].cluster == o->cluster
+                    && !bdiff7(mtab[k].nonce, o->nonce)) was = &mtab[k];
+            if (was) {
+                was->kind |= MK_SEEN;
+                if (was->kind & MK_HELD) { o->flags |= 1; chk_held++; }
+                if (clean) { chk_moved++; HEAD(); say_rec(root, PX_STR("Renamed or moved while you were away: "), was, &shown); }
+                continue;
+            }
+            o->flags |= 1; chk_new++;
+            HEAD(); mrec_t t; memset(&t, 0, sizeof t); t.dir = o->dir; memcpy(t.name, o->name, o->nlen); t.nlen = o->nlen;
+            say_rec(root, PX_STR("Older file put back, kept closed: "), &t, &shown);
+        }
+        for (uint32_t k = 0; full && k < mcap; k++) {
+            if (!rec_used(&mtab[k]) || (mtab[k].kind & MK_SEEN)) continue;
+            chk_missing++; HEAD(); say_rec(root, PX_STR("Missing: "), &mtab[k], &shown);
+        }
+        if (head) {
+            if (shown > 8) { terminal_puts(PX_STR("  and ")); tputn(shown - 8); terminal_puts(PX_STR(" more.\n")); }
+            if (chk_older || chk_new || chk_held)
+                terminal_puts(PX_STR("Files kept closed open again once you save over them, delete them, or type: vault accept\n"));
+            if (!clean) terminal_puts(PX_STR("Your last session did not end with logout, so changes from its last moments may show here.\n"));
+        }
+#undef HEAD
+    } else if (st < 0) {
+        terminal_puts(PX_STR("Home check: the record of your home folder did not open (changed, or the key was reset). A new one starts now.\n"));
+    }
+    // The map anew: what is on the disk now, with the closed files marked
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    if (mtab) memset(mtab, 0, mcap * sizeof(mrec_t));
+    mcount = 0;
+    if (dtab) memset(dtab, 0, dcap * 4);
+    dcount = 0;
+    d_add(root);
+    for (uint32_t i = 0; i < s->on; i++) {
+        mobs_t* o = &s->obs[i];
+        mrec_t r;
+        memset(&r, 0, sizeof r);
+        memcpy(r.tag, o->tag, 16);
+        r.dir = o->dir; r.cluster = o->cluster; r.gen = o->gen;
+        memcpy(r.nonce, o->nonce, 7);
+        r.kind = (uint8_t)(o->kind | ((o->flags & 1) ? MK_HELD : 0));
+        memcpy(r.name, o->name, o->nlen); r.nlen = o->nlen;
+        m_put(&r);
+        if (o->kind == MK_DIR) d_add(o->cluster);
+    }
+    __atomic_store_n(&map_on, 1, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&map_lock, fl);
+    // the closed files read as refused from now on
+    uint32_t held = 0;
+    fl = spin_lock_irqsave(&fr_lock);
+    for (uint32_t i = 0; i < s->on; i++) {
+        if (!(s->obs[i].flags & 1) || s->obs[i].cluster < 2) continue;
+        fent_t* f = find_locked(s->obs[i].cluster, 0);
+        if (f) { f->held = 1; held++; }
+    }
+    spin_unlock_irqrestore(&fr_lock, fl);
+    write_serial(PX_STR("[VAULT] home check: map "));
+    write_serial_hex((uint64_t)chk_state);
+    write_serial(PX_STR(" missing ")); write_serial_hex(chk_missing);
+    write_serial(PX_STR(" older ")); write_serial_hex(chk_older);
+    write_serial(PX_STR(" put back ")); write_serial_hex(chk_new);
+    write_serial(PX_STR(" held ")); write_serial_hex(held);
+    write_serial(PX_STR(" folders ")); write_serial_hex(chk_dirs);
+    write_serial(PX_STR(" moved ")); write_serial_hex(chk_moved);
+    write_serial(PX_STR(" clean ")); write_serial_hex((uint64_t)clean);
+    write_serial(PX_STR("\n"));
 }
 
 PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
@@ -667,23 +1258,41 @@ PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
     fhome[n] = 0;
     fhome_len = n;
     fkey_ok = 1;
+    name_keys_make();
     spin_unlock_irqrestore(&fr_lock, fl);
     fat32_info_t in;
     if (fat32_lookup(home, &in, 0) != FSE_OK || !(in.attr & 0x10)) return 0;
     struct scan* s = (struct scan*)kmalloc(sizeof *s);
     if (!s) return 0;
-    s->n = 0;
-    s->files = 0;
+    memset(s, 0, sizeof *s);
     s->dirs[s->n++] = in.cluster;
     // Each folder in turn: its files go in the table, its folders on the list
     for (int i = 0; i < s->n; i++) {
         s->base = s->n;
+        s->cur = s->dirs[i];
+        s->obase = s->on;
         fat32_list_dir(s->dirs[i], 0, scan_cb, s, NULL);
     }
     uint32_t files = s->files;
-    kfree(s);
     uint32_t bad = sizes_from_tails();
     names_on();
+    // Stage 59: the map's key and file, then the check
+    static const char mk[] __attribute__((section(".rodata.px"))) = "proxima home map v1";
+    crypto_blake2b_keyed(hmap_key, 32, key, 32, (const uint8_t*)mk, sizeof mk - 1);
+    {
+        static const char pre[] __attribute__((section(".rodata.px"))) = "/SYSTEM/";
+        static const char ext[] __attribute__((section(".rodata.px"))) = ".VLT";
+        int o = 0;
+        for (int i = 0; pre[i]; i++) mpath[o++] = pre[i];
+        for (int i = 6; i < n && o < (int)sizeof mpath - 5; i++) mpath[o++] = home[i];
+        for (int i = 0; ext[i]; i++) mpath[o++] = ext[i];
+        mpath[o] = 0;
+    }
+    home_check(s, in.cluster);
+    if (s->obs) { crypto_wipe(s->obs, s->ocap * sizeof(mobs_t)); kfree(s->obs); }
+    crypto_wipe(s, sizeof *s);
+    kfree(s);
+    map_write(0);                     // the map as it is now (and "not ended with logout")
     write_serial(PX_STR("[VAULT] home open, encrypted files "));
     write_serial_hex(files);
     if (bad) { write_serial(PX_STR(" not opening ")); write_serial_hex(bad); }
@@ -692,7 +1301,17 @@ PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
 }
 
 PX_COLD void fcrypt_lock(void) {
-    uint64_t fl = spin_lock_irqsave(&fr_lock);
+    if (__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) map_write(1);   // stage 59: the session ends here
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    __atomic_store_n(&map_on, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fcrypt_map_due, 0, __ATOMIC_RELEASE);
+    if (mtab) { crypto_wipe(mtab, mcap * sizeof(mrec_t)); kfree(mtab); }
+    if (dtab) kfree(dtab);
+    mtab = NULL; dtab = NULL;
+    mcap = mcount = dcap = dcount = 0;
+    crypto_wipe(hmap_key, sizeof hmap_key);
+    spin_unlock_irqrestore(&map_lock, fl);
+    fl = spin_lock_irqsave(&fr_lock);
     fent_t* t = ftab;
     uint32_t cap = fcap;
     int was = fkey_ok;
@@ -708,6 +1327,7 @@ PX_COLD void fcrypt_lock(void) {
     fkey_ok = 0;
     fhome[0] = 0;
     fhome_len = 0;
+    __atomic_store_n(&hgen, 0, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&fr_lock, fl);
     ec_wipe();     // the plain names lookups remembered
     // Its decrypted copies leave the file cache (programs that still hold
@@ -716,6 +1336,70 @@ PX_COLD void fcrypt_lock(void) {
     if (t) { crypto_wipe(t, cap * sizeof(fent_t)); kfree(t); }
     if (was) write_serial(PX_STR("[VAULT] home closed\n"));
 }
+
+// `vault`: the login check's result and the files kept closed; `vault
+// accept` opens them (the user knows why they changed: a backup put back)
+PX_COLD int fcrypt_vault_cmd(const char* arg) {
+    while (*arg == ' ') arg++;
+    if (!__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) {
+        terminal_puts(PX_STR("No encrypted home folder is open: log in first.\n"));
+        return 0;
+    }
+    int accept = arg[0] == 'a' && arg[1] == 'c' && arg[2] == 'c';
+    uint32_t root = 0, held = 0, shown = 0;
+    {
+        fat32_info_t in;
+        if (fat32_lookup(fhome, &in, 0) == FSE_OK) root = in.cluster;
+    }
+    if (!accept) {
+        terminal_puts(PX_STR("Home check at login: "));
+        if (chk_state == 0) terminal_puts(PX_STR("first map of this home made.\n"));
+        else if (chk_state == 2) terminal_puts(PX_STR("the old map did not open, a new one was made.\n"));
+        else if (!(chk_missing | chk_older | chk_new | chk_dirs | chk_moved)) terminal_puts(PX_STR("everything as you left it.\n"));
+        else {
+            tputn(chk_missing); terminal_puts(PX_STR(" missing, "));
+            tputn(chk_older + chk_new); terminal_puts(PX_STR(" put back, "));
+            tputn(chk_dirs); terminal_puts(PX_STR(" folders changed, "));
+            tputn(chk_moved); terminal_puts(PX_STR(" renamed or changed.\n"));
+        }
+    }
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    for (uint32_t i = 0; i < mcap; i++) {
+        if (!rec_used(&mtab[i]) || !(mtab[i].kind & MK_HELD)) continue;
+        held++;
+        if (accept) { mtab[i].kind &= (uint8_t)~MK_HELD; continue; }
+        if (!shown) terminal_puts(PX_STR("Kept closed:\n"));
+        say_rec(root, PX_STR(""), &mtab[i], &shown);
+    }
+    if (accept && held) map_touch();
+    spin_unlock_irqrestore(&map_lock, fl);
+    if (accept) {
+        fl = spin_lock_irqsave(&fr_lock);
+        for (uint32_t i = 0; i < fcap; i++) ftab[i].held = 0;
+        spin_unlock_irqrestore(&fr_lock, fl);
+        tputn(held); terminal_puts(PX_STR(" files open again.\n"));
+        write_serial(PX_STR("[VAULT] accept ")); write_serial_hex(held); write_serial(PX_STR("\n"));
+    } else if (!held) {
+        terminal_puts(PX_STR("No files are kept closed.\n"));
+    } else if (shown > 8) {
+        terminal_puts(PX_STR("  and ")); tputn(shown - 8); terminal_puts(PX_STR(" more.\n"));
+    }
+    if (!accept && held) terminal_puts(PX_STR("To open them: vault accept\n"));
+    return 1;
+}
+
+// userdel, and passwd NAME forget (a new key: the old map can't open): the map file goes
+PX_COLD void fcrypt_map_forget(const char* user) {
+    char p[48];
+    static const char pre[] __attribute__((section(".rodata.px"))) = "/SYSTEM/";
+    int o = 0;
+    for (int i = 0; pre[i]; i++) p[o++] = pre[i];
+    for (int i = 0; user[i] && o < (int)sizeof p - 5; i++) p[o++] = user[i];
+    p[o++] = '.'; p[o++] = 'V'; p[o++] = 'L'; p[o++] = 'T'; p[o] = 0;
+    fat32_delete(p, FSW_ROOT);
+}
+
+// --- Login and logout ---------------------------------------------------------------
 
 PX_COLD int fcrypt_key(uint8_t out[32]) {
     uint64_t fl = spin_lock_irqsave(&fr_lock);

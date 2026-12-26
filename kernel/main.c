@@ -16,6 +16,7 @@
 #include "cpu.h"
 #include "ahci.h"
 #include "fat32.h"
+#include "fcrypt.h"
 #include "mouse.h"
 #include "keyboard.h"
 #include "terminal.h"
@@ -283,6 +284,8 @@ void kmain(void) {
     for (;;) {
         // Order Hop: held directory entries out once saves pause
         if (__builtin_expect(fat32_commit_due, 0) && fat32_idle_commit()) continue;
+        // Map Hop: the open home's map once its changes pause
+        if (__builtin_expect(fcrypt_map_due, 0)) fcrypt_map_idle();
         // Idle Hop: zero spare pages first, one at a time, then sleep
         if (pmm_prezero_one()) { __asm__ volatile("sti; nop"); continue; }
         __asm__ volatile("sti; hlt");
@@ -293,4 +296,4 @@ void kmain(void) {
 // Filler after kmain (kernel/layout.order): Order Hop's idle-loop check made
 // kmain shorter, and this keeps the memory and scheduler code after it where
 // stage 38 had it
-PX_PAD(kmain_pad, 4793)   // stage 50: kmain took 121 bytes more (Limine setup call, vmm_init inlined)
+PX_PAD(kmain_pad, 4770)   // stage 50: kmain took 121 bytes more (Limine setup call, vmm_init inlined)

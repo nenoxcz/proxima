@@ -932,6 +932,7 @@ static uint32_t short_key(const uint8_t* s11, uint32_t dir) {
 }
 
 PX_SIDE static void gone_note(const fat_name_t* nm, const uint8_t* s11, uint32_t dir) {
+    if (__builtin_expect(fcrypt_names, 0)) fcrypt_map_drop(dir, nm);   // stage 59: the home's map
     if (gone_n + 2 > GONE_MAX) commit_run();
     gone_key[gone_n++] = name_hash(nm, dir);
     gone_key[gone_n++] = short_key(s11, dir);
@@ -965,6 +966,12 @@ PX_COLD int fat32_idle_commit(void) {
     if (fat32_commit_due) commit_run();
     fs_unlock(FS_SPIN);
     return 1;
+}
+
+// Stage 59: the home map is written from core 0's idle loop only when
+// nobody holds the lock (a program's save would make it wait)
+PX_COLD int fat32_lock_free(void) {
+    return __atomic_load_n(&fs_lock_state, __ATOMIC_RELAXED) == FS_FREE;
 }
 
 // `sync`, power-off and restart: everything on the disk now
@@ -2352,7 +2359,8 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
             }
             uint8_t* t = inplace ? (uint8_t*)kmalloc(disk - base) : enc + base;
             uint8_t key[32];
-            if (!t || !fcrypt_begin(first, disk, len, nonce, key)) {   // logged out meanwhile
+            uint64_t gen = 0;
+            if (!t || !fcrypt_begin(first, disk, len, nonce, key, &gen)) {   // logged out meanwhile
                 if (inplace && t) kfree(t);
                 if (cached) fcache_forget_cluster(first);
                 free_chain(first, c.scratch);
@@ -2374,7 +2382,7 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
                 for (uint32_t k = 0; ok && k < n / fat32_cluster_bytes; k++) cl = fat32_next_cluster(cl);
             }
             if (ok) {
-                fcrypt_seal_tail(&m, key, nonce, first, disk, len, base, t);
+                fcrypt_seal_tail(&m, key, nonce, first, disk, len, base, t, gen);
                 ok = inplace ? write_chain_staged(cl, t, disk - base, c.page)   // copied: t can go now
                              : write_chain(cl, t, disk - base, c.page);
             }
@@ -2402,6 +2410,7 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
         d->file_size = disk;
         stamp(d, 0);
         if (st > 0 && first) fcrypt_entry_put(d, nonce);
+        if (st > 0) fcrypt_map_put(f->dir, &f->nm, d);      // stage 59: the home's map
         if (h == 2 && !hold_sync(lba, sec)) goto out;
     } else {
         fat32_dirent_t base;
@@ -2416,6 +2425,7 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
             if (first) free_chain(first, c.scratch);
             goto out;
         }
+        if (st > 0) fcrypt_map_put(f->dir, &f->nm, &base);
     }
 
     if (old_cluster) free_later(old_cluster);
@@ -2552,6 +2562,7 @@ int fat32_mkdir(const char* path, uint32_t flags) {
     }
     rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch, 1, 0);
     if (rc != FSE_OK) free_chain(nc, c.scratch);
+    else if (__builtin_expect(fcrypt_names, 0)) fcrypt_map_put(f->dir, &f->nm, &base);   // stage 59
 out:
     return wend(&c, rc);
 }
@@ -2605,7 +2616,7 @@ out:
 // the disk before the old one is taken away.
 // Order Hop made renames longer; they are rare, so the code sits beside the
 // cold code and a filler keeps its old place (the path code after it stays put)
-PX_PAD(fat32_rename_pad, 1344)
+PX_PAD(fat32_rename_pad, 1296)   // stage 59: 1344 before fat32_mkdir told the home map of new folders
 PX_SIDE int fat32_rename(const char* from, const char* to, uint32_t flags) {
     wctx_t c;
     int rc = wbegin(&c);
@@ -2713,6 +2724,7 @@ PX_SIDE int fat32_rename(const char* from, const char* to, uint32_t flags) {
         goto out;
     }
     if (replaced) free_later(replaced);
+    if (__builtin_expect(fcrypt_names, 0)) fcrypt_map_put(b->dir, &b->nm, &a->s.ent);   // stage 59
     rc = FSE_OK;
 out:
     return wend(&c, rc);

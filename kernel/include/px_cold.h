@@ -24,3 +24,4 @@
 #define PX_BSS_LATE4 __attribute__((section(".bss.px_late4")))  // stage 53+: after every PX_BSS_LATE3 variable
 #define PX_BSS_LATE5 __attribute__((section(".bss.px_late5")))  // stage 58+: after every PX_BSS_LATE4 variable
 #define PX_BSS_LATE6 __attribute__((section(".bss.px_late6")))  // stage 58 (name cache): after every PX_BSS_LATE5 variable
+#define PX_BSS_LATE7 __attribute__((section(".bss.px_late7")))  // stage 59 (home map): after every PX_BSS_LATE6 variable

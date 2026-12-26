@@ -622,6 +622,7 @@ PX_COLD static void prompt_done(void) {
             if (!okk) {
                 terminal_puts(PX_STR("Nothing changed: the home folder's key is not open now.\n"));
             } else if (pw_set(ptarget, pbuf, plen, keep)) {
+                if (pforget) fcrypt_map_forget(utab[ptarget].name);   // stage 59: a new key, a new map
                 terminal_puts(PX_STR("Password changed.\n"));
                 put_serial_name(PX_STR("password changed"), utab[ptarget].name);
             } else {
@@ -749,6 +750,7 @@ PX_COLD static int c_userdel(const char* arg) {
     if (i < 0) { terminal_puts(PX_STR("No such user.\n")); return 0; }
     if (i == sess) { terminal_puts(PX_STR("Not the user who is logged in.\n")); return 0; }
     put_serial_name(PX_STR("removed"), utab[i].name);
+    fcrypt_map_forget(utab[i].name);     // stage 59: its home's map
     uint32_t gone_uid = utab[i].uid;
     uint64_t fl = spin_lock_irqsave(&ulock);
     for (int k = i; k < ucount - 1; k++) utab[k] = utab[k + 1];
@@ -816,6 +818,12 @@ PX_COLD static int users_line(const char* line) {
         terminal_putc('\n');
         write_serial(PX_STR("[Term] > ")); write_serial(line); write_serial(PX_STR("\n"));
         consent_cmd(a);
+        return 1;
+    }
+    if (ueq(cmd, PX_STR("vault")) && !users_locked()) {     // stage 59: the home check
+        terminal_putc('\n');
+        write_serial(PX_STR("[Term] > ")); write_serial(line); write_serial(PX_STR("\n"));
+        fcrypt_vault_cmd(a);
         return 1;
     }
     int acct = ueq(cmd, PX_STR("login")) || ueq(cmd, PX_STR("logout")) || ueq(cmd, PX_STR("useradd"))
