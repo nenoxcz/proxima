@@ -339,7 +339,7 @@ spin_lock_slow.113
 spin_lock_slow.155
 spin_lock_slow.162
 spin_lock_slow.212
-spin_lock_slow.294
+spin_lock_slow.298
 spin_lock_slow.451
 spin_lock_slow.470
 spin_lock_slow.512

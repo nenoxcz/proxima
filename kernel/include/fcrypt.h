@@ -91,7 +91,7 @@ uint32_t fcrypt_size(uint32_t cluster, uint32_t disk);
 int fcrypt_open_buf(uint32_t first, uint32_t len, uint8_t* buf);
 int fcrypt_open_pages(uint32_t first, uint32_t len, const uint64_t* phys);
 // Names: the stored form of name s (len bytes) in folder dir (its first
-// cluster) into out (at least 232 bytes), its length or -1; the name a
+// cluster) into out (at least 235 bytes), its length or -1; the name a
 // stored name s (n bytes) stands for, its length or 0 when it is not one
 int fcrypt_name_enc(uint32_t dir, const char* s, int len, char* out);
 int fcrypt_name_dec(uint32_t dir, const char* s, int n, char* out, int cap);
@@ -99,6 +99,10 @@ int fcrypt_name_dec(uint32_t dir, const char* s, int n, char* out, int cap);
 // remembered for the next lookup. 0: not a valid name, or names not open.
 int fcrypt_name_stored(uint32_t dir, const char* s, int len, fat_name_t* out);
 int fcrypt_name_looks_stored(const char* s, int n);   // the shape of a stored name
+// Stage 60: names are stored short (see fcrypt.c); a home with names stored
+// the stage 58 way has fcrypt_v1names, and its names are searched that way too
+extern int fcrypt_v1names;
+int fcrypt_name_stored_v1(uint32_t dir, const char* s, int len, fat_name_t* out);
 int fcrypt_name_plain(uint32_t dir, const char* s, int len, fat_name_t* out);  // a name outside the home, cached
 // The byte where the hidden part of a tidy path starts (0: not in the open home)
 int fcrypt_home_prefix(const char* path);
@@ -113,7 +117,8 @@ void fcrypt_entry_put(fat32_dirent_t* d, const uint8_t nonce[7]);
 // goes; core 0's idle loop writes the map while fcrypt_map_due. vault: the
 // shell command; map_forget: the map file of a user goes (userdel, a reset key)
 extern int fcrypt_map_due;
-void fcrypt_map_put(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d);
+void fcrypt_map_put(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d,
+                    const char* path);   // stage 60: path (its last part is the plain name)
 void fcrypt_map_drop(uint32_t dir, const fat_name_t* nm);
 void fcrypt_map_idle(void);
 int fcrypt_vault_cmd(const char* arg);

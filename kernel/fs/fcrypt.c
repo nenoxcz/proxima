@@ -425,7 +425,7 @@ PX_COLD static void name_nonce(const uint8_t tag[16], uint8_t n[24]) {
 
 PX_COLD static char b32(uint32_t v) { return (char)(v < 26 ? 'A' + v : '2' + (v - 26)); }
 
-PX_COLD int fcrypt_name_enc(uint32_t dir, const char* s, int len, char* out) {
+PX_COLD static int name_enc_v1(uint32_t dir, const char* s, int len, char* out) {
     if (len < 1 || len > FCRYPT_NAME_MAX) return -1;
     uint8_t mk[32], ek[32], b[16 + FCRYPT_NAME_MAX], nn[24];
     if (!name_keys(mk, ek)) return -1;
@@ -521,7 +521,7 @@ PX_COLD static void ec_put(uint32_t dir, const char* s, int len, const fat_name_
 // s (n bytes) has the shape of a stored name: base32 of a 16-byte tag and a
 // multiple of 16 bytes. A plain name of that shape is not looked for as it is
 // unless the home has such names (fcrypt_legacy).
-PX_COLD int fcrypt_name_looks_stored(const char* s, int n) {
+PX_COLD static int looks_v1(const char* s, int n) {
     uint32_t bytes = (uint32_t)n * 5 / 8;
     if (n < 52 || bytes % 16 || bytes > 16 + FCRYPT_NAME_MAX || (bytes * 8 + 4) / 5 != (uint32_t)n) return 0;
     for (int i = 0; i < n; i++) {
@@ -529,6 +529,161 @@ PX_COLD int fcrypt_name_looks_stored(const char* s, int n) {
         if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) return 0;
     }
     return 1;
+}
+
+// --- Stage 60: short stored names --------------------------------------------------
+//
+// Stage 58's stored names were base32 of a 16-byte tag and the name padded
+// to 16 bytes: 52 characters for a short name, 5 directory slots (4 long-
+// name parts of 13 and the 8.3 entry), 7 from 17 bytes on. Lookups, creates
+// and deletes in the home read and write all of them. A long-name part
+// holds 13 UTF-16 units, and a unit can carry far more than base32's 5 bits
+// as long as no case folding touches it: here each unit is one of 16384 CJK
+// ideographs (U+4E00 + 14 bits, no case in any upper-case table). The stored
+// name is tag (8 bytes) | ciphertext, the name padded with zeros to just fill
+// whole parts: 13 units = 182 bits = 22 bytes, so a name of up to 14 bytes
+// takes one long-name part (2 slots in all), up to 37 bytes two, ... 128
+// bytes six. The tag is BLAKE2b-64 keyed with the name key over the folder's
+// first cluster and the padded name (a folder holds far fewer than 2^32
+// names, so two names sharing a tag, the one case where the SIV nonce
+// repeats, is not to be expected); ciphertext = XChaCha20 with the name key,
+// nonce "PXN2" | tag. The 8.3 alias comes from the tag (8 base32
+// characters), so every stored name gets ~1 and no alias numbers pile up.
+// Stage 58 names still open, and are found by a second search in a home that
+// has them (fcrypt_v1names).
+
+#define N2_BASE 0x4E00u
+PX_COLD static uint32_t n2_cap(int k) { return (uint32_t)(182 * k) / 8; }
+PX_COLD static int n2_parts(int len) {
+    for (int k = 1; k <= 6; k++) if ((int)n2_cap(k) - 8 >= len) return k;
+    return 0;
+}
+_Static_assert(FCRYPT_NAME_MAX == 136 - 8, "six long-name parts hold FCRYPT_NAME_MAX");
+
+PX_COLD static void name_tag2(const uint8_t mk[32], uint32_t dir, const uint8_t* p, uint32_t n, uint8_t tag[8]) {
+    crypto_blake2b_ctx c;
+    uint8_t d[4] = { (uint8_t)dir, (uint8_t)(dir >> 8), (uint8_t)(dir >> 16), (uint8_t)(dir >> 24) };
+    crypto_blake2b_keyed_init(&c, 8, mk, 32);
+    crypto_blake2b_update(&c, d, 4);
+    crypto_blake2b_update(&c, p, n);
+    crypto_blake2b_final(&c, tag);
+}
+PX_COLD static void name_nonce2(const uint8_t tag[8], uint8_t n[24]) {
+    memset(n, 0, 24);
+    n[0] = 'P'; n[1] = 'X'; n[2] = 'N'; n[3] = '2';
+    memcpy(n + 4, tag, 8);
+}
+
+// The units of a stage 60 stored name in UTF-8 (s, n bytes): their count, or
+// 0 when s is not one
+PX_COLD static int v2_units(const char* s, int n, uint16_t* u) {
+    if (n < 39 || n > 6 * 39 || n % 39) return 0;
+    int m = 0;
+    for (int i = 0; i < n; i += 3) {
+        uint8_t a = (uint8_t)s[i], b = (uint8_t)s[i + 1], c = (uint8_t)s[i + 2];
+        if ((a & 0xF0) != 0xE0 || (b & 0xC0) != 0x80 || (c & 0xC0) != 0x80) return 0;
+        uint32_t v = ((uint32_t)(a & 15) << 12) | ((uint32_t)(b & 63) << 6) | (c & 63);
+        if (v < N2_BASE || v >= N2_BASE + 16384) return 0;
+        u[m++] = (uint16_t)v;
+    }
+    return m;
+}
+PX_COLD static int v2_units_ok(const uint16_t* u, int m) {
+    if (m < 13 || m > 78 || m % 13) return 0;
+    for (int i = 0; i < m; i++) if (u[i] < N2_BASE || u[i] >= N2_BASE + 16384) return 0;
+    return 1;
+}
+// m units into bytes (out: n2_cap(m / 13) of them); 0 when the bits left over are not zero
+PX_COLD static int v2_bytes(const uint16_t* u, int m, uint8_t* out) {
+    uint32_t want = n2_cap(m / 13), o = 0, bits = 0;
+    uint64_t acc = 0;
+    for (int i = 0; i < m; i++) {
+        acc = (acc << 14) | (uint32_t)(u[i] - N2_BASE);
+        bits += 14;
+        while (bits >= 8 && o < want) { out[o++] = (uint8_t)(acc >> (bits - 8)); bits -= 8; }
+        acc &= (1ull << bits) - 1;
+    }
+    return o == want && !acc;
+}
+
+PX_COLD int fcrypt_name_enc(uint32_t dir, const char* s, int len, char* out) {
+    int k = n2_parts(len);
+    if (len < 1 || !k) return -1;
+    uint8_t mk[32], ek[32], b[136], nn[24];
+    if (!name_keys(mk, ek)) return -1;
+    uint32_t cap = n2_cap(k), pl = cap - 8;
+    memset(b, 0, sizeof b);
+    memcpy(b + 8, s, (uint32_t)len);
+    name_tag2(mk, dir, b + 8, pl, b);
+    name_nonce2(b, nn);
+    crypto_chacha20_x(b + 8, b + 8, pl, ek, nn, 0);
+    uint64_t acc = 0;
+    uint32_t bits = 0, o = 0, i = 0;
+    for (int unit = 0; unit < 13 * k; unit++) {
+        while (bits < 14) { acc = (acc << 8) | (i < cap ? b[i] : 0); i++; bits += 8; }
+        uint32_t v = N2_BASE + (uint32_t)((acc >> (bits - 14)) & 0x3FFF);
+        bits -= 14;
+        acc &= (1ull << bits) - 1;
+        out[o++] = (char)(0xE0 | (v >> 12));
+        out[o++] = (char)(0x80 | ((v >> 6) & 63));
+        out[o++] = (char)(0x80 | (v & 63));
+    }
+    out[o] = 0;
+    crypto_wipe(mk, sizeof mk);
+    crypto_wipe(ek, sizeof ek);
+    crypto_wipe(b, sizeof b);
+    return (int)o;
+}
+
+PX_COLD static int name_dec_v2(const uint8_t mk[32], const uint8_t ek[32], uint32_t dir,
+                               const uint16_t* u, int m, char* out, int cap) {
+    if (!v2_units_ok(u, m)) return 0;
+    uint8_t b[136], nn[24], tag[8];
+    if (!v2_bytes(u, m, b)) return 0;
+    uint32_t pl = n2_cap(m / 13) - 8;
+    name_nonce2(b, nn);
+    crypto_chacha20_x(b + 8, b + 8, pl, ek, nn, 0);
+    name_tag2(mk, dir, b + 8, pl, tag);
+    uint8_t z = 0;
+    for (int i = 0; i < 8; i++) z |= tag[i] ^ b[i];
+    int ok = !z;
+    uint32_t len = pl;
+    while (len && !b[8 + len - 1]) len--;
+    for (uint32_t i = 0; ok && i < len; i++) if (!b[8 + i] || b[8 + i] == '/') ok = 0;
+    // the shortest parts that hold it (else the same name could be stored two ways)
+    if (ok && len && (int)len < cap && n2_parts((int)len) == m / 13) {
+        memcpy(out, b + 8, len);
+        out[len] = 0;
+    } else {
+        ok = 0;
+    }
+    crypto_wipe(b, sizeof b);
+    return ok ? (int)len : 0;
+}
+
+PX_COLD static int name_dec_v1(const uint8_t mk[32], const uint8_t ek[32], uint32_t dir,
+                               const char* s, int n, char* out, int cap);
+PX_COLD static int name_dec_with(const uint8_t mk[32], const uint8_t ek[32], uint32_t dir,
+                                 const char* s, int n, char* out, int cap) {
+    uint16_t u[78];
+    int m = v2_units(s, n, u);
+    if (m) return name_dec_v2(mk, ek, dir, u, m, out, cap);
+    return name_dec_v1(mk, ek, dir, s, n, out, cap);
+}
+
+// The 8.3 alias of a stage 60 stored name: 8 base32 characters of its tag
+PX_COLD static void v2_basis(fat_name_t* nm) {
+    if (!v2_units_ok(nm->u, nm->n)) return;
+    uint64_t v = 0;                                  // the tag's first 42 bits: its first 3 units
+    for (int i = 0; i < 3; i++) v = (v << 14) | (uint32_t)(nm->u[i] - N2_BASE);
+    for (int i = 0; i < 8; i++) nm->basis[i] = (uint8_t)b32((uint32_t)(v >> (37 - 5 * i)) & 31);
+    nm->blen = 8;
+    for (int i = 0; i < 3; i++) nm->bext[i] = ' ';
+}
+
+PX_COLD int fcrypt_name_looks_stored(const char* s, int n) {
+    uint16_t u[78];
+    return looks_v1(s, n) || v2_units(s, n, u) != 0;
 }
 
 // The plain name s (len bytes) in folder dir as the parsed name stored on
@@ -550,12 +705,23 @@ PX_COLD int fcrypt_name_stored(uint32_t dir, const char* s, int len, fat_name_t*
     char enc[240];
     int el = fcrypt_name_enc(dir, s, len, enc);
     if (el < 0 || !fat_name_parse(enc, el, out)) return 0;
+    v2_basis(out);
     ec_put(dir, s, len, out);
     return 1;
 }
 
-PX_COLD static int name_dec_with(const uint8_t mk[32], const uint8_t ek[32], uint32_t dir,
-                                 const char* s, int n, char* out, int cap) {
+// Stage 60: the stage 58 stored name of s, for the second search in a home
+// that still has such names (not remembered: the cache keeps the new form)
+PX_BSS_LATE7 int fcrypt_v1names;
+PX_COLD int fcrypt_name_stored_v1(uint32_t dir, const char* s, int len, fat_name_t* out) {
+    if (len < 1 || len > FCRYPT_NAME_MAX || !fat_name_parse(s, len, out)) return 0;
+    char enc[240];
+    int el = name_enc_v1(dir, s, len, enc);
+    return el > 0 && fat_name_parse(enc, el, out);
+}
+
+PX_COLD static int name_dec_v1(const uint8_t mk[32], const uint8_t ek[32], uint32_t dir,
+                               const char* s, int n, char* out, int cap) {
     uint32_t bytes = (uint32_t)n * 5 / 8;
     if (n < 52 || bytes % 16 || bytes > 16 + FCRYPT_NAME_MAX || (bytes * 8 + 4) / 5 != (uint32_t)n) return 0;
     uint8_t b[16 + FCRYPT_NAME_MAX], nn[24], tag[16];
@@ -829,6 +995,20 @@ PX_COLD static int b32v(uint32_t c) {
     return -1;
 }
 PX_COLD static int tag_of_units(const uint16_t* u, int n, uint8_t tag[16]) {
+    if (v2_units_ok(u, n)) {                         // stage 60: an 8-byte tag (then zeros)
+        uint8_t b[22];
+        uint64_t acc = 0;
+        uint32_t bits = 0, o = 0;
+        for (int i = 0; i < 13 && o < 8; i++) {
+            acc = (acc << 14) | (uint32_t)(u[i] - N2_BASE);
+            bits += 14;
+            while (bits >= 8 && o < 8) { b[o++] = (uint8_t)(acc >> (bits - 8)); bits -= 8; }
+            acc &= (1ull << bits) - 1;
+        }
+        memset(tag, 0, 16);
+        memcpy(tag, b, 8);
+        return 1;
+    }
     if (n < 52) return 0;
     uint32_t acc = 0, bits = 0, o = 0;
     for (int i = 0; i < n; i++) {
@@ -843,7 +1023,9 @@ PX_COLD static int tag_of_units(const uint16_t* u, int n, uint8_t tag[16]) {
     return o == 16;
 }
 PX_COLD static int tag_of_str(const char* s, int n, uint8_t tag[16]) {
-    uint16_t u[64];
+    uint16_t u[78];
+    int m = v2_units(s, n, u);
+    if (m) return tag_of_units(u, m, tag);
     if (n < 52) return 0;
     for (int i = 0; i < 52; i++) u[i] = (uint8_t)s[i];
     for (int i = 52; i < n; i++) if (b32v((uint8_t)s[i]) < 0) return 0;
@@ -856,7 +1038,7 @@ PX_COLD static void map_touch(void) {
 }
 
 // A record for the entry d whose stored name is nm in folder dir
-PX_COLD static int rec_make(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d, mrec_t* r) {
+PX_COLD static int rec_make(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d, const char* path, mrec_t* r) {
     memset(r, 0, sizeof *r);
     if (!tag_of_units(nm->u, nm->n, r->tag)) return 0;
     r->dir = dir;
@@ -870,27 +1052,25 @@ PX_COLD static int rec_make(uint32_t dir, const fat_name_t* nm, const fat32_dire
             if (lookup(r->cluster, &e, NULL)) r->gen = e.vgen;
         }
     }
-    char s[240], p[FCRYPT_NAME_MAX + 1];
-    int n = nm->n < 239 ? nm->n : 239;
-    for (int i = 0; i < n; i++) s[i] = (char)nm->u[i];
-    s[n] = 0;
-    int pl = fcrypt_name_dec(dir, s, n, p, sizeof p);
-    if (pl > MNAME) pl = MNAME;
-    if (pl > 0) memcpy(r->name, p, (size_t)pl);
+    // Stage 60: the plain name is the path's last part (stage 59 opened the
+    // stored name again here: most of what the map cost a create)
+    int e = 0, b = 0;
+    if (path) { while (path[e]) e++; b = e; while (b > 0 && path[b - 1] != '/') b--; }
+    int pl = e - b > MNAME ? MNAME : e - b;
+    if (pl > 0) memcpy(r->name, path + b, (size_t)pl);
     r->nlen = (uint8_t)(pl > 0 ? pl : 0);
-    crypto_wipe(p, sizeof p);
     return 1;
 }
 
 // fat32.c, after an entry in the open home was added or rewritten (a save,
 // a new folder, a rename's new name)
-PX_COLD void fcrypt_map_put(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d) {
+PX_COLD void fcrypt_map_put(uint32_t dir, const fat_name_t* nm, const fat32_dirent_t* d, const char* path) {
     if (!__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) return;
     uint64_t fl = spin_lock_irqsave(&map_lock);
     int in = map_on && d_has(dir);
     spin_unlock_irqrestore(&map_lock, fl);
     mrec_t r;
-    if (!in || !rec_make(dir, nm, d, &r)) return;
+    if (!in || !rec_make(dir, nm, d, path, &r)) return;
     fl = spin_lock_irqsave(&map_lock);
     if (map_on) {
         mrec_t* s = m_find(r.tag);
@@ -1040,6 +1220,7 @@ PX_COLD static int scan_cb(const char* name, int len, const fat32_dirent_t* d, u
     // A name kept from before stage 58 is found only by a second search as it is
     int stored = fcrypt_name_looks_stored(name, len);
     if (!stored) __atomic_store_n(&fcrypt_legacy, 1, __ATOMIC_RELAXED);
+    else if (looks_v1(name, len)) __atomic_store_n(&fcrypt_v1names, 1, __ATOMIC_RELAXED);   // stage 58 names: a second search
     uint32_t c = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
     mobs_t o;
     memset(&o, 0, sizeof o);
@@ -1321,6 +1502,7 @@ PX_COLD void fcrypt_lock(void) {
     __atomic_store_n(&fcrypt_names, 0, __ATOMIC_RELEASE);
     __atomic_fetch_add(&fhome_gen, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&fcrypt_legacy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fcrypt_v1names, 0, __ATOMIC_RELEASE);
     crypto_wipe(nmac, sizeof nmac);
     crypto_wipe(nenc, sizeof nenc);
     crypto_wipe(fkey, sizeof fkey);

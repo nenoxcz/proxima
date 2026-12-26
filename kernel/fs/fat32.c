@@ -1676,16 +1676,21 @@ PX_COLD static int path_resolve_crypt(const char* path, fnode_t* f, dio_t* io, u
             if (need == NEED_AUTO) need = (uint32_t)fat_lfn_count(&f->nm) + 1;
             if (!crypt_search(f->dir, &f->s, &f->nm, need, full, aliases && !f->nm.fits83, io, last, total)) { *rc = FSE_IO; break; }
         } else if (!crypt_search(f->dir, &f->s, &f->nm, 0, 0, 0, io, NULL, NULL)) { *rc = FSE_IO; break; }
-        if (hid && !f->s.found &&
-            (__atomic_load_n(&fcrypt_legacy, __ATOMIC_RELAXED) || fcrypt_name_looks_stored(p, len))) {
+        // Stage 60: a home with names stored the stage 58 way is searched
+        // that way too, then (as before) for the name as it is
+        int bad = 0;
+        for (int pass = 0; hid && !f->s.found && !bad && pass < 2; pass++) {
+            if (!pass ? !__atomic_load_n(&fcrypt_v1names, __ATOMIC_RELAXED)
+                      : !(__atomic_load_n(&fcrypt_legacy, __ATOMIC_RELAXED) || fcrypt_name_looks_stored(p, len)))
+                continue;
             if (!plain) {
                 plain = (fat_name_t*)kmalloc(sizeof(fat_name_t) + sizeof(dsearch_t));
-                if (!plain) { *rc = FSE_SPACE; break; }
+                if (!plain) { *rc = FSE_SPACE; bad = 1; break; }
                 s2 = (dsearch_t*)(plain + 1);
             }
-            if (!fat_name_parse(p, len, plain)) { *rc = leaf ? FSE_NAME : FSE_NOENT; break; }
-            if (!crypt_search(f->dir, s2, plain, 0, 0, 0, io, NULL, NULL)) { *rc = FSE_IO; break; }
-            if (s2->found) {               // found as it is: that entry, by that name
+            if (!pass ? !fcrypt_name_stored_v1(f->dir, p, len, plain) : !fat_name_parse(p, len, plain)) continue;
+            if (!crypt_search(f->dir, s2, plain, 0, 0, 0, io, NULL, NULL)) { *rc = FSE_IO; bad = 1; break; }
+            if (s2->found) {               // found that way: that entry, by that name
                 if (leaf) {
                     f->nm = *plain;
                     f->s.slot = s2->slot;
@@ -1695,6 +1700,7 @@ PX_COLD static int path_resolve_crypt(const char* path, fnode_t* f, dio_t* io, u
                 f->s.ent = s2->ent;
             }
         }
+        if (bad) break;
         if (leaf) { *rc = FSE_OK; break; }
         if (!f->s.found) { *rc = FSE_NOENT; break; }
         if (!(f->s.ent.attr & 0x10)) { *rc = FSE_NOTDIR; break; }
@@ -2410,7 +2416,7 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
         d->file_size = disk;
         stamp(d, 0);
         if (st > 0 && first) fcrypt_entry_put(d, nonce);
-        if (st > 0) fcrypt_map_put(f->dir, &f->nm, d);      // stage 59: the home's map
+        if (st > 0) fcrypt_map_put(f->dir, &f->nm, d, f->path);      // stage 59: the home's map
         if (h == 2 && !hold_sync(lba, sec)) goto out;
     } else {
         fat32_dirent_t base;
@@ -2425,7 +2431,7 @@ PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint3
             if (first) free_chain(first, c.scratch);
             goto out;
         }
-        if (st > 0) fcrypt_map_put(f->dir, &f->nm, &base);
+        if (st > 0) fcrypt_map_put(f->dir, &f->nm, &base, f->path);
     }
 
     if (old_cluster) free_later(old_cluster);
@@ -2562,7 +2568,7 @@ int fat32_mkdir(const char* path, uint32_t flags) {
     }
     rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch, 1, 0);
     if (rc != FSE_OK) free_chain(nc, c.scratch);
-    else if (__builtin_expect(fcrypt_names, 0)) fcrypt_map_put(f->dir, &f->nm, &base);   // stage 59
+    else if (__builtin_expect(fcrypt_names, 0)) fcrypt_map_put(f->dir, &f->nm, &base, f->path);   // stage 59
 out:
     return wend(&c, rc);
 }
@@ -2724,7 +2730,7 @@ PX_SIDE int fat32_rename(const char* from, const char* to, uint32_t flags) {
         goto out;
     }
     if (replaced) free_later(replaced);
-    if (__builtin_expect(fcrypt_names, 0)) fcrypt_map_put(b->dir, &b->nm, &a->s.ent);   // stage 59
+    if (__builtin_expect(fcrypt_names, 0)) fcrypt_map_put(b->dir, &b->nm, &a->s.ent, b->path);   // stage 59
     rc = FSE_OK;
 out:
     return wend(&c, rc);
