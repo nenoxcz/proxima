@@ -46,3 +46,4 @@
 #define PX_BSS_LATE7M __attribute__((section(".bss.px_late7m")))
 #define PX_BSS_LATE8 __attribute__((section(".bss.px_late8")))  // stage 61 (shared jobs): after every PX_BSS_LATE7 variable
 #define PX_BSS_LATE9 __attribute__((section(".bss.px_late9")))  // stage 62 (home counter): after every PX_BSS_LATE8 variable
+#define PX_BSS_LATE10 __attribute__((section(".bss.px_late10")))  // stage 64 (encryption after close): after every PX_BSS_LATE9 variable

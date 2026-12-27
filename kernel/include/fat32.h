@@ -99,6 +99,7 @@ extern uint64_t fat32_commits, fat32_held_out, fat32_closes_quick;
 extern int fat32_wb_err;
 int fat32_fsync(void);
 int fat32_idle_commit(void);   // core 0's idle loop, 1 if it ran
-int fat32_sync(void);          // everything on the disk now
+int fat32_sync(void);
+void fat32_behind_wait(uint32_t cluster);   // stage 64: a save of this file still being encrypted goes out first          // everything on the disk now
 
 #endif

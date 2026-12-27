@@ -2316,12 +2316,17 @@ PX_SIDE uint32_t fcrypt_read_file(uint32_t start_cluster, uint32_t file_size, ui
     return n;
 }
 
-PX_SIDE int fcrypt_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys) {
+PX_LATE3 static int read_pages_late(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys) {
+    fat32_behind_wait(start_cluster);    // stage 64: a save of this file still behind goes out first
     int ok = fat32_read_pages(start_cluster, file_size, phys);
     if (__builtin_expect(fcrypt_n, 0) && ok && fcrypt_open_pages(start_cluster, file_size, phys) < 0) ok = 0;
     return ok;
 }
-
+// stage 64: the body is read_pages_late (.pxl_text3); this stub keeps the old size here
+PX_SIDE int fcrypt_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys) {
+    PX_FILL(61);
+    return read_pages_late(start_cluster, file_size, phys);
+}
 // Stage 58: the lock helper the open-home code shares (spin_lock_slow.224,
 // near the end of the kernel's hot code with terminal_post after it) came
 // out 11 bytes shorter once the name cache took a lock too. This filler,

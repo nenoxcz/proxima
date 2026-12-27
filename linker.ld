@@ -49,6 +49,7 @@ SECTIONS
         *(.bss.px_late7m)
         *(.bss.px_late8)   /* stage 61 shared jobs: after every px_late7 variable */
         *(.bss.px_late9)   /* stage 62 home counter: after every px_late8 variable */
+        *(.bss.px_late10)  /* stage 64 encryption after close */
     } :data
 
     /* New code that runs rarely (PX_COLD: .text.px_cold) and its strings

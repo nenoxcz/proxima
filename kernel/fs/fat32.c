@@ -411,6 +411,7 @@ int fat32_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t*
     return 1;
 }
 
+
 // Stage 63: a whole file into a kernel buffer, straight from the disk into
 // the buffer's own pages. Sectors next to each other on the disk go as one
 // command whose pieces are the buffer's physical runs (up to AHCI_MAX_PRD of
@@ -463,6 +464,7 @@ PX_LATE3 static uint32_t read_file_slow(uint32_t start_cluster, uint32_t file_si
 
 PX_LATE3 static uint32_t read_file_late(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
     if (!fat32_ready) return 0;
+    fat32_behind_wait(start_cluster);    // stage 64: a save of this file still behind goes out first
     if (((uint64_t)out & 1) || file_size == 0) return read_file_slow(start_cluster, file_size, out);
     uint32_t full = file_size / 512, tail = file_size % 512;
     uint64_t pp[AHCI_MAX_PRD];
@@ -929,33 +931,11 @@ PX_COLD static int held_out(int lvl) {
 }
 
 // Everything held goes to the disk, in order. The fs lock is held.
+PX_LATE3 static int commit_run_late(void);
+// stage 64: the body is commit_run_late (.pxl_text3); this stub keeps the old size here
 PX_COLD static int commit_run(void) {
-    if (!commit_page) {
-        void* p = pmm_alloc_page();
-        if (!p) return 0;
-        commit_page = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
-    }
-    int ok = fat_flush(commit_page, 8);
-    ok &= wdrain();
-    if (hold_n || pfree_n) {
-        ok = ok && ahci_flush();                         // level 0 is safe
-        for (int lvl = 1; lvl <= 3 && ok; lvl++) {
-            int any = 0;
-            for (int i = 0; i < hold_n; i++) any |= hold_lvl[i] == lvl;
-            if (!any) continue;
-            ok = held_out(lvl) && wdrain() && ahci_flush();
-        }
-        if (ok && pfree_n) {
-            for (int i = 0; i < pfree_n; i++) free_chain(pfree[i], commit_page);
-            ok = fat_flush(commit_page, 8) && wdrain() && ahci_flush();
-        }
-        __atomic_add_fetch(&fat32_commits, 1, __ATOMIC_RELAXED);
-    }
-    hold_n = 0;
-    pfree_n = 0;
-    gone_n = 0;
-    __atomic_store_n(&fat32_commit_due, 0, __ATOMIC_RELEASE);
-    return ok;
+    PX_FILL(341);
+    return commit_run_late();
 }
 
 // Before a directory sector at lba changes: put it on the hold list at level
@@ -1962,6 +1942,9 @@ int fat32_list_dir(uint32_t dir, uint32_t from, fat32_list_fn fn, void* ctx, uin
     if (next) *next = l->next;
     dio_done(&io);
     kfree(l);
+    // stage 64: callers take any FSE code from here (as up to stage 63); the
+    // link-time optimizer had begun to narrow it, which changed sys_readdir
+    __asm__("" : "+r"(rc));
     return rc;
 }
 
@@ -2362,179 +2345,11 @@ PX_COLD int fat32_read_tail(uint32_t first, uint32_t disk, uint8_t out[64]) {
 // is refused (its user is not logged in, so it could only be stored plain).
 #define CRYPT_PIECE (256u * 1024)        // stage 57: bytes encrypted before their write goes out
 #define CRYPT_INPLACE_MIN (256u * 1024)  // stage 58: smaller saves are padded in a new buffer
+PX_LATE3 static int crypt_write_late3(const char* path, const uint8_t* data, uint32_t len, uint32_t flags);
+// stage 64: the body is crypt_write_late3 (.pxl_text3); this stub keeps the old size here
 PX_LATE static int crypt_write_late(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
-    void* given = (flags & FSW_GIFT) ? (void*)data : NULL;
-    if (len > FAT32_WRITE_MAX) return give_back(given, FSE_SPACE);
-    int st = fcrypt_path(path);
-    if (st < 0) {
-        write_serial(PX_STR("[VAULT] save refused: a home whose user is not logged in\n"));
-        return give_back(given, FSE_PERM);
-    }
-    wctx_t c;
-    int rc = wbegin(&c);
-    if (rc != FSE_OK) return give_back(given, rc);
-    own_set(&c, given, len);
-    void* plain_own = NULL;              // the plain copy when it is ours (wiped at the end)
-    uint32_t plain_len = 0;
-    fnode_t* f = &c.w->a;
-    dio_t io = { .scratch = c.scratch };
-    uint32_t last = 0, total = 0;
-    rc = path_resolve(path, f, &io, NEED_AUTO, 0, 1, &last, &total);
-    if (rc != FSE_OK) goto out;
-    if (f->is_root) { rc = FSE_ISDIR; goto out; }
-    rc = FSE_IO;
-
-    uint32_t old_cluster = 0, old_size = 0;
-    uint8_t attr = (flags & FSW_ATTR_SET) ? (uint8_t)(flags >> 24) : FAT_ATTR_ARCHIVE;
-    if (f->s.found) {
-        fat32_dirent_t* d = &f->s.ent;
-        if (d->attr & 0x10) { rc = FSE_ISDIR; goto out; }
-        if (entry_locked(d, flags)) { rc = FSE_PERM; goto out; }
-        if (flags & FSW_EXCL) { rc = FSE_EXISTS; goto out; }
-        old_cluster = ent_cluster(d);
-        old_size = d->file_size;
-        if (d->attr & FCRYPT_SEALED) old_size = fcrypt_size(old_cluster, old_size);   // stage 58
-        if (!(flags & FSW_ATTR_SET)) attr = d->attr | FAT_ATTR_ARCHIVE;
-    }
-
-    if ((flags & FSW_APPEND) && old_size) {
-        const uint8_t* joined = join_old(&c, old_cluster, old_size, data, len, given, &rc);
-        if (!joined) goto out;
-        data = joined;
-        len += old_size;
-    }
-
-    uint32_t first = 0, disk = len;
-    const uint8_t* plain = data;
-    uint8_t nonce[7];
-    int cached = 0;                      // the file cache has the plain contents already
-    if (st > 0 && len) {
-        // stage 58: padded, with its end block. An empty file stays empty
-        // (no clusters): sealing it would cost a 4 KB write at every create
-        disk = fcrypt_disk_size(len, fat32_cluster_bytes);
-        if (!disk) { rc = FSE_SPACE; goto out; }
-    }
-    attr = (uint8_t)((attr & ~(FCRYPT_MARK | FCRYPT_SEALED)) | (st > 0 && len ? FCRYPT_MARK | FCRYPT_SEALED : 0));
-    if (disk) {
-        uint32_t n = (disk + fat32_cluster_bytes - 1) / fat32_cluster_bytes;
-        first = alloc_chain(n, c.scratch);
-        if (!first) { rc = FSE_SPACE; goto out; }
-        if (st > 0 && len) {
-            // Stage 57: in pieces, each written as soon as it is encrypted,
-            // so the disk works while the rest is encrypted. When the buffer
-            // is ours (given or joined) the file cache takes its plain copy
-            // first and the buffer is encrypted where it is: no second
-            // buffer, and nothing plain left to wipe. Stage 58: the file is
-            // padded and ends in the end block (fcrypt.h), and its tag goes
-            // over every piece.
-            uint32_t base = len / fat32_cluster_bytes * fat32_cluster_bytes;
-            uint8_t* enc = (uint8_t*)data;
-            // A big buffer of ours is encrypted where it is (its tail goes
-            // from a buffer of its own, written before the entry); otherwise
-            // the whole padded file is made in one new buffer and goes out
-            // without waiting, like any save
-            int inplace = c.own == data && c.own_len >= len && len >= CRYPT_INPLACE_MIN;
-            if (inplace) {
-                fcache_put_written(first, len, fat32_cluster_gen(first), data);
-                cached = 1;
-            } else {
-                enc = (uint8_t*)kmalloc(disk);
-                if (!enc) { free_chain(first, c.scratch); rc = FSE_SPACE; goto out; }
-                plain_own = c.own;       // given or joined: ours to wipe
-                plain_len = c.own_len;
-                c.own = enc;             // what goes to the disk, freed when its writes end
-                c.own_len = disk;
-                c.waits = 0;             // the caller's memory is not what is being written
-            }
-            uint8_t* t = inplace ? (uint8_t*)kmalloc(disk - base) : enc + base;
-            uint8_t key[32];
-            uint64_t gen = 0;
-            if (!t || !fcrypt_begin(first, disk, len, nonce, key, &gen)) {   // logged out meanwhile
-                if (inplace && t) kfree(t);
-                if (cached) fcache_forget_cluster(first);
-                free_chain(first, c.scratch);
-                rc = t ? FSE_PERM : FSE_SPACE;
-                goto out;
-            }
-            memset(t, 0, disk - base);
-            memcpy(t, data + base, len - base);
-            if (inplace) crypto_wipe_bytes((uint8_t*)data + base, len - base);   // its copy is in t
-            fcrypt_mac_t m;
-            fcrypt_mac_init(&m, key, nonce, first);
-            uint32_t cl = first, done = 0, ok = 1;
-            int crew = fcrypt_crew_save(&m, key, nonce, first, data, enc, base);   // stage 61: idle cores help
-            while (done < base && ok) {
-                uint32_t n = base - done < CRYPT_PIECE ? base - done : CRYPT_PIECE;
-                if (crew) {
-                    fcrypt_crew_wait(&m, done + n);       // encrypted, and in the tag
-                } else {
-                    fcrypt_piece(key, nonce, first, data + done, enc + done, n, done);
-                    fcrypt_mac_add(&m, enc + done, n);
-                }
-                ok = write_chain(cl, enc + done, n, c.page);
-                done += n;
-                for (uint32_t k = 0; ok && k < n / fat32_cluster_bytes; k++) cl = fat32_next_cluster(cl);
-            }
-            if (crew) fcrypt_crew_end();
-            if (ok) {
-                fcrypt_seal_tail(&m, key, nonce, first, disk, len, base, t, gen);
-                ok = inplace ? write_chain_staged(cl, t, disk - base, c.page)   // copied: t can go now
-                             : write_chain(cl, t, disk - base, c.page);
-            }
-            crypto_wipe_bytes(&m, sizeof m);
-            crypto_wipe_bytes(key, sizeof key);
-            if (inplace) {
-                crypto_wipe_bytes(t, disk - base);
-                kfree(t);
-            }
-            if (!ok) goto out;
-            data = enc;
-        } else if (!write_chain(first, data, len, c.page)) goto out;
-    }
-
-    if (f->s.found) {
-        if (!fat_flush(c.page, 7)) goto out;
-        uint64_t lba;
-        uint8_t* sec = slot_sector(f->dir, f->s.slot, &lba, c.scratch);
-        if (!sec) goto out;
-        int h = hold(lba, sec, 1, c.scratch);
-        if (!h) goto out;
-        fat32_dirent_t* d = &((fat32_dirent_t*)sec)[f->s.slot % 16];
-        d->attr = attr;
-        set_cluster(d, first);
-        d->file_size = disk;
-        stamp(d, 0);
-        if (st > 0 && first) fcrypt_entry_put(d, nonce);
-        if (st > 0) fcrypt_map_put(f->dir, &f->nm, d, f->path);      // stage 59: the home's map
-        if (h == 2 && !hold_sync(lba, sec)) goto out;
-    } else {
-        fat32_dirent_t base;
-        memset(&base, 0, sizeof base);
-        base.attr = attr;
-        set_cluster(&base, first);
-        base.file_size = disk;
-        stamp(&base, 1);
-        if (st > 0 && first) fcrypt_entry_put(&base, nonce);
-        rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch, 1, 0);
-        if (rc != FSE_OK) {
-            if (first) free_chain(first, c.scratch);
-            goto out;
-        }
-        if (st > 0) fcrypt_map_put(f->dir, &f->nm, &base, f->path);
-    }
-
-    if (old_cluster) free_later(old_cluster);
-    if (first && len && !cached) fcache_put_written(first, len, fat32_cluster_gen(first), plain);
-    __atomic_add_fetch(&fat32_files_written, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&fat32_bytes_written, len, __ATOMIC_RELAXED);
-    rc = FSE_OK;
-out:
-    if (rc != FSE_OK && cached && first) fcache_forget_cluster(first);
-    if (plain_own) {
-        crypto_wipe_bytes(plain_own, plain_len);
-        kfree(plain_own);
-    }
-    return wend(&c, rc);
+    PX_FILL(2952);
+    return crypt_write_late3(path, data, len, flags);
 }
 // stage 61: the body is crypt_write_late (.pxl_text); this stub keeps the old size here
 PX_COLD static int crypt_write_file(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
@@ -2841,4 +2656,370 @@ PX_SIDE int fat32_key_sector_io(void* buf, int write) {
     uint64_t lba = (uint64_t)fat32_fat_lba - 2;
     if (write) return ahci_write(lba, 1, (const uint16_t*)buf) && ahci_flush();
     return ahci_read(lba, 1, (uint16_t*)buf);
+}
+
+// --- Stage 64: encryption after close ------------------------------------------------
+//
+// A big save into an open home whose buffer is ours (close's) is encrypted
+// in place by other cores (stage 61); since stage 64 the saving core does not
+// wait for them. Its directory entry is changed now and held like any other
+// (it reaches the disk only after the commit's drain), and the file cache has
+// the plain contents, so readers see the new file at once. What is left (the
+// tag joined, the end block sealed, the writes sent) is done by the next code
+// that holds the fs lock: another save (first thing), a commit (core 0's idle
+// loop runs one 2 ms after saves pause, fsync, sync, logout), or a reader
+// that goes to the disk for this very file. One such save at a time.
+typedef struct behind {
+    fcrypt_mac_t m;
+    uint8_t key[32], nonce[7];
+    uint32_t first, base, len, disk;
+    uint64_t gen;
+    uint8_t* buf;                // the save's buffer (len bytes; the first base go to the disk)
+    uint8_t* t;                  // the last disk - base bytes (end block included)
+} behind_t;
+PX_BSS_LATE10 static behind_t* bh;
+PX_BSS_LATE10 static uint32_t bh_first;   // its first cluster, for readers that hold no lock
+#define BH_DONE_MAX 4
+PX_BSS_LATE10 static uint8_t* bh_done[BH_DONE_MAX];   // buffers whose writes may still run
+PX_BSS_LATE10 static int bh_done_n;
+PX_BSS_LATE10 static uint8_t* bh_page;
+PX_BSS_LATE10 uint64_t fat32_behind_jobs;
+// called through these, so that the optimizer sees the crew code's callers as
+// in stage 63 and compiles it the same (its addresses stay put)
+PX_BSS_LATE10 static void (*volatile bh_wait_fn)(fcrypt_mac_t*, uint32_t);
+PX_BSS_LATE10 static void (*volatile bh_end_fn)(void);
+// It may run in core 0's idle loop (an idle commit), whose stack is not kept
+// 16-byte aligned, and the vector ChaCha20 code that helps with chunks needs
+// that: bh_acall(fn, arg) calls fn(arg) on a 16-byte aligned stack
+void bh_acall(void (*fn)(void*), void* arg);
+__asm__(".pushsection .pxl_text3,\"ax\",@progbits\n"
+        ".type bh_acall,@function\n"
+        "bh_acall:\n"
+        "    push %rbp\n"
+        "    mov %rsp, %rbp\n"
+        "    and $-16, %rsp\n"
+        "    mov %rdi, %rax\n"
+        "    mov %rsi, %rdi\n"
+        "    call *%rax\n"
+        "    mov %rbp, %rsp\n"
+        "    pop %rbp\n"
+        "    ret\n"
+        ".size bh_acall, .-bh_acall\n"
+        ".popsection\n");
+typedef struct { fcrypt_mac_t* m; uint32_t upto; } bh_join_t;
+PX_LATE3 static void bh_join_body(void* a) {
+    bh_join_t* j = (bh_join_t*)a;
+    if (!bh_wait_fn) { bh_wait_fn = fcrypt_crew_wait; bh_end_fn = fcrypt_crew_end; }
+    bh_wait_fn(j->m, j->upto);
+    bh_end_fn();
+}
+PX_LATE3 static void bh_crew_join(fcrypt_mac_t* m, uint32_t upto) {
+    bh_join_t j = { m, upto };
+    bh_acall(bh_join_body, &j);
+}
+
+PX_LATE3 static void bh_free_done(void) {
+    for (int i = 0; i < bh_done_n; i++) kfree(bh_done[i]);
+    bh_done_n = 0;
+}
+
+// The fs lock is held. 1 unless a write could not be sent
+PX_LATE3 static void bh_finish_body(void* res);
+PX_LATE3 static int fat32_behind_finish(void) {
+    if (__builtin_expect(!__atomic_load_n(&bh, __ATOMIC_ACQUIRE), 1)) return 1;
+    int ok = 1;
+    bh_acall(bh_finish_body, &ok);       // its vector code needs an aligned stack (see bh_acall)
+    return ok;
+}
+PX_LATE3 static void bh_finish_body(void* res) {
+    behind_t* b = __atomic_load_n(&bh, __ATOMIC_ACQUIRE);
+    if (!bh_page) {
+        void* p = pmm_alloc_page();
+        if (p) bh_page = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
+    }
+    bh_crew_join(&b->m, b->base);    // every chunk encrypted, and in the tag
+    fcrypt_seal_tail(&b->m, b->key, b->nonce, b->first, b->disk, b->len, b->base, b->t, b->gen);
+    int ok = bh_page != NULL && write_chain(b->first, b->buf, b->base, bh_page);
+    uint32_t cl = b->first;
+    for (uint32_t k = 0; ok && k < b->base / fat32_cluster_bytes; k++) cl = rf_next(cl);
+    ok = ok && write_chain_staged(cl, b->t, b->disk - b->base, bh_page);   // copied: t can go now
+    if (!ok) fat32_wb_err = 1;
+    crypto_wipe_bytes(b->t, b->disk - b->base);
+    kfree(b->t);
+    crypto_wipe_bytes(b->key, sizeof b->key);
+    crypto_wipe_bytes(&b->m, sizeof b->m);
+    // the buffer is ciphertext now: it goes back once its writes have ended
+    if (bh_done_n == BH_DONE_MAX) {      // (not wdrain: its callers stay as they were)
+        if (!ahci_write_drain()) { fat32_wb_err = 1; ok = 0; }
+        bh_free_done();
+    }
+    bh_done[bh_done_n++] = b->buf;
+    __atomic_store_n(&bh, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&bh_first, 0, __ATOMIC_RELEASE);
+    kfree(b);
+    commit_mark();                       // the drain that frees it comes soon
+    *(int*)res = ok;
+}
+
+// A save that failed after its job was handed over: nothing of it goes out
+PX_LATE3 static void bh_cancel(void) {
+    behind_t* b = bh;
+    bh_crew_join(&b->m, b->base);    // the other cores are done with the buffer
+    crypto_wipe_bytes(b->buf, b->len);
+    kfree(b->buf);
+    crypto_wipe_bytes(b->t, b->disk - b->base);
+    kfree(b->t);
+    crypto_wipe_bytes(b, sizeof *b);
+    __atomic_store_n(&bh, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&bh_first, 0, __ATOMIC_RELEASE);
+    kfree(b);
+}
+
+// A reader about to read the file at cluster from the disk: if it is the save
+// still behind, it goes out first (then the disk reads wait for its writes)
+PX_LATE3 void fat32_behind_wait(uint32_t cluster) {
+    if (__builtin_expect(__atomic_load_n(&bh_first, __ATOMIC_ACQUIRE) != cluster || !cluster, 1)) return;
+    process_t* me = fs_sleeper();
+    if (me && __atomic_load_n(&fs_holder, __ATOMIC_ACQUIRE) == me) {
+        fat32_behind_finish();
+        ahci_write_drain();              // its sectors written before they are read
+        return;
+    }
+    int how = fs_lock();
+    if (!how) return;
+    fat32_behind_finish();
+    ahci_write_drain();
+    fs_unlock(how);
+}
+
+
+// Stage 64: a save whose encryption still runs on other cores is finished
+// first (its writes go out), so that the drain below waits for them too;
+// buffers of finished saves go back once the drain is past
+PX_LATE3 static int commit_run_late(void) {
+    int bok = fat32_behind_finish();
+    if (!commit_page) {
+        void* p = pmm_alloc_page();
+        if (!p) return 0;
+        commit_page = (uint8_t*)((uint64_t)p + HHDM_OFFSET);
+    }
+    int ok = fat_flush(commit_page, 8);
+    ok &= wdrain();
+    if (hold_n || pfree_n) {
+        ok = ok && ahci_flush();                         // level 0 is safe
+        for (int lvl = 1; lvl <= 3 && ok; lvl++) {
+            int any = 0;
+            for (int i = 0; i < hold_n; i++) any |= hold_lvl[i] == lvl;
+            if (!any) continue;
+            ok = held_out(lvl) && wdrain() && ahci_flush();
+        }
+        if (ok && pfree_n) {
+            for (int i = 0; i < pfree_n; i++) free_chain(pfree[i], commit_page);
+            ok = fat_flush(commit_page, 8) && wdrain() && ahci_flush();
+        }
+        __atomic_add_fetch(&fat32_commits, 1, __ATOMIC_RELAXED);
+    }
+    hold_n = 0;
+    pfree_n = 0;
+    gone_n = 0;
+    __atomic_store_n(&fat32_commit_due, 0, __ATOMIC_RELEASE);
+    bh_free_done();
+    return ok && bok;
+}
+
+PX_LATE3 static int crypt_write_late3(const char* path, const uint8_t* data, uint32_t len, uint32_t flags) {
+    void* given = (flags & FSW_GIFT) ? (void*)data : NULL;
+    if (len > FAT32_WRITE_MAX) return give_back(given, FSE_SPACE);
+    int st = fcrypt_path(path);
+    if (st < 0) {
+        write_serial(PX_STR("[VAULT] save refused: a home whose user is not logged in\n"));
+        return give_back(given, FSE_PERM);
+    }
+    wctx_t c;
+    int rc = wbegin(&c);
+    if (rc != FSE_OK) return give_back(given, rc);
+    fat32_behind_finish();               // stage 64: one save behind at a time, and its writes before this one's
+    behind_t* bjob = NULL;               // stage 64: this save, if its encryption goes on after close
+    own_set(&c, given, len);
+    void* plain_own = NULL;              // the plain copy when it is ours (wiped at the end)
+    uint32_t plain_len = 0;
+    fnode_t* f = &c.w->a;
+    dio_t io = { .scratch = c.scratch };
+    uint32_t last = 0, total = 0;
+    rc = path_resolve(path, f, &io, NEED_AUTO, 0, 1, &last, &total);
+    if (rc != FSE_OK) goto out;
+    if (f->is_root) { rc = FSE_ISDIR; goto out; }
+    rc = FSE_IO;
+
+    uint32_t old_cluster = 0, old_size = 0;
+    uint8_t attr = (flags & FSW_ATTR_SET) ? (uint8_t)(flags >> 24) : FAT_ATTR_ARCHIVE;
+    if (f->s.found) {
+        fat32_dirent_t* d = &f->s.ent;
+        if (d->attr & 0x10) { rc = FSE_ISDIR; goto out; }
+        if (entry_locked(d, flags)) { rc = FSE_PERM; goto out; }
+        if (flags & FSW_EXCL) { rc = FSE_EXISTS; goto out; }
+        old_cluster = ent_cluster(d);
+        old_size = d->file_size;
+        if (d->attr & FCRYPT_SEALED) old_size = fcrypt_size(old_cluster, old_size);   // stage 58
+        if (!(flags & FSW_ATTR_SET)) attr = d->attr | FAT_ATTR_ARCHIVE;
+    }
+
+    if ((flags & FSW_APPEND) && old_size) {
+        const uint8_t* joined = join_old(&c, old_cluster, old_size, data, len, given, &rc);
+        if (!joined) goto out;
+        data = joined;
+        len += old_size;
+    }
+
+    uint32_t first = 0, disk = len;
+    const uint8_t* plain = data;
+    uint8_t nonce[7];
+    int cached = 0;                      // the file cache has the plain contents already
+    if (st > 0 && len) {
+        // stage 58: padded, with its end block. An empty file stays empty
+        // (no clusters): sealing it would cost a 4 KB write at every create
+        disk = fcrypt_disk_size(len, fat32_cluster_bytes);
+        if (!disk) { rc = FSE_SPACE; goto out; }
+    }
+    attr = (uint8_t)((attr & ~(FCRYPT_MARK | FCRYPT_SEALED)) | (st > 0 && len ? FCRYPT_MARK | FCRYPT_SEALED : 0));
+    if (disk) {
+        uint32_t n = (disk + fat32_cluster_bytes - 1) / fat32_cluster_bytes;
+        first = alloc_chain(n, c.scratch);
+        if (!first) { rc = FSE_SPACE; goto out; }
+        if (st > 0 && len) {
+            // Stage 57: in pieces, each written as soon as it is encrypted,
+            // so the disk works while the rest is encrypted. When the buffer
+            // is ours (given or joined) the file cache takes its plain copy
+            // first and the buffer is encrypted where it is: no second
+            // buffer, and nothing plain left to wipe. Stage 58: the file is
+            // padded and ends in the end block (fcrypt.h), and its tag goes
+            // over every piece.
+            uint32_t base = len / fat32_cluster_bytes * fat32_cluster_bytes;
+            uint8_t* enc = (uint8_t*)data;
+            // A big buffer of ours is encrypted where it is (its tail goes
+            // from a buffer of its own, written before the entry); otherwise
+            // the whole padded file is made in one new buffer and goes out
+            // without waiting, like any save
+            int inplace = c.own == data && c.own_len >= len && len >= CRYPT_INPLACE_MIN;
+            if (inplace) {
+                fcache_put_written(first, len, fat32_cluster_gen(first), data);
+                cached = 1;
+            } else {
+                enc = (uint8_t*)kmalloc(disk);
+                if (!enc) { free_chain(first, c.scratch); rc = FSE_SPACE; goto out; }
+                plain_own = c.own;       // given or joined: ours to wipe
+                plain_len = c.own_len;
+                c.own = enc;             // what goes to the disk, freed when its writes end
+                c.own_len = disk;
+                c.waits = 0;             // the caller's memory is not what is being written
+            }
+            uint8_t* t = inplace ? (uint8_t*)kmalloc(disk - base) : enc + base;
+            uint8_t key[32];
+            uint64_t gen = 0;
+            if (!t || !fcrypt_begin(first, disk, len, nonce, key, &gen)) {   // logged out meanwhile
+                if (inplace && t) kfree(t);
+                if (cached) fcache_forget_cluster(first);
+                free_chain(first, c.scratch);
+                rc = t ? FSE_PERM : FSE_SPACE;
+                goto out;
+            }
+            memset(t, 0, disk - base);
+            memcpy(t, data + base, len - base);
+            if (inplace) crypto_wipe_bytes((uint8_t*)data + base, len - base);   // its copy is in t
+            fcrypt_mac_t m;
+            fcrypt_mac_init(&m, key, nonce, first);
+            uint32_t cl = first, done = 0, ok = 1;
+            int crew = fcrypt_crew_save(&m, key, nonce, first, data, enc, base);   // stage 61: idle cores help
+            // Stage 64: with the buffer ours and other cores on it, the save
+            // goes on without this core: the rest (the tag, the end block,
+            // the writes) is done by the next one to hold the lock (a save,
+            // a commit, a reader of this file), and close returns now
+            if (crew && inplace && (bjob = (behind_t*)kmalloc(sizeof *bjob)) != NULL) {
+                memcpy(&bjob->m, &m, sizeof m);
+                memcpy(bjob->key, key, 32);
+                memcpy(bjob->nonce, nonce, 7);
+                bjob->first = first; bjob->base = base; bjob->len = len; bjob->disk = disk;
+                bjob->gen = gen; bjob->buf = (uint8_t*)data; bjob->t = t;
+                c.own = NULL;                // the buffer is the job's now
+                c.own_len = 0;
+                __atomic_store_n(&bh_first, first, __ATOMIC_RELEASE);
+                __atomic_store_n(&bh, bjob, __ATOMIC_RELEASE);
+                commit_mark();               // a commit comes soon and finishes it
+                done = base;                 // nothing more here
+                t = NULL;
+            }
+            while (done < base && ok) {
+                uint32_t n = base - done < CRYPT_PIECE ? base - done : CRYPT_PIECE;
+                if (crew) {
+                    fcrypt_crew_wait(&m, done + n);       // encrypted, and in the tag
+                } else {
+                    fcrypt_piece(key, nonce, first, data + done, enc + done, n, done);
+                    fcrypt_mac_add(&m, enc + done, n);
+                }
+                ok = write_chain(cl, enc + done, n, c.page);
+                done += n;
+                for (uint32_t k = 0; ok && k < n / fat32_cluster_bytes; k++) cl = fat32_next_cluster(cl);
+            }
+            if (crew && !bjob) fcrypt_crew_end();
+            if (ok && !bjob) {
+                fcrypt_seal_tail(&m, key, nonce, first, disk, len, base, t, gen);
+                ok = inplace ? write_chain_staged(cl, t, disk - base, c.page)   // copied: t can go now
+                             : write_chain(cl, t, disk - base, c.page);
+            }
+            crypto_wipe_bytes(&m, sizeof m);
+            crypto_wipe_bytes(key, sizeof key);
+            if (inplace && t) {
+                crypto_wipe_bytes(t, disk - base);
+                kfree(t);
+            }
+            if (!ok) goto out;
+            data = enc;
+        } else if (!write_chain(first, data, len, c.page)) goto out;
+    }
+
+    if (f->s.found) {
+        if (!fat_flush(c.page, 7)) goto out;
+        uint64_t lba;
+        uint8_t* sec = slot_sector(f->dir, f->s.slot, &lba, c.scratch);
+        if (!sec) goto out;
+        int h = hold(lba, sec, 1, c.scratch);
+        if (!h) goto out;
+        fat32_dirent_t* d = &((fat32_dirent_t*)sec)[f->s.slot % 16];
+        d->attr = attr;
+        set_cluster(d, first);
+        d->file_size = disk;
+        stamp(d, 0);
+        if (st > 0 && first) fcrypt_entry_put(d, nonce);
+        if (st > 0) fcrypt_map_put(f->dir, &f->nm, d, f->path);      // stage 59: the home's map
+        if (h == 2 && !hold_sync(lba, sec)) goto out;
+    } else {
+        fat32_dirent_t base;
+        memset(&base, 0, sizeof base);
+        base.attr = attr;
+        set_cluster(&base, first);
+        base.file_size = disk;
+        stamp(&base, 1);
+        if (st > 0 && first) fcrypt_entry_put(&base, nonce);
+        rc = add_entry(c.w, f, &base, last, total, c.page, c.scratch, 1, 0);
+        if (rc != FSE_OK) {
+            if (first) free_chain(first, c.scratch);
+            goto out;
+        }
+        if (st > 0) fcrypt_map_put(f->dir, &f->nm, &base, f->path);
+    }
+
+    if (old_cluster) free_later(old_cluster);
+    if (first && len && !cached) fcache_put_written(first, len, fat32_cluster_gen(first), plain);
+    __atomic_add_fetch(&fat32_files_written, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&fat32_bytes_written, len, __ATOMIC_RELAXED);
+    rc = FSE_OK;
+out:
+    if (rc != FSE_OK && bjob && __atomic_load_n(&bh, __ATOMIC_ACQUIRE) == bjob) bh_cancel();   // its chain is not used
+    if (rc == FSE_OK && bjob) fat32_behind_jobs++;
+    if (rc != FSE_OK && cached && first) fcache_forget_cluster(first);
+    if (plain_own) {
+        crypto_wipe_bytes(plain_own, plain_len);
+        kfree(plain_own);
+    }
+    return wend(&c, rc);
 }
