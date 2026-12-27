@@ -411,33 +411,116 @@ int fat32_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t*
     return 1;
 }
 
-uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
-    if (!fat32_ready) return 0;
+// Stage 63: a whole file into a kernel buffer, straight from the disk into
+// the buffer's own pages. Sectors next to each other on the disk go as one
+// command whose pieces are the buffer's physical runs (up to AHCI_MAX_PRD of
+// them, 8192 sectors), and every command goes out before the first is waited
+// for, as fat32_read_pages does: before, each cluster was one command that
+// was waited for and then copied (4 MB in about 9 MB/s under QEMU). A last
+// partial sector comes through a spare page. A buffer the DMA can't use (odd
+// address, or a page with no mapping) takes the old way.
+static inline __attribute__((always_inline)) int rf_flush(ahci_batch_t* b, uint64_t lba, uint32_t n, const uint64_t* pp, const uint32_t* pb, int np) {
+    return n == 0 || ahci_batch_read(b, lba, n, pp, pb, np);
+}
 
-    uint32_t cluster = start_cluster;
-    uint32_t done = 0;
+// fat32_next_cluster, again here: one more caller makes the link-time
+// inliner give it its own copy in .text, which moves the hot code after it
+PX_LATE3 static uint32_t rf_next(uint32_t cluster) {
+    uint32_t fat_offset = cluster * 4;
+    uint32_t fat_sector = fat32_fat_lba + (fat_offset / 512);
+    uint32_t entry_index = (fat_offset % 512) / 4;
+    const uint8_t* s = bcache_sector(fat_sector);
+    if (s) return ((const uint32_t*)s)[entry_index] & 0x0FFFFFFF;
+    void* p = pmm_alloc_page();
+    if (!p) return 0x0FFFFFFF;
+    uint32_t* buf = (uint32_t*)((uint64_t)p + HHDM_OFFSET);
+    uint32_t val = 0x0FFFFFFF;
+    if (ahci_read(fat_sector, 1, (uint16_t*)buf)) val = buf[entry_index] & 0x0FFFFFFF;
+    pmm_free_page(p);
+    return val;
+}
 
+PX_LATE3 static uint32_t read_file_slow(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
+    uint32_t cluster = start_cluster, done = 0;
     void* tp = pmm_alloc_page();
+    if (!tp) return 0;
     uint8_t* tmp = (uint8_t*)((uint64_t)tp + HHDM_OFFSET);
-
     while (cluster < 0x0FFFFFF8 && done < file_size) {
         if (!fat32_read_cluster(cluster, tmp)) {
-            write_serial("[FS] Cluster read fail\n");
+            write_serial("[FS] Cluster read fail\n");   // in .rodata, where it was
             pmm_free_page(tp);
             return 0;
         }
-
         uint32_t to_copy = fat32_cluster_bytes;
         if (done + to_copy > file_size) to_copy = file_size - done;
-
         memcpy(out + done, tmp, to_copy);
-
         done += to_copy;
-        cluster = fat32_next_cluster(cluster);
+        cluster = rf_next(cluster);
     }
-
     pmm_free_page(tp);
     return done;
+}
+
+PX_LATE3 static uint32_t read_file_late(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
+    if (!fat32_ready) return 0;
+    if (((uint64_t)out & 1) || file_size == 0) return read_file_slow(start_cluster, file_size, out);
+    uint32_t full = file_size / 512, tail = file_size % 512;
+    uint64_t pp[AHCI_MAX_PRD];
+    uint32_t pb[AHCI_MAX_PRD];
+    int np = 0;
+    uint64_t run_lba = 0, tail_lba = 0;
+    uint32_t run_n = 0;
+    uint64_t vpage = 1, ppage = 0;             // the last page looked up (1: none yet)
+    uint32_t cluster = start_cluster;
+    ahci_batch_t b;
+    ahci_batch_init(&b);
+    for (uint32_t k = 0; k < full + (tail ? 1 : 0); k++) {
+        if (k && k % fat32_spc == 0) cluster = rf_next(cluster);
+        if (cluster < 2 || cluster >= 0x0FFFFFF8) { ahci_batch_wait(&b); return 0; }
+        uint64_t lba = cluster_to_lba(cluster) + k % fat32_spc;
+        if (k == full) { tail_lba = lba; break; }
+        // a new command when the disk run breaks or this one is full
+        if (run_n && (lba != run_lba + run_n || run_n == 8192 || np > AHCI_MAX_PRD - 2)) {
+            if (!rf_flush(&b, run_lba, run_n, pp, pb, np)) { ahci_batch_wait(&b); return 0; }
+            run_n = 0; np = 0;
+        }
+        if (!run_n) run_lba = lba;
+        // this sector's bytes in the buffer: one or two physical pieces
+        uint64_t v = (uint64_t)out + (uint64_t)k * 512;
+        for (uint32_t left = 512; left;) {
+            uint64_t pg = v & ~0xFFFULL;
+            if (pg != vpage) {
+                vpage = pg;
+                ppage = vmm_kernel_phys(pg);
+                if (!ppage) { ahci_batch_wait(&b); return read_file_slow(start_cluster, file_size, out); }
+            }
+            uint32_t take = 4096 - (uint32_t)(v & 0xFFF);
+            if (take > left) take = left;
+            uint64_t ph = ppage + (v & 0xFFF);
+            if (np && pp[np - 1] + pb[np - 1] == ph) pb[np - 1] += take;
+            else { pp[np] = ph; pb[np] = take; np++; }
+            v += take; left -= take;
+        }
+        run_n++;
+    }
+    if (!rf_flush(&b, run_lba, run_n, pp, pb, np)) { ahci_batch_wait(&b); return 0; }
+    if (!ahci_batch_wait(&b)) return 0;
+    if (tail) {
+        void* tp = pmm_alloc_page();
+        if (!tp) return 0;
+        uint8_t* tmp = (uint8_t*)((uint64_t)tp + HHDM_OFFSET);
+        int ok = ahci_read(tail_lba, 1, (uint16_t*)tmp);
+        if (ok) memcpy(out + (uint64_t)full * 512, tmp, tail);
+        pmm_free_page(tp);
+        if (!ok) return 0;
+    }
+    return file_size;
+}
+
+// stage 63: the body is read_file_late (.pxl_text3); this stub keeps the old size here
+__attribute__((noinline)) uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
+    PX_FILL(644);
+    return read_file_late(start_cluster, file_size, out);
 }
 
 // --- Writing ------------------------------------------------------------

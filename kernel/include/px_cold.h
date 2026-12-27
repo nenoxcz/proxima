@@ -28,6 +28,7 @@
 // .pxl_rodata strings went there, and new ones would move what follows it)
 #define PX_LATE2 __attribute__((cold, noinline, section(".pxl_text2")))
 #define PX_STRL2(s) ({ static const struct { char c[sizeof s]; } px_strl2_ __attribute__((section(".pxl_rodata2"))) = { s }; px_strl2_.c; })
+#define PX_LATE3 __attribute__((cold, noinline, section(".pxl_text3")))   // stage 63+: after stage 62's
 // A string literal kept in .rodata.px
 #define PX_STR(s) ({ static const char px_str_[] __attribute__((section(".rodata.px"))) = s; px_str_; })
 // A variable kept in .bss.px (last in .bss)

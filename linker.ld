@@ -72,6 +72,7 @@ SECTIONS
         /* stage 62+: after every stage 61 function and string */
         *(.pxl_text2)
         *(.pxl_rodata2)
+        *(.pxl_text3)      /* stage 63+ */
     } :cold
 
     /* Segment edges for the page rights (kernel/arch/harden.c) */
