@@ -30,6 +30,8 @@
 #include "fcrypt.h"
 #include "chacha_fast.h"
 #include "poly1305_64.h"
+#include "tpm.h"
+#include "app.h"
 #include "../../third_party/monocypher/monocypher.h"
 
 typedef struct {
@@ -979,7 +981,7 @@ PX_COLD int fcrypt_name_stored(uint32_t dir, const char* s, int len, fat_name_t*
 
 // Stage 60: the stage 58 stored name of s, for the second search in a home
 // that still has such names (not remembered: the cache keeps the new form)
-PX_BSS_LATE7 int fcrypt_v1names;
+PX_BSS_LATE7M int fcrypt_v1names;
 PX_COLD int fcrypt_name_stored_v1(uint32_t dir, const char* s, int len, fat_name_t* out) {
     if (len < 1 || len > FCRYPT_NAME_MAX || !fat_name_parse(s, len, out)) return 0;
     char enc[240];
@@ -1146,19 +1148,19 @@ _Static_assert(sizeof(mrec_t) == 88, "mrec_t is the map file's record");
 #define MAP_HDR 48                // "PXHM" 1 0 0 0, nonce 24, tag 16, then 4 more to 8-align: hgen at 48
 #define MAP_PLAIN_HDR 16          // hgen 8, flags 4, count 4
 
-PX_BSS_LATE7 static mrec_t* mtab;            // open addressing by tag, backward-shift deletes
-PX_BSS_LATE7 static uint32_t mcap, mcount;
-PX_BSS_LATE7 static uint32_t* dtab;          // the home's folders (first clusters), the same way
-PX_BSS_LATE7 static uint32_t dcap, dcount;
+PX_BSS_LATE7M static mrec_t* mtab;            // open addressing by tag, backward-shift deletes
+PX_BSS_LATE7M static uint32_t mcap, mcount;
+PX_BSS_LATE7M static uint32_t* dtab;          // the home's folders (first clusters), the same way
+PX_BSS_LATE7M static uint32_t dcap, dcount;
 PX_BSS_LATE7 static spinlock_t map_lock;
 PX_BSS_LATE7 static int map_on;              // the map of the open home is in memory
-PX_BSS_LATE7 int fcrypt_map_due;             // changed since it was written (core 0's idle loop)
+PX_BSS_LATE7M int fcrypt_map_due;             // changed since it was written (core 0's idle loop)
 PX_BSS_LATE7 static uint64_t map_changed_ms, map_saved_ms;
-PX_BSS_LATE7 static int map_busy;
-PX_BSS_LATE7 static uint8_t hmap_key[32];
-PX_BSS_LATE7 static char mpath[48];          // "/SYSTEM/<user>.VLT"
-PX_BSS_LATE7 static uint32_t chk_missing, chk_older, chk_held, chk_dirs, chk_moved, chk_new;
-PX_BSS_LATE7 static int chk_state;           // 0 no map yet, 1 read, 2 did not open, 3 none to check
+PX_BSS_LATE7M static int map_busy;
+PX_BSS_LATE7K static uint8_t hmap_key[32];
+PX_BSS_LATE7K static char mpath[48];          // "/SYSTEM/<user>.VLT"
+PX_BSS_LATE7M static uint32_t chk_missing, chk_older, chk_held, chk_dirs, chk_moved, chk_new;
+PX_BSS_LATE7M static int chk_state;           // 0 no map yet, 1 read, 2 did not open, 3 none to check
 
 PX_COLD static uint32_t th(const uint8_t tag[16], uint32_t cap) {
     uint32_t h = (uint32_t)tag[0] | (uint32_t)tag[1] << 8 | (uint32_t)tag[2] << 16 | (uint32_t)tag[3] << 24;
@@ -1366,9 +1368,253 @@ PX_COLD void fcrypt_map_drop(uint32_t dir, const fat_name_t* nm) {
     spin_unlock_irqrestore(&map_lock, fl);
 }
 
+// --- Stage 62: a whole disk put back ------------------------------------------------
+//
+// The map (stage 59) finds files put back one by one, but a copy of the whole
+// disk put back carries an old map that agrees with its old files. A counter
+// in the TPM (it only goes up, and lives in the chip, not on the disk) tells
+// the copy from the disk this machine last used: /SYSTEM/HOMES.ST holds the
+// counter's value as of its last write ("epoch") and, for each user, the tags
+// of their last two maps, under a MAC from the machine key. The counter goes
+// up by one at each login and logout: the file with the new value first
+// (flushed), then the counter. At login the file must carry the counter's
+// value (or one more: a power cut between the two), and the user's map one of
+// the two tags. Otherwise every file in the home is kept closed until
+// `vault accept`. With no TPM nothing here runs (the file is never made).
+#define HST_MAX 32
+#define HST_HDR 24                // "PXHS" 1 0 0 0, count 4, flags 4, epoch 8
+#define HS_ALL 1                  // the record was lost: a user with no entry is held too
+#define SE_ROLLED 1               // a put-back copy was found: hold this home at its next login
+typedef struct { uint8_t id[16], a[16], b[16]; uint32_t flags; } sent_t;
+typedef struct {
+    uint64_t epoch, T;            // epoch: as read from the file; T: the counter now
+    uint32_t n, hflags;
+    sent_t e[HST_MAX];
+    uint8_t me[16], pw[32];       // this session's user; the counter's auth value
+} hst_t;
+#define HST_BYTES (HST_HDR + HST_MAX * (uint32_t)sizeof(sent_t) + 32)
+PX_BSS_LATE9 static spinlock_t hst_lock;
+PX_BSS_LATE9 static hst_t* hst;   // non-NULL: the counter guards this session's home
+PX_BSS_LATE9 static int hst_busy, hst_dirty, hst_bump_due, hst_close_due;
+PX_BSS_LATE9 static int hst_roll; // what this login found: 0 fine, 1 older copy, 2 map swapped or gone, 3 record gone, 4 record changed, 5 counter removed
+PX_BSS_LATE9 static int hst_seen; // the same, for `vault` (until vault accept)
+
+PX_LATE2 static int hdiff16(const uint8_t* a, const uint8_t* b) { uint8_t z = 0; for (int i = 0; i < 16; i++) z |= a[i] ^ b[i]; return z; }
+PX_LATE2 static uint32_t le32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+PX_LATE2 static int hst_mac(const uint8_t* p, uint32_t n, uint8_t out[32]) {
+    uint8_t k[32];
+    if (!app_machine_kdf(PX_STRL2("proxima homes state v1"), NULL, 0, k)) return 0;
+    crypto_blake2b_keyed(out, 32, k, 32, p, n);
+    crypto_wipe(k, sizeof k);
+    return 1;
+}
+
+PX_LATE2 static void hst_id(const char* user, uint8_t id[16]) {
+    uint8_t o[32];
+    uint32_t n = 0;
+    while (user[n] && n < 64) n++;
+    app_machine_kdf(PX_STRL2("proxima homes name"), (const uint8_t*)user, n, o);
+    memcpy(id, o, 16);
+    crypto_wipe(o, sizeof o);
+}
+
+// 1 read and its MAC fine, 0 no file, -1 there but not right
+PX_LATE2 static int hst_read(hst_t* h) {
+    fat32_info_t in;
+    if (fat32_lookup(PX_STRL2("/SYSTEM/HOMES.ST"), &in, 0) != FSE_OK || (in.attr & 0x10)) return 0;
+    if (in.size < HST_HDR + 32 || in.size > HST_BYTES || (in.size - HST_HDR - 32) % sizeof(sent_t)) return -1;
+    uint8_t* b = (uint8_t*)kmalloc(in.size);
+    if (!b) return -1;
+    int r = -1;
+    uint8_t m[32];
+    static const uint8_t mg[8] __attribute__((section(".pxl_rodata2"))) = { 'P', 'X', 'H', 'S', 1, 0, 0, 0 };
+    if (fat32_read_file(in.cluster, in.size, b) == in.size && hst_mac(b, in.size - 32, m)
+        && !(hdiff16(m, b + in.size - 32) | hdiff16(m + 16, b + in.size - 16)) && !bdiff8(b, mg)
+        && le32(b + 8) == (in.size - HST_HDR - 32) / sizeof(sent_t)) {
+        h->n = le32(b + 8);
+        h->hflags = le32(b + 12);
+        h->epoch = (uint64_t)le32(b + 16) | (uint64_t)le32(b + 20) << 32;
+        memcpy(h->e, b + HST_HDR, h->n * sizeof(sent_t));
+        r = 1;
+    }
+    kfree(b);
+    return r;
+}
+
+// The file from h with this epoch (b: HST_BYTES of kmalloc, now the file system's)
+PX_LATE2 static int hst_save(const hst_t* h, uint64_t epoch, uint8_t* b, int sync) {
+    uint32_t len = HST_HDR + h->n * (uint32_t)sizeof(sent_t) + 32;
+    memset(b, 0, HST_HDR);
+    b[0] = 'P'; b[1] = 'X'; b[2] = 'H'; b[3] = 'S'; b[4] = 1;
+    for (int i = 0; i < 4; i++) { b[8 + i] = (uint8_t)(h->n >> (8 * i)); b[12 + i] = (uint8_t)(h->hflags >> (8 * i)); }
+    for (int i = 0; i < 8; i++) b[16 + i] = (uint8_t)(epoch >> (8 * i));
+    memcpy(b + HST_HDR, h->e, h->n * sizeof(sent_t));
+    if (!hst_mac(b, len - 32, b + len - 32)) { kfree(b); return 0; }
+    uint32_t wf = FSW_ROOT | FSW_GIFT | FSW_ATTR_SET | ((uint32_t)(FAT_ATTR_RO | FAT_ATTR_SYS | FAT_ATTR_HIDDEN) << 24);
+    int ok = fat32_save(PX_STRL2("/SYSTEM/HOMES.ST"), b, len, wf) == FSE_OK;
+    if (ok && sync) ok = fat32_sync();
+    return ok;
+}
+
+PX_LATE2 static sent_t* hst_find(hst_t* h, const uint8_t id[16], int add) {
+    for (uint32_t i = 0; i < h->n; i++) if (!hdiff16(h->e[i].id, id)) return &h->e[i];
+    if (!add || h->n == HST_MAX) return NULL;
+    sent_t* e = &h->e[h->n++];
+    memset(e, 0, sizeof *e);
+    memcpy(e->id, id, 16);
+    return e;
+}
+
+// The work asked for, by one caller at a time (a caller that finds another at
+// it leaves it there: the one at work goes round again). Each save carries the
+// counter's value, a bump the value one more, flushed, and then the counter.
+PX_LATE2 static void hst_run(void) {
+    for (;;) {
+        uint8_t* b = (uint8_t*)kmalloc(HST_BYTES);
+        uint64_t fl = spin_lock_irqsave(&hst_lock);
+        hst_t* h = hst;
+        if (!h || !b || !(hst_dirty || hst_bump_due)) {
+            hst_t* gone = NULL;
+            if (h && hst_close_due && !(hst_dirty || hst_bump_due)) { gone = h; hst = NULL; hst_close_due = 0; }
+            if (!b) hst_dirty = hst_bump_due = 0;
+            hst_busy = 0;
+            spin_unlock_irqrestore(&hst_lock, fl);
+            if (b) kfree(b);
+            if (gone) { crypto_wipe(gone, sizeof *gone); kfree(gone); }
+            return;
+        }
+        int bump = hst_bump_due, sync = bump || hst_dirty > 1;
+        hst_bump_due = hst_dirty = 0;
+        uint64_t ep = bump ? h->T + 1 : h->T;
+        hst_t* c = (hst_t*)kmalloc(sizeof *c);
+        if (c) memcpy(c, h, sizeof *c);
+        spin_unlock_irqrestore(&hst_lock, fl);
+        if (!c) { kfree(b); continue; }
+        int ok = hst_save(c, ep, b, sync);
+        uint64_t v = 0;
+        int r = ok && bump ? tpm_counter(c->pw, TPMC_BUMP, &v) : TPMC_ERROR;
+        crypto_wipe(c, sizeof *c);
+        kfree(c);
+        fl = spin_lock_irqsave(&hst_lock);
+        if (bump && r == TPMC_OK && hst) {
+            hst->T = v;
+            if (v != ep) hst_dirty |= 2;              // not the value written: write the one it is
+        }
+        spin_unlock_irqrestore(&hst_lock, fl);
+        if (!ok || (bump && r != TPMC_OK)) {
+            write_serial(PX_STRL2("[VAULT] home counter: "));
+            write_serial(!ok ? PX_STRL2("record not saved\n") : PX_STRL2("counter did not go up\n"));
+        }
+    }
+}
+
+// what: 1 save, 2 save and flush, 4 the counter up, 8 then close
+PX_LATE2 static void hst_kick(int what) {
+    uint64_t fl = spin_lock_irqsave(&hst_lock);
+    if (!hst) { spin_unlock_irqrestore(&hst_lock, fl); return; }
+    if ((what & 3) > hst_dirty) hst_dirty = what & 3;
+    if (what & 4) hst_bump_due = 1;
+    if (what & 8) hst_close_due = 1;
+    if (hst_busy) { spin_unlock_irqrestore(&hst_lock, fl); return; }
+    hst_busy = 1;
+    spin_unlock_irqrestore(&hst_lock, fl);
+    hst_run();
+}
+
+// map_write: tag is the new map's. before 1: the record says new and old map, flushed
+// (then the map is written); before 0, after it: the old one goes
+PX_LATE2 static void hst_map(const uint8_t tag[16], int before) {
+    uint64_t fl = spin_lock_irqsave(&hst_lock);
+    sent_t* e = hst ? hst_find(hst, hst->me, 1) : NULL;
+    if (e && before) { memcpy(e->b, e->a, 16); memcpy(e->a, tag, 16); e->flags &= ~(uint32_t)SE_ROLLED; }
+    else if (e && !hdiff16(e->a, tag)) memset(e->b, 0, 16);
+    spin_unlock_irqrestore(&hst_lock, fl);
+    if (e) hst_kick(before ? 2 : 1);
+}
+
+// The tag of the map file now on the disk (its Poly1305 tag: new with each write): 1, or 0 none
+PX_LATE2 static int map_tag(uint8_t tag[16]) {
+    fat32_info_t in;
+    if (fat32_lookup(mpath, &in, 0) != FSE_OK || (in.attr & 0x10) || in.size < MAP_HDR) return 0;
+    uint8_t* b = (uint8_t*)kmalloc(in.size);
+    if (!b) return 0;
+    int r = fat32_read_file(in.cluster, in.size, b) == in.size;
+    if (r) memcpy(tag, b + 32, 16);
+    kfree(b);
+    return r;
+}
+
+// Login, before the home check: the counter, the record, and this user's map
+PX_LATE2 static void hst_open(const char* user) {
+    hst_roll = 0;
+    hst_t* h = (hst_t*)kmalloc(sizeof *h);
+    if (!h) return;
+    memset(h, 0, sizeof *h);
+    uint64_t T = 0;
+    int r = TPMC_NONE;
+    if (app_machine_kdf(PX_STRL2("proxima nv counter auth"), NULL, 0, h->pw)) r = tpm_counter(h->pw, TPMC_READ, &T);
+    if (r == TPMC_NONE) { crypto_wipe(h, sizeof *h); kfree(h); return; }   // no TPM: as before
+    if (r == TPMC_ERROR) {
+        terminal_puts(PX_STRL2("Home check: the TPM's counter did not answer, so this start can't tell whether the whole disk was put back.\n"));
+        write_serial(PX_STRL2("[VAULT] home counter: no answer\n"));
+        crypto_wipe(h, sizeof *h); kfree(h); return;
+    }
+    hst_id(user, h->me);
+    int st = hst_read(h);
+    if (r == TPMC_MISSING) {
+        // No counter: the first start with one. But a record that this machine's
+        // key still opens means the counter was there and was taken out of the
+        // TPM (clearing the TPM would have lost the machine key too)
+        if (tpm_counter(h->pw, TPMC_MAKE, &T) != TPMC_OK) {
+            terminal_puts(PX_STRL2("Home check: the TPM did not make the counter, so a whole-disk put-back can't be told this time.\n"));
+            crypto_wipe(h, sizeof *h); kfree(h); return;
+        }
+        h->T = T;
+        if (st != 0) {
+            hst_roll = 5;
+            if (st < 0) { h->n = 0; h->hflags = HS_ALL; }
+            for (uint32_t i = 0; i < h->n; i++) h->e[i].flags |= SE_ROLLED;
+        }
+        write_serial(PX_STRL2("[VAULT] home counter made\n"));
+    } else {
+        h->T = T;
+        if (st <= 0) hst_roll = st == 0 ? 3 : 4;
+        else if (h->epoch == T + 1) {                // a power cut before the counter went up: up it now
+            uint64_t v = 0;
+            if (tpm_counter(h->pw, TPMC_BUMP, &v) == TPMC_OK) h->T = v;
+            if (h->T != h->epoch) hst_roll = 1;
+        } else if (h->epoch != T) hst_roll = 1;
+        if (hst_roll) {                              // every home on this disk: held at its next login
+            if (st <= 0) { h->n = 0; h->hflags = HS_ALL; }
+            for (uint32_t i = 0; i < h->n; i++) h->e[i].flags |= SE_ROLLED;
+        }
+    }
+    sent_t* e = hst_find(h, h->me, 0);
+    uint8_t tag[16];
+    int has = map_tag(tag);
+    if (!hst_roll) {
+        if (e && (e->flags & SE_ROLLED)) hst_roll = 1;
+        else if (!e && (h->hflags & HS_ALL)) hst_roll = 3;
+        else if (e && (!has || (hdiff16(tag, e->a) && hdiff16(tag, e->b)))) hst_roll = 2;
+    }
+    write_serial(PX_STRL2("[VAULT] home counter "));
+    write_serial_hex(h->T);
+    write_serial(PX_STRL2(" record "));
+    write_serial_hex(h->epoch);
+    write_serial(PX_STRL2(" found "));
+    write_serial_hex((uint64_t)hst_roll);
+    write_serial(PX_STRL2("\n"));
+    uint64_t fl = spin_lock_irqsave(&hst_lock);
+    if (hst) { spin_unlock_irqrestore(&hst_lock, fl); crypto_wipe(h, sizeof *h); kfree(h); return; }   // the last session still closing
+    hst = h;
+    spin_unlock_irqrestore(&hst_lock, fl);
+    if (hst_roll) hst_kick(2);    // the marks on the other homes, now
+}
+
 // Write the map: the records as they are now, after a sync (so every
 // version it names is on the disk). clean: the session ends here (logout).
-PX_COLD static int map_write(int clean) {
+PX_LATE2 static int map_write_late(int clean) {
     uint64_t fl = spin_lock_irqsave(&map_lock);
     if (!map_on || map_busy) { spin_unlock_irqrestore(&map_lock, fl); return 0; }
     map_busy = 1;
@@ -1396,12 +1642,21 @@ PX_COLD static int map_write(int clean) {
     crypto_aead_lock(p, b + 32, k, b + 8, ad, 8, p, size - MAP_HDR);
     crypto_wipe(k, sizeof k);
     fat32_sync();                         // every version the map names is on the disk first
+    uint8_t tag[16];
+    memcpy(tag, b + 32, 16);
+    hst_map(tag, 1);                      // stage 62: the record names this map first
     uint32_t wf = FSW_ROOT | FSW_GIFT | FSW_ATTR_SET | ((uint32_t)(FAT_ATTR_RO | FAT_ATTR_SYS | FAT_ATTR_HIDDEN) << 24);
     int rc = fat32_save(mpath, b, size, wf);
     if (rc != FSE_OK) __atomic_store_n(&fcrypt_map_due, 1, __ATOMIC_RELEASE);   // try again later
+    else if (__atomic_load_n(&hst, __ATOMIC_ACQUIRE) && fat32_sync()) hst_map(tag, 0);
     map_saved_ms = sched_now_ms();
     map_busy = 0;
     return rc == FSE_OK;
+}
+// stage 62: the body is map_write_late (.pxl_text); this stub keeps the old size here
+PX_COLD static int map_write(int clean) {
+    PX_FILL(746);
+    return map_write_late(clean);
 }
 
 // Core 0's idle loop while the map has changes: written once changes have
@@ -1697,7 +1952,43 @@ PX_COLD static void home_check(struct scan* s, uint32_t root) {
     write_serial(PX_STR("\n"));
 }
 
-PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
+// Stage 62: after the home check, when hst_open found a put-back copy: every
+// file in the home kept closed (vault accept opens them)
+PX_LATE2 static void hst_hold(struct scan* s) {
+    int why = hst_roll;
+    hst_seen = why;
+    if (!why) return;
+    uint32_t n = 0;
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    for (uint32_t i = 0; i < mcap; i++) {
+        if (!rec_used(&mtab[i]) || (mtab[i].kind & 3) != MK_FILE) continue;
+        if (!(mtab[i].kind & MK_HELD)) { mtab[i].kind |= MK_HELD; n++; }
+    }
+    if (n) map_touch();
+    spin_unlock_irqrestore(&map_lock, fl);
+    fl = spin_lock_irqsave(&fr_lock);
+    for (uint32_t i = 0; i < s->on; i++) {
+        if (s->obs[i].kind != MK_FILE || s->obs[i].cluster < 2) continue;
+        fent_t* f = find_locked(s->obs[i].cluster, 0);
+        if (f) f->held = 1;
+    }
+    spin_unlock_irqrestore(&fr_lock, fl);
+    chk_held += n;
+    terminal_puts(PX_STRL2("Home check: "));
+    volatile int vw = why;            // compared one by one: no table in .rodata for these
+    if (vw == 1) terminal_puts(PX_STRL2("this disk is an older copy than the one this machine last used (its TPM counter is ahead of the disk)"));
+    else if (vw == 2) terminal_puts(PX_STRL2("your home's record was swapped for an older one or removed"));
+    else if (vw == 5) terminal_puts(PX_STRL2("the TPM's counter for this disk was removed from the chip"));
+    else terminal_puts(PX_STRL2("the record that ties this disk to the TPM's counter is gone or was changed"));
+    terminal_puts(PX_STRL2(", so every file in your home is kept closed. Check them, then type: vault accept\n"));
+    write_serial(PX_STRL2("[VAULT] whole home held: "));
+    write_serial_hex((uint64_t)why);
+    write_serial(PX_STRL2(" files "));
+    write_serial_hex(n);
+    write_serial(PX_STRL2("\n"));
+}
+
+PX_LATE2 static int unlock_late(const char* home, const uint8_t key[32]) {
     fcrypt_lock();
     uint64_t fl = spin_lock_irqsave(&fr_lock);
     memcpy(fkey, key, 32);
@@ -1736,20 +2027,30 @@ PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
         for (int i = 0; ext[i]; i++) mpath[o++] = ext[i];
         mpath[o] = 0;
     }
+    hst_open(home + 6);               // stage 62: the TPM's counter and the record, first
     home_check(s, in.cluster);
+    hst_hold(s);
     if (s->obs) { crypto_wipe(s->obs, s->ocap * sizeof(mobs_t)); kfree(s->obs); }
     crypto_wipe(s, sizeof *s);
     kfree(s);
     map_write(0);                     // the map as it is now (and "not ended with logout")
+    hst_kick(4);                      // stage 62: the counter up (a copy from before now shows)
     write_serial(PX_STR("[VAULT] home open, encrypted files "));
     write_serial_hex(files);
     if (bad) { write_serial(PX_STR(" not opening ")); write_serial_hex(bad); }
     write_serial(PX_STR("\n"));
     return 1;
 }
+// stage 62: the body is unlock_late (.pxl_text); this stub keeps the old size here
+PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
+    PX_FILL(745);
+    return unlock_late(home, key);
+}
 
 PX_LATE static void lock_late(void) {
     if (__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) map_write(1);   // stage 59: the session ends here
+    hst_kick(4 | 8);                  // stage 62: the counter up, and the record closed
+    hst_seen = 0;
     uint64_t fl = spin_lock_irqsave(&map_lock);
     __atomic_store_n(&map_on, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&fcrypt_map_due, 0, __ATOMIC_RELEASE);
@@ -1895,7 +2196,12 @@ PX_LATE static int vault_cmd_late(const char* arg) {
     }
     if (!accept) {
         terminal_puts(PX_STR("Home check at login: "));
-        if (chk_state == 0) terminal_puts(PX_STR("first map of this home made.\n"));
+        volatile int vs = hst_seen;   // compared one by one: no table in .rodata for these
+        if (vs == 1) terminal_puts(PX_STRL2("the disk was an older copy than the TPM's counter, so every file was kept closed.\n"));
+        else if (vs == 2) terminal_puts(PX_STRL2("your home's record was swapped for an older one or removed, so every file was kept closed.\n"));
+        else if (vs == 5) terminal_puts(PX_STRL2("the TPM's counter for this disk had been removed, so every file was kept closed.\n"));
+        else if (vs) terminal_puts(PX_STRL2("the record tying the disk to the TPM's counter was gone or changed, so every file was kept closed.\n"));
+        else if (chk_state == 0) terminal_puts(PX_STR("first map of this home made.\n"));
         else if (chk_state == 2) terminal_puts(PX_STR("the old map did not open, a new one was made.\n"));
         else if (!(chk_missing | chk_older | chk_new | chk_dirs | chk_moved)) terminal_puts(PX_STR("everything as you left it.\n"));
         else {
@@ -1919,6 +2225,7 @@ PX_LATE static int vault_cmd_late(const char* arg) {
         fl = spin_lock_irqsave(&fr_lock);
         for (uint32_t i = 0; i < fcap; i++) ftab[i].held = 0;
         spin_unlock_irqrestore(&fr_lock, fl);
+        hst_seen = 0;
         tputn(held); terminal_puts(PX_STR(" files open again.\n"));
         write_serial(PX_STR("[VAULT] accept ")); write_serial_hex(held); write_serial(PX_STR("\n"));
     } else if (!held) {
@@ -1936,7 +2243,43 @@ PX_COLD int fcrypt_vault_cmd(const char* arg) {
 }
 
 // userdel, and passwd NAME forget (a new key: the old map can't open): the map file goes
-PX_COLD void fcrypt_map_forget(const char* user) {
+// Stage 62: the user's entry out of the record (the open session's, or the file's)
+PX_LATE2 static void hst_forget(const char* user) {
+    hst_t* h = (hst_t*)kmalloc(sizeof *h);
+    uint8_t* b = (uint8_t*)kmalloc(HST_BYTES);
+    if (!h || !b || !app_machine_kdf(PX_STRL2("proxima nv counter auth"), NULL, 0, h->pw)) {
+        if (h) kfree(h);
+        if (b) kfree(b);
+        return;
+    }
+    uint8_t id[16];
+    hst_id(user, id);
+    int done = 0;
+    uint64_t fl = spin_lock_irqsave(&hst_lock);
+    if (hst) {
+        sent_t* e = hst_find(hst, id, 0);
+        if (e) { *e = hst->e[--hst->n]; }
+        done = 1;
+    }
+    spin_unlock_irqrestore(&hst_lock, fl);
+    if (done) {
+        hst_kick(2);
+        kfree(b);
+    } else {
+        memset(h, 0, sizeof *h);
+        sent_t* e;
+        if (hst_read(h) > 0 && (e = hst_find(h, id, 0)) != NULL) {
+            *e = h->e[--h->n];
+            if (!hst_save(h, h->epoch, b, 1)) write_serial(PX_STRL2("[VAULT] home counter: record not saved\n"));
+        } else {
+            kfree(b);
+        }
+    }
+    crypto_wipe(h, sizeof *h);
+    kfree(h);
+}
+
+PX_LATE2 static void map_forget_late(const char* user) {
     char p[48];
     static const char pre[] __attribute__((section(".rodata.px"))) = "/SYSTEM/";
     int o = 0;
@@ -1944,6 +2287,12 @@ PX_COLD void fcrypt_map_forget(const char* user) {
     for (int i = 0; user[i] && o < (int)sizeof p - 5; i++) p[o++] = user[i];
     p[o++] = '.'; p[o++] = 'V'; p[o++] = 'L'; p[o++] = 'T'; p[o] = 0;
     fat32_delete(p, FSW_ROOT);
+    hst_forget(user);
+}
+// stage 62: the body is map_forget_late (.pxl_text); this stub keeps the old size here
+PX_COLD void fcrypt_map_forget(const char* user) {
+    PX_FILL(95);
+    map_forget_late(user);
 }
 
 // --- Login and logout ---------------------------------------------------------------

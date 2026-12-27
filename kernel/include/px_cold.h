@@ -22,6 +22,12 @@
 #define PX_LATE __attribute__((cold, noinline, section(".pxl_text")))
 #define PX_STRL(s) ({ static const char px_strl_[] __attribute__((section(".pxl_rodata"))) = s; px_strl_; })
 #define PX_FILL(n) __asm__ volatile("jmp 1f\n\t.fill " #n ", 1, 0xcc\n1:")
+// Stage 62+: the same once more, after everything stage 61 put last. The
+// strings are not plain char arrays here, because the linker gathers every
+// mergeable string into one block where .rodata.px's are (so stage 61's
+// .pxl_rodata strings went there, and new ones would move what follows it)
+#define PX_LATE2 __attribute__((cold, noinline, section(".pxl_text2")))
+#define PX_STRL2(s) ({ static const struct { char c[sizeof s]; } px_strl2_ __attribute__((section(".pxl_rodata2"))) = { s }; px_strl2_.c; })
 // A string literal kept in .rodata.px
 #define PX_STR(s) ({ static const char px_str_[] __attribute__((section(".rodata.px"))) = s; px_str_; })
 // A variable kept in .bss.px (last in .bss)
@@ -33,4 +39,9 @@
 #define PX_BSS_LATE5 __attribute__((section(".bss.px_late5")))  // stage 58+: after every PX_BSS_LATE4 variable
 #define PX_BSS_LATE6 __attribute__((section(".bss.px_late6")))  // stage 58 (name cache): after every PX_BSS_LATE5 variable
 #define PX_BSS_LATE7 __attribute__((section(".bss.px_late7")))  // stage 59 (home map): after every PX_BSS_LATE6 variable
+// stage 62: px_late7 split in three, in the order the compiler gave its
+// variables in stage 61 (new variables elsewhere in the file reordered them)
+#define PX_BSS_LATE7K __attribute__((section(".bss.px_late7k")))
+#define PX_BSS_LATE7M __attribute__((section(".bss.px_late7m")))
 #define PX_BSS_LATE8 __attribute__((section(".bss.px_late8")))  // stage 61 (shared jobs): after every PX_BSS_LATE7 variable
+#define PX_BSS_LATE9 __attribute__((section(".bss.px_late9")))  // stage 62 (home counter): after every PX_BSS_LATE8 variable

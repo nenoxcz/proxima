@@ -65,6 +65,11 @@
 #define CC_PolicyPCR        0x17F
 #define CC_PCR_Extend       0x182
 #define CC_PolicyGetDigest  0x189
+#define CC_NV_DefineSpace   0x12A
+#define CC_NV_Increment     0x134
+#define CC_NV_Read          0x14E
+#define CC_NV_ReadPublic    0x169
+#define RC_NV_UNINIT        0x14A
 
 extern uint64_t kmain_rsdp_phys(void);
 
@@ -74,14 +79,24 @@ PX_SIDE static volatile uint8_t* tis(uint32_t off) {
     return (volatile uint8_t*)(TIS_BASE + HHDM_OFFSET + off);
 }
 
-// Up to 5 s by the clock (a sleep can end early, so not by counting)
-PX_SIDE static int wait_bits(uint32_t reg, uint8_t mask, uint8_t want) {
-    uint64_t until = sched_now_ms() + 5000;
+// Up to 5 s by the clock (a sleep can end early, so not by counting).
+// Stage 62: with interrupts off (a login or logout typed at the console runs
+// in the keyboard interrupt) it spins instead of sleeping: sleeping there
+// would put whatever program was interrupted to sleep
+PX_LATE2 static int wait_bits_late(uint32_t reg, uint8_t mask, uint8_t want) {
+    uint64_t until = sched_now_ms() + 5000, fl;
+    __asm__ volatile("pushfq; pop %0" : "=r"(fl));
     for (;;) {
         if ((*tis(reg) & mask) == want) return 1;
         if (sched_now_ms() >= until) return 0;
-        sched_wait_side(1);
+        if (fl & 0x200) sched_wait_side(1);
+        else for (int i = 0; i < 1000; i++) __asm__ volatile("pause");
     }
+}
+// stage 62: the body is wait_bits_late (.pxl_text); this stub keeps the old size here
+PX_SIDE static int wait_bits(uint32_t reg, uint8_t mask, uint8_t want) {
+    PX_FILL(243);
+    return wait_bits_late(reg, mask, want);
 }
 
 PX_SIDE int tpm_ready(void) {
@@ -321,3 +336,111 @@ PX_SIDE void tpm_cap(void) {
     tpm_cmd(io->c, io->r, BUFN);
     kfree(io);
 }
+
+// --- Stage 62: a counter in the TPM's NV memory ------------------------------------
+//
+// One monotonic counter (TPM_NT_COUNTER) at PX_NV_INDEX: it only ever goes
+// up, survives power cuts and disk swaps, and the TPM never lets it go back.
+// Writing and reading it takes its auth value (the caller makes it from the
+// machine key), so nothing else on this machine can push it on. NO_DA: a
+// wrong value never locks the TPM.
+#define TPMA_NV_COUNTER_ATTRS 0x02040014u   // NO_DA, AUTHREAD, TPM_NT_COUNTER, AUTHWRITE
+
+// The password session with the index's auth value
+PX_LATE2 static void auth_pw(buf_t* w, const uint8_t pw[32]) {
+    u32(w, 9 + 32);
+    u32(w, RS_PW);
+    u16(w, 0);
+    u8(w, 0);
+    b2(w, pw, 32);
+}
+
+// 1: the index is there, 0: not, -1: the TPM did not answer
+PX_LATE2 static int nv_there(io_t* io) {
+    buf_t w = { io->c, 0 };
+    start(&w, ST_NO_SESSIONS, CC_NV_ReadPublic);
+    u32(&w, PX_NV_INDEX);
+    finish(&w);
+    long rc = tpm_cmd(io->c, io->r, BUFN);
+    if (rc == 0) return 1;
+    if (rc > 0 && (rc & 0x80) && (rc & 0x3F) == 0x0B) return 0;   // TPM_RC_HANDLE: no such index
+    return -1;
+}
+
+PX_LATE2 static int nv_increment(io_t* io, const uint8_t pw[32]) {
+    buf_t w = { io->c, 0 };
+    start(&w, ST_SESSIONS, CC_NV_Increment);
+    u32(&w, PX_NV_INDEX);
+    u32(&w, PX_NV_INDEX);
+    auth_pw(&w, pw);
+    finish(&w);
+    return tpm_cmd(io->c, io->r, BUFN) == 0 ? 0 : -1;
+}
+
+// The counter: 0, 1 not counted yet, -1 refused or no answer
+PX_LATE2 static int nv_read(io_t* io, const uint8_t pw[32], uint64_t* v) {
+    buf_t w = { io->c, 0 };
+    start(&w, ST_SESSIONS, CC_NV_Read);
+    u32(&w, PX_NV_INDEX);
+    u32(&w, PX_NV_INDEX);
+    auth_pw(&w, pw);
+    u16(&w, 8);
+    u16(&w, 0);
+    finish(&w);
+    long rc = tpm_cmd(io->c, io->r, BUFN);
+    if (rc != 0) return (rc & 0xFFF) == RC_NV_UNINIT ? 1 : -1;
+    if (rd16(io->r + 14) != 8) return -1;
+    uint64_t x = 0;
+    for (int i = 0; i < 8; i++) x = (x << 8) | io->r[16 + i];
+    *v = x;
+    return 0;
+}
+
+PX_LATE2 int tpm_counter(const uint8_t pw[32], int op, uint64_t* value) {
+    if (!tpm_ready()) return TPMC_NONE;
+    io_t* io = (io_t*)kmalloc(sizeof *io);
+    if (!io) return TPMC_ERROR;
+    int ret = TPMC_ERROR;
+    int there = nv_there(io);
+    if (there < 0) {
+        ret = TPMC_ERROR;
+    } else if (!there && op != TPMC_MAKE) {
+        ret = TPMC_MISSING;
+    } else {
+        int ok = 1;
+        if (!there) {             // TPMC_MAKE: define it (owner hierarchy, empty password) and count once
+            buf_t w = { io->c, 0 };
+            start(&w, ST_SESSIONS, CC_NV_DefineSpace);
+            u32(&w, RH_OWNER);
+            auth(&w, RS_PW);
+            b2(&w, pw, 32);                       // the index's auth value
+            u16(&w, 4 + 2 + 4 + 2 + 2);           // publicInfo
+            u32(&w, PX_NV_INDEX);
+            u16(&w, ALG_SHA256);
+            u32(&w, TPMA_NV_COUNTER_ATTRS);
+            u16(&w, 0);                           // authPolicy
+            u16(&w, 8);                           // dataSize
+            finish(&w);
+            long rc = tpm_cmd(io->c, io->r, BUFN);
+            if (rc != 0) {
+                write_serial(PX_STRL2("[TPM] counter not made: "));
+                write_serial_hex((uint64_t)rc);
+                write_serial(PX_STRL2("\n"));
+                ok = 0;
+            } else if (nv_increment(io, pw)) {
+                ok = 0;
+            }
+        } else if (op == TPMC_BUMP && nv_increment(io, pw)) {
+            ok = 0;
+        }
+        if (ok) {
+            int r = nv_read(io, pw, value);
+            if (r == 1 && nv_increment(io, pw) == 0) r = nv_read(io, pw, value);   // never counted yet
+            ret = r == 0 ? TPMC_OK : TPMC_ERROR;
+        }
+    }
+    crypto_wipe(io, sizeof *io);
+    kfree(io);
+    return ret;
+}
+
