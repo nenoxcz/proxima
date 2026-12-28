@@ -453,6 +453,39 @@ def main():
             slot += 1
     root2_cluster, _ = allocate_file(root2_data)
     fat[8:12] = root2_cluster.to_bytes(4, 'little')
+    # Stage 66: the Windows layer's libraries (win/build.sh), signed like the
+    # programs; the kernel loads them for every .exe. They live in /EFI/WIN (the
+    # root keeps the entries it had) and in the last clusters of the disk, so the
+    # disk is laid out as in stage 65 everywhere else and the files programs make
+    # land where they did. /EFI is never sealed (stage 65), and they are public.
+    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
+    if win_files:
+        win_data = []
+        for fname in win_files:
+            with open(os.path.join("build", "win", fname.upper()), "rb") as f:
+                win_data.append((fname, sign(fname, f.read())))
+        need = 1 + sum((len(d) + 511) // 512 for _, d in win_data)
+        last_cluster = 2 + (partition_sectors - 2032) - 1
+        saved_next = next_cluster
+        next_cluster = last_cluster + 1 - need
+        assert next_cluster > saved_next + 1024, "no room at the end of the disk"
+        win_entries = []
+        for fname, data in win_data:
+            cl, sz = allocate_file(data)
+            base, ext = fname.upper().split(".")
+            win_entries.append(make_dir_entry(base, ext, 0x01, cl, sz))
+        win_dir = bytearray(512)
+        win_cluster = next_cluster
+        win_dir[0:32] = make_dir_entry(".", "", 0x11, win_cluster, 0)
+        win_dir[32:64] = make_dir_entry("..", "", 0x10, efi_dir_cluster, 0)
+        for i, e in enumerate(win_entries):
+            win_dir[64 + i * 32:96 + i * 32] = e
+        allocate_file(win_dir)
+        efi_dir_data[96:128] = make_dir_entry("WIN", "", 0x11, win_cluster, 0)
+        efi_off = (start_lba + 2032 + (efi_dir_cluster - 2)) * 512
+        disk[efi_off:efi_off + 512] = efi_dir_data
+        assert next_cluster == last_cluster + 1
+        next_cluster = saved_next
     
     # Write FAT tables back to disk
     fat1_offset = part_offset + 32 * 512

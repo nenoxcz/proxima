@@ -770,27 +770,11 @@ PX_SIDE static void start_as_shell(process_t* proc) {
     sched_add(proc);
 }
 
+PX_LATE4 static int cmd_run_late(const char* arg);
+// Stage 66: the body moved to cmd_run_late (it takes a Windows command line)
 static int cmd_run(const char* arg) {
-    if (*arg == '+') return handle_shell_word(arg);    // a device for the next program (stage 49)
-    char w[FS_PATH_MAX];
-    int n = arg_word(&arg, w, FS_PATH_MAX - 4);
-    if (n < 0) { terminal_puts("Usage: run FILE.ELF\n"); return 0; }
-    if (!need(CAP_SPAWN | CAP_FS_READ)) return 0;
-    // No extension: .elf. Not here and no '/': the root (where programs live)
-    int dot = 0, slash = 0;
-    for (int i = 0; i < n; i++) { if (w[i] == '.') dot = 1; if (w[i] == '/') { slash = 1; dot = 0; } }
-    if (!dot) memcpy(w + n, ".elf", 5);
-    char path[FS_PATH_MAX];
-    uint32_t cl, sz;
-    if (fs_path_join(sh_cwd, w, path, sizeof path) < 0) { terminal_puts("Path too long.\n"); return 0; }
-    if (!slash && sh_cwd[0] && !fat32_find_file(path, &cl, &sz)) fs_path_join(NULL, w, path, sizeof path);
-    process_t* proc = spawn_elf_process(path, sh_cwd);
-    if (!proc) { terminal_puts("Failed to load program.\n"); return 0; }
-    start_as_shell(proc);
-    terminal_puts("Started PID ");
-    terminal_putnum((uint64_t)proc->id);
-    terminal_putc('\n');
-    return 1;
+    PX_FILL(495);
+    return cmd_run_late(arg);
 }
 
 // cmd_run lost 24 bytes to start_as_shell (stage 44) and gained 19 for its
@@ -1536,4 +1520,47 @@ PX_COLD void terminal_line_taken(int prompt) {
     term_input_len = 0;
     if (prompt) terminal_prompt();
     graphics_compose();
+}
+
+// Stage 66 (Win Hop): run FILE, or run "PROGRAM.EXE ARGS..." for a Windows
+// program: in quotes, the words after the program are its command line.
+// (The literal strings are the ones cmd_run had, so they stay where they were.)
+PX_LATE4 static int cmd_run_late(const char* arg) {
+    if (*arg == '+') return handle_shell_word(arg);    // a device for the next program (stage 49)
+    char w[FS_PATH_MAX];
+    int n = arg_word(&arg, w, FS_PATH_MAX - 4);
+    if (n < 0) { terminal_puts("Usage: run FILE.ELF\n"); return 0; }
+    if (!need(CAP_SPAWN | CAP_FS_READ)) return 0;
+    // "PROGRAM ARGS": the program is the first word
+    const char* args = NULL;
+    for (int i = 0; i < n; i++)
+        if (w[i] == ' ') {
+            w[i] = 0;
+            args = w + i + 1;
+            while (*args == ' ') args++;
+            n = i;
+            break;
+        }
+    // No extension: .elf. Not here and no '/': the root (where programs live)
+    int dot = 0, slash = 0;
+    for (int i = 0; i < n; i++) { if (w[i] == '.') dot = 1; if (w[i] == '/') { slash = 1; dot = 0; } }
+    char argbuf[FS_PATH_MAX];
+    if (args) { int k = 0; for (; args[k] && k < FS_PATH_MAX - 1; k++) argbuf[k] = args[k]; argbuf[k] = 0; args = argbuf; }
+    if (!dot) memcpy(w + n, ".elf", 5);
+    char path[FS_PATH_MAX];
+    uint32_t cl, sz;
+    if (fs_path_join(sh_cwd, w, path, sizeof path) < 0) { terminal_puts("Path too long.\n"); return 0; }
+    if (!slash && sh_cwd[0] && !fat32_find_file(path, &cl, &sz)) fs_path_join(NULL, w, path, sizeof path);
+    process_t* proc;
+    if (pe_is_exe(path)) proc = spawn_pe_args(path, sh_cwd, args);
+    else {
+        if (args && *args) { terminal_puts(PX_STRL4("Only Windows programs (.exe) take arguments for now.\n")); return 0; }
+        proc = spawn_elf_process(path, sh_cwd);
+    }
+    if (!proc) { terminal_puts("Failed to load program.\n"); return 0; }
+    start_as_shell(proc);
+    terminal_puts("Started PID ");
+    terminal_putnum((uint64_t)proc->id);
+    terminal_putc('\n');
+    return 1;
 }

@@ -277,7 +277,16 @@ $(BUILD)/sb/OVMF_VARS_SB.fd: $(SB_KEY)
 	@mkdir -p $(BUILD)/sb
 	$(PYTHON) tools/sbkeys.py $(SB_DIR) --vars $(OVMF_SB_VARS) $@
 
-proxima.img: bootloader.efi $(SB_BOOT) $(LIMINE_TOOL) kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
+# Stage 66 (Win Hop): the Windows layer. Our NTDLL.DLL, KERNEL32.DLL and
+# MSVCRT.DLL (win/), built as Windows DLLs with clang and lld-link; the kernel
+# (kernel/sched/pe.c) maps them under every .exe it starts.
+WIN_SRC := win/build.sh win/pxw.h abi/pxwin.h win/ntdll.c win/kernel32.c win/msvcrt.c \
+           $(wildcard win/crt/include/*.h) $(wildcard win/crt/musl/*.c) $(wildcard win/crt/musl/math/*.c) $(wildcard win/crt/musl/math/*.h)
+WIN_DLLS := $(BUILD)/win/NTDLL.DLL
+$(WIN_DLLS): $(WIN_SRC)
+	sh win/build.sh $(BUILD)/win
+
+proxima.img: bootloader.efi $(SB_BOOT) $(LIMINE_TOOL) kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) $(WIN_DLLS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img

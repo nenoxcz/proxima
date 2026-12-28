@@ -256,7 +256,7 @@ hailmary_plan
 sched_now_ms
 sched_init_process
 sched_add
-spin_lock_slow.637
+spin_lock_slow.647
 schedule
 settle
 send_home
@@ -352,7 +352,7 @@ spin_lock_slow.456
 spin_lock_slow
 spin_lock_slow.579
 spin_lock_slow.607
-spin_lock_slow.690
+spin_lock_slow.700
 ahci_write_drain
 spin_lock_slow.224
 veil_pad

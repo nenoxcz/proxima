@@ -30,6 +30,9 @@
 #define PX_STRL2(s) ({ static const struct { char c[sizeof s]; } px_strl2_ __attribute__((section(".pxl_rodata2"))) = { s }; px_strl2_.c; })
 #define PX_LATE3 __attribute__((cold, noinline, section(".pxl_text3")))   // stage 63+: after stage 62's
 #define PX_STRL3(s) ({ static const struct { char c[sizeof s]; } px_strl3_ __attribute__((section(".pxl_rodata3"))) = { s }; px_strl3_.c; })   // stage 65+
+// Stage 66+: after everything stage 65 put last, so that code keeps its addresses
+#define PX_LATE4 __attribute__((cold, noinline, section(".pxl_text4")))
+#define PX_STRL4(s) ({ static const struct { char c[sizeof s]; } px_strl4_ __attribute__((section(".pxl_rodata4"))) = { s }; px_strl4_.c; })
 // A string literal kept in .rodata.px
 #define PX_STR(s) ({ static const char px_str_[] __attribute__((section(".rodata.px"))) = s; px_str_; })
 // A variable kept in .bss.px (last in .bss)
@@ -49,3 +52,4 @@
 #define PX_BSS_LATE9 __attribute__((section(".bss.px_late9")))  // stage 62 (home counter): after every PX_BSS_LATE8 variable
 #define PX_BSS_LATE10 __attribute__((section(".bss.px_late10")))  // stage 64 (encryption after close): after every PX_BSS_LATE9 variable
 #define PX_BSS_LATE11 __attribute__((section(".bss.px_late11")))  // stage 65 (system files): after every PX_BSS_LATE10 variable
+#define PX_BSS_LATE12 __attribute__((section(".bss.px_late12")))  // stage 66 (Windows programs): after every PX_BSS_LATE11 variable

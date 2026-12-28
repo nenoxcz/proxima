@@ -68,6 +68,7 @@ typedef struct process {
     uint8_t caps_start;         // Dev Hop (stage 49): its abilities when it started, so a
                                 // lent ability never gives back one it dropped (in the
                                 // padding after name: process_t keeps its size)
+    uint8_t win;                // Win Hop (stage 66): a Windows program (sched/pe.c), also in that padding
     uint32_t uid;
     uint32_t caps;              // CAP_* this program still has
     uint32_t denied;            // system calls the gate refused
@@ -193,5 +194,14 @@ uint64_t create_process_pml4(void);
 
 // sched/elf.c
 process_t* spawn_elf_process(const char* path, const char* cwd);   // cwd may be NULL
+
+// sched/pe.c (stage 66): Windows programs
+process_t* spawn_pe_args(const char* path, const char* cwd, const char* args);
+process_t* spawn_pe_process(const char* path, const char* cwd);
+int pe_is_exe(const char* path);
+struct cpu;
+void fs_switch_late(struct cpu* c, process_t* next);
+struct regs;
+long sys_win(struct regs* r);
 
 #endif

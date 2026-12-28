@@ -2572,18 +2572,93 @@ cmp는 62단계와 번갈아 6번씩 재서 암호화 홈 1코어·4코어와 ro
 복구 키가 없어 TPM을 잃으면 디스크를 열 수 없음, 부팅 때 봉한 시스템 파일마다 끝 블록 하나를 읽음.
 
 
+## 66단계: 윈도우 프로그램 (Win Hop)
+
+64비트 윈도우 콘솔 프로그램 (.exe, PE32+)을 고치지 않고 Proxima 커널 위에서 돌린다. Wine처럼 윈도우 API를 Proxima 호출로 옮기되,
+프로그램을 올리고 import를 묶는 일은 커널이 한다. 보안 모델은 Proxima 그대로다 (서명, 갇힌 폴더, 권한 핸들, W^X).
+
+- **올리기** (`kernel/sched/pe.c`): `run`이 `.exe`를 받으면 `spawn_elf_process`가 `spawn_pe_process`로 넘긴다. 파일은 파일 층으로
+  읽어서 (봉한 파일도 풂) MZ/PE 헤더, x86-64, PE32+를 확인하고 섹션을 펼친다. 페이지마다 섹션의 읽기·쓰기·실행 표시를 모아,
+  쓰기와 실행이 겹치는 페이지가 하나라도 있으면 거절한다 (W^X). 재배치 정보 (`.reloc`)가 있는 exe는 실행마다 64 KB 단위의
+  무작위 자리 (1~2.75 GB)로 옮기고, 없는 exe는 원래 자리가 64 KB~256 MB 안일 때만 받는다. exe는 누구나 만들 수 있는
+  입력이라 커널이 읽는 곳은 모두 범위를 확인한다: 나중에 다시 읽는 헤더는 SizeOfHeaders 안이어야 하고, 재배치 자리는 64비트로
+  더해서 4 GB 근처에서 넘쳐 돌아오지 않게, 고정 주소는 더하기 전에 상한을 본다.
+- **DLL**: `/EFI/WIN`의 `NTDLL.DLL`, `KERNEL32.DLL`, `MSVCRT.DLL` 셋을 0xC0000000 위의 고정 자리에 올린다. 셋 다 Proxima 키로
+  서명돼 있어야 한다 (ELF와 같은 서명 블록, `elf_verify_buf`). 커널이 모든 모듈의 import를 이름·서수로 묶고, 전달 (forwarder)도
+  따라간다. 우리가 내지 않는 DLL 이름 (`api-ms-win-crt-*`, `ucrtbase`, `vcruntime140`, `msvcr*`, `api-ms-win-core-*`, `advapi32`,
+  `shlwapi`, `bcryptprimitives`...)이나 그 DLL에 없는 이름은 셋에서 이름으로 찾는다 (C 런타임 이름은 msvcrt 먼저). 그래도 없는
+  함수는 24바이트 디딤판으로 묶어, 불리면 이름을 알리고 끝낸다 (시리얼에 `[WIN] missing import`).
+- **프로세스**: PEB, TEB (스레드마다), 부트 블록 (모듈 목록, 명령줄, exe 경로)을 읽기 전용·쓰기 페이지로 두고, 첫 스레드는
+  ntdll의 `PxStart`에서 시작한다. 64비트 윈도우는 GS로 TEB를 찾으므로 윈도우 프로세스의 스레드는 `fs_base` 칸에 TEB를 두고,
+  스케줄러가 FS를 바꾸는 자리 (`fs_switch_late`)가 그 값을 `KERNEL_GS_BASE`에도 쓴다 (코어마다 지금 값을 기억해서 ELF끼리
+  바뀔 때는 아무것도 쓰지 않음). 새 스레드는 `SYS_WIN` (120번)으로 자기 TEB를 알린다.
+- **명령줄**: `run "PROGRAM.EXE ARGS..."`처럼 따옴표 안에 쓰면 프로그램 이름 뒤가 명령줄이 된다 (`cmd_run`은 같은 크기 디딤판,
+  몸체는 `cmd_run_late`). 따옴표 없는 `run a b`는 예전처럼 프로그램 둘을 돌린다. ELF는 아직 인자를 받지 않는다.
+- **ntdll** (`win/ntdll.c`): 시작 (힙, 프로세스 매개변수, TLS, DLL마다 `DllMain`, TLS 콜백, exe의 시작점), 프로세스 힙
+  (`RtlAllocateHeap` 등: 4 KB까지는 16바이트 단위 크기별 목록, 큰 블록은 따로 매핑), 스레드 시작·끝, 묶지 못한 import 알림.
+- **kernel32** (`win/kernel32.c`, 약 330개): 경로 (`C:\a\b`와 `\a\b`는 `/a/b`), 파일·폴더·찾기·파일 정보·파일 매핑 (읽어서
+  복사, 쓴 것은 파일로 가지 않음), 콘솔 (터미널이 색·커서 이동 코드를 아직 못 그려서 그 코드는 빼고 보내고, 가상 터미널 모드를
+  청하면 거절해서 프로그램이 색 없이 씀), UTF-8↔UTF-16, `VirtualAlloc`·`VirtualProtect`, 힙, 스레드, 이벤트·뮤텍스·세마포어·
+  대기, 임계 구역 (Drepper식 0·1·2 잠금)과 SRW 잠금 (잠든 수를 세어 놓아서 풀 때 필요할 때만 깨움), 조건 변수,
+  `WaitOnAddress`, TLS·FLS, 시간, 환경 변수 (`PATH`, `OS=Windows_NT` 등 기본값), 오류 문장, 난수 (`ProcessPrng`,
+  `BCryptGenRandom`, `RtlGenRandom`은 커널의 ChaCha20), 빈 레지스트리, shlwapi 경로 함수, 콘솔용 `MessageBox` (글로 찍음).
+- **msvcrt** (`win/msvcrt.c`, 약 710개): 옛 msvcrt.dll과 새 UCRT (`__stdio_common_*`, `_configure_narrow_argv`,
+  `_initialize_onexit_table` 등)의 이름 둘 다. msvcrt 모양의 48바이트 `FILE` 배열 (`__iob_func`, `_iob`), 저수준 파일 (`_open`,
+  `_read`, 텍스트 모드의 `\r\n`), stdio (버퍼, 줄 버퍼, `ungetc`, `tmpfile`), 문자열·넓은 문자열·ctype ("C" 로캘 표 `_pctype`),
+  printf·scanf 계열 (윈도우 형식 `%I64d`, `%S`, `%ws` 등을 musl 형식으로 옮겨 musl의 `vfprintf`·`vfscanf` 몸체에 넘김),
+  `strtod` (musl `floatscan`), 수학 (musl `src/math`), 시간 (UTC), `setjmp`/`longjmp` (윈도우 `_JUMP_BUFFER` 모양), 시작·끝
+  (`__getmainargs`, `_initterm`, `atexit`, `_onexit`), 시그널 (프로그램이 스스로 올리는 것만), `_beginthreadex`.
+- **빌드**: `win/build.sh`가 clang (`--target=x86_64-pc-windows-msvc`)과 lld-link로 DLL 셋을 만들고 `make_esp.py`가 서명해서
+  `/EFI/WIN`에 두고, 파일 내용은 디스크의 맨 끝 클러스터에 둔다. 그래서 맨 위 폴더와 다른 모든 파일은 65단계 이미지와 같은
+  자리이고, 프로그램이 만드는 파일도 65단계와 같은 자리에 놓인다. `/EFI`는 봉하지 않으니 (65단계) 커널이 기계 키 없이도
+  읽는다. 시험 프로그램은 `win/tests/` (mingw-w64로 빌드).
+- **배치**: 바뀐 함수 (`spawn_elf_process`, `sys_other`, `cmd_run`)는 같은 크기 디딤판, `schedule`의 FS 자리는 같은 크기,
+  새 코드는 새 칸 `.pxl_text4`, 문자열은 `.pxl_rodata4`, 변수는 `.bss.px_late12`. 처음에는 새 코드를 `.pxl_text3`에 넣었는데,
+  링크 순서 때문에 63~65단계가 그 칸에 둔 홈 쪽 코드 앞에 끼어 그 코드가 13 KB 밀렸고, 그 이미지는 4코어 cmp에서 홈의
+  stat이 약 5% 느렸다. 그래서 65단계까지의 코드는 모두 65단계와 같은 주소다 (65단계 문자열 하나 (`fcrypt_sys_top`의
+  "NVVARS")가 칸보다 길어 잘리던 것을 고쳐 그 뒤의 이름표 넷만 8바이트 밀림).
+- **속도** (cmp, 65단계 이미지와 번갈아 6번씩, TPM 없음): 홈 1코어 24/24, 홈 4코어 24/24, root 1코어 24/24 항목이 겹친다.
+  홈 4코어 stat 중앙값 4.10 → 4.00 µs, 열고 읽기 5.21 → 5.17 µs, 4 MB 닫기 저장 305.5 → 306.5 MB/s. 윈도우 프로그램이
+  없으면 바뀌는 것은 문맥 바꿀 때 FS 자리의 함수 호출 하나 (ELF끼리는 GS를 쓰지 않음)뿐이다.
+
+돈 프로그램 (QEMU, 1코어와 4코어):
+
+- **직접 쓴 시험** (mingw-w64 GCC 13): `hello.exe` (출력, 힙, 종료 코드 7), `wtest.exe`의 25개 확인 모두 통과 (printf·scanf·
+  strtod·수학·qsort, C와 Win32 파일, 스레드 4개와 임계 구역, `_beginthreadex`, `__thread`, 이벤트, `setjmp`/`longjmp`,
+  `VirtualAlloc`, 10 MB `malloc`, 시간, `Sleep` 50 ms가 50.8 ms, 환경 변수). `wcs.exe`: 스레드 4개×100000번에 interlocked 7.5 ms,
+  임계 구역 21 ms, SRW 잠금 38 ms (1코어).
+- **Lua 5.4.7** (공식 소스를 mingw로 빌드): 스크립트 하나로 표, 문자열 패턴, `string.format`, 코루틴, `pcall`, 파일 쓰기·읽기,
+  `os.time`/`os.date`, `fib(27)` 127 ms (1코어), UTF-8까지 끝까지 돌고 `os.exit(3)`의 종료 코드가 맞음.
+- **jq 1.7.1** (GitHub 배포판 `jq-windows-amd64.exe`, UCRT로 빌드, import 210개): `jq -n 1+2`, `jq .tags t.json`.
+- **ripgrep 14.1.1** (GitHub 배포판 `x86_64-pc-windows-msvc`, MSVC로 빌드한 Rust, import 132개): `--version` (PCRE2 JIT 있음),
+  파일 검색, 하위 폴더까지 훑는 검색과 `--files`, `-c`. 4코어에서는 폴더를 스레드 여러 개가 나눠 훑음.
+
+안 되는 것 (아직):
+
+- 창이 있는 프로그램 (user32·gdi32: 창, 메시지 루프, 그리기). 콘솔 프로그램만 된다.
+- 구조적 예외 (SEH): 잘못된 메모리 접근 같은 오류가 프로그램의 `__try`/`__except`나 벡터 예외 처리기로 가지 않고 프로그램이 끝남.
+  스택 되감기 (`RtlUnwindEx`, `RtlVirtualUnwind`)가 없어서 C++ 예외 (`throw`)와 Rust 패닉 되감기는 알리고 끝남.
+- exe가 들고 온 DLL (`LoadLibrary`는 이미 올린 셋만 찾음), 다른 프로세스 만들기 (`CreateProcess`), 파이프, 비동기 (overlapped) 입출력,
+  대기 타이머, 키보드 입력 (stdin은 바로 끝), 레지스트리 (늘 비어 있음), 로캘 (늘 "C", 시간은 UTC).
+- 실행 가능한 메모리를 새로 만드는 프로그램 (JIT): `PAGE_EXECUTE_READWRITE`는 W^X 규칙에 따라 쓰기만 되고 실행은 안 된다.
+- MSVC C++ 런타임 (`msvcp140.dll`)을 쓰는 프로그램, 32비트 (x86) exe, .NET 프로그램.
+- 서명 없는 exe는 `/APPS/UNSIGNED` 밖에 쓸 수 없어서 `C:\` 아래에 쓰려는 프로그램은 거절당함 (의도한 것).
+
 ## 다음 단계
 
-1. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,
+1. 윈도우 층 (66단계 다음): 구조적 예외 (SEH)와 스택 되감기 (C++ 예외, Rust 패닉), exe가 들고 온 DLL 올리기,
+   `CreateProcess`와 파이프, 키보드 입력 (stdin), 우리 DLL의 ASLR, MSVC C++ 런타임 (`msvcp140.dll`), ELF에도 명령줄 인자.
+   창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
+2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,
    시스템 파일의 지도와 되돌리기 막기),
    커널이 `KERNEL_FILE_BYTES`를 넘으면 그 값을 올리고 그때의 배치로 다시 재기 (58단계에서
    풀지 못한 root 4 KB 만들기+fsync 중앙값 10%도 커널 파일 크기 탓이었을 수 있음), 쓰기 가능한 데이터 페이지도
    처음 건드릴 때 복사하기, 쓰기
    호출이 커널 버퍼를 키울 때 복사 줄이기
-2. 파일이 수천 개인 폴더에서 이름 캐시를 놓쳤을 때의 찾기 (폴더 안 해시), TCP는 재전송이 또 잃었을 때
+3. 파일이 수천 개인 폴더에서 이름 캐시를 놓쳤을 때의 찾기 (폴더 안 해시), TCP는 재전송이 또 잃었을 때
    SACK으로 알아채기와 CUBIC 같은 혼잡 제어, 랜카드 TSO
-3. 호출 링을 타이머 틱에도 비우기 (막히지 않는 호출만), 실제 CPU에서 링과 묶음 호출 다시 재기
-4. 인터럽트를 내는 장치가 늘면 IOAPIC으로 코어마다 나누기, e1000e로 MSI
-5. 실제 PC에서 HWP 터보, AVX, 2MB 페이지 재기 (`matmul`, `pages`)
-6. Vulkan 그림을 화면에 띄우기 (UI 작업 때, 맨 마지막), 그다음 virtio-gpu 또는 실제 GPU 드라이버
-7. 셰이더의 칸 폭 따라가기를 분기 안 (마스크가 바뀐 뒤)과 2칸 이상 벡터 원소까지 넓히기
+4. 호출 링을 타이머 틱에도 비우기 (막히지 않는 호출만), 실제 CPU에서 링과 묶음 호출 다시 재기
+5. 인터럽트를 내는 장치가 늘면 IOAPIC으로 코어마다 나누기, e1000e로 MSI
+6. 실제 PC에서 HWP 터보, AVX, 2MB 페이지 재기 (`matmul`, `pages`)
+7. Vulkan 그림을 화면에 띄우기 (UI 작업 때, 맨 마지막), 그다음 virtio-gpu 또는 실제 GPU 드라이버
+8. 셰이더의 칸 폭 따라가기를 분기 안 (마스크가 바뀐 뒤)과 2칸 이상 벡터 원소까지 넓히기

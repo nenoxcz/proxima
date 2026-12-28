@@ -299,7 +299,17 @@ PX_COLD static void log_loaded(const char* full, uint64_t entry, uint64_t t_star
     write_serial("\n");
 }
 
+// Stage 66: the loader's body moved to the cold code after stage 65's
+// (.pxl_text3) so that a Windows program (.exe) can take its own way; this
+// stub keeps spawn_elf_process's size and place
+PX_LATE4 static process_t* spawn_elf_body(const char* path, const char* cwd);
 PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
+    PX_FILL(5463);
+    if (pe_is_exe(path)) return spawn_pe_process(path, cwd);
+    return spawn_elf_body(path, cwd);
+}
+
+PX_LATE4 static process_t* spawn_elf_body(const char* path, const char* cwd) {
     uint64_t t_start = elf_rdtsc();
     // Its name is the last part of the path
     const char* name = path;
@@ -540,3 +550,9 @@ PX_SIDE process_t* spawn_elf_process(const char* path, const char* cwd) {
     return proc;
 }
 
+// Stage 66: a Windows program or library in a kernel buffer, checked the
+// same way as a program (pe.c); one read function for app_verify, as before
+PX_LATE4 int elf_verify_buf(uint8_t* buf, uint32_t size, appid_t** out) {
+    elf_src_t src = { .fc = NULL, .buf = buf, .size = size };
+    return app_verify(app_read_src, &src, size, NULL, out);
+}

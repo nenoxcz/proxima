@@ -2333,7 +2333,7 @@ PX_LATE3 int fcrypt_begin2(int st, uint32_t first, uint32_t disk, uint32_t len, 
 // or /APPS (kept as they are), 4 a boot file the loader or the firmware reads
 // (KERNEL.ELF, limine.conf, NvVars: plain), 0 any other (hidden)
 PX_LATE3 int fcrypt_sys_top(const char* s, int n) {
-    static const struct { char c[48]; } tops __attribute__((section(".pxl_rodata3"))) =
+    static const struct { char c[56]; } tops __attribute__((section(".pxl_rodata3"))) =
         { "EFI\0HOME\0SYSTEM\0APPS\0KERNEL.ELF\0LIMINE.CONF\0NVVARS" };
     const char* t = tops.c;
     for (int k = 0; k < 7; k++) {

@@ -41,6 +41,7 @@
 #include "random.h"
 #include "spinlock.h"
 #include "px_cold.h"
+#include "../../abi/pxwin.h"
 #include "kstack.h"
 #include "serial.h"
 #include "app.h"
@@ -1566,7 +1567,14 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
     return ret;
 }
 
-// A call number the main table doesn't have
+// A call number the main table doesn't have. Stage 66: the body moved
+// (.pxl_text3) to take SYS_WIN too; this stub keeps sys_other's size
+PX_LATE4 static void sys_other_late(struct regs* r);
 PX_SIDE void sys_other(struct regs* r) {
+    PX_FILL(18);
+    sys_other_late(r);
+}
+PX_LATE4 static void sys_other_late(struct regs* r) {
+    if (r->rax == SYS_WIN) { r->rax = (uint64_t)sys_win(r); return; }
     r->rax = (uint64_t)px_handle_call(r->rax, r);
 }

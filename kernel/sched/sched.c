@@ -808,9 +808,9 @@ uint64_t schedule(uint64_t current_rsp, uint32_t tick_ms) {
         if ((live_cr3 & ~0xFFFULL) == next->cr3) c->cr3_kept++;
         else __asm__ volatile("mov %0, %%cr3" : : "r"(next->cr3) : "memory");
         __atomic_store_n(&c->live_cr3, next->cr3, __ATOMIC_RELEASE);
-        if (c->fs_live != next->fs_base) {     // thread pointer (TLS)
-            wrmsr(0xC0000100, next->fs_base);
-            c->fs_live = next->fs_base;
+        if (c->fs_live != next->fs_base) {     // thread pointer (TLS); stage 66: GS for Windows threads
+            fs_switch_late(c, next);
+            __asm__ volatile(".fill 11, 1, 0x90");   // schedule keeps its size
         }
         __atomic_store_n(&c->lazy_mm, NULL, __ATOMIC_RELEASE);
         pick_timer(c, next, now);

@@ -51,6 +51,7 @@ SECTIONS
         *(.bss.px_late9)   /* stage 62 home counter: after every px_late8 variable */
         *(.bss.px_late10)  /* stage 64 encryption after close */
         *(.bss.px_late11)  /* stage 65 system files */
+        *(.bss.px_late12)  /* stage 66 Windows programs */
     } :data
 
     /* New code that runs rarely (PX_COLD: .text.px_cold) and its strings
@@ -76,6 +77,8 @@ SECTIONS
         *(.pxl_rodata2)
         *(.pxl_text3)      /* stage 63+ */
         *(.pxl_rodata3)    /* stage 65+ */
+        *(.pxl_text4)      /* stage 66+ */
+        *(.pxl_rodata4)
     } :cold
 
     /* Segment edges for the page rights (kernel/arch/harden.c) */
