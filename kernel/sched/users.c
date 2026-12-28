@@ -453,10 +453,11 @@ PX_COLD static int pw_set(int i, const char* pw, int len, const uint8_t* fk) {
     return ok;
 }
 
+PX_LATE3 static void keyed_update_late(void);
+// stage 65: the body is keyed_update_late (.pxl_text3); this stub keeps the old size here
 PX_COLD static void keyed_update(void) {
-    int any = 0;
-    for (int k = 0; k < ucount; k++) if (utab[k].flags & U_KEY) any = 1;
-    fcrypt_set_on(any);
+    PX_FILL(49);
+    keyed_update_late();
 }
 
 PX_COLD int users_home_keyed(const char* name, int len) {
@@ -472,7 +473,9 @@ PX_COLD int users_home_keyed(const char* name, int len) {
     return r;
 }
 
-PX_COLD void users_fs_ready(void) { users_load(); }
+PX_LATE3 static void users_ready_late(void);
+// stage 65: the body is users_ready_late (.pxl_text3); same size here
+PX_COLD void users_fs_ready(void) { users_ready_late(); }
 
 // Login: open user i's home (a: Argon2id of the password just checked)
 PX_COLD static void home_open(int i, const uint8_t a[32]) {
@@ -844,4 +847,30 @@ PX_COLD void users_key(char c) {
         return;
     }
     terminal_on_char(c);
+}
+
+// Stage 65: the system key (and the system files' versions) before the
+// accounts load; a disk whose accounts are sealed but that this start can't
+// open (no TPM, or a boot path it does not trust) keeps the console shut:
+// one account that no password opens, so nobody is root. Then /SYSTEM's
+// files from before stage 65 are sealed.
+PX_LATE3 static void users_ready_late(void) {
+    fcrypt_sys_start();
+    users_load();
+    if (!ucount && fcrypt_sys_locked()) {
+        memset(&utab[0], 0, sizeof utab[0]);
+        memcpy(utab[0].name, PX_STRL3("(locked)"), 9);
+        utab[0].uid = 0xFFFFFFFFu;
+        ucount = 1;
+        session_none();
+        terminal_puts(PX_STRL3("The system files are sealed, and this start has no machine key (the TPM did not open it): the console stays locked.\n"));
+    }
+    fcrypt_sys_migrate();
+}
+
+// Stage 65: the system files keep the encrypted saves on with no keyed user
+PX_LATE3 static void keyed_update_late(void) {
+    int any = 0;
+    for (int k = 0; k < ucount; k++) if (utab[k].flags & U_KEY) any = 1;
+    fcrypt_set_on(any || __atomic_load_n(&fcrypt_sys, __ATOMIC_ACQUIRE));
 }

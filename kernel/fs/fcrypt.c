@@ -145,19 +145,11 @@ PX_COLD static void add(uint32_t cluster, uint32_t disk, uint32_t len, int seale
 
 // A known version that starts at cluster (a copy), with a copy of the key
 // (the key may be wiped meanwhile); 0 if none
+PX_LATE3 static int lookup_late(uint32_t cluster, fent_t* out, uint8_t key[32]);
+// stage 65: the body is lookup_late (.pxl_text3); this stub keeps the old size here
 PX_COLD static int lookup(uint32_t cluster, fent_t* out, uint8_t key[32]) {
-    if (!__atomic_load_n(&fcrypt_n, __ATOMIC_ACQUIRE)) return 0;
-    uint8_t gen = fat32_cluster_gen(cluster);
-    int ok = 0;
-    uint64_t fl = spin_lock_irqsave(&fr_lock);
-    fent_t* e = find_locked(cluster, 0);
-    if (e && e->gen == gen && fkey_ok) {
-        *out = *e;
-        if (key) memcpy(key, fkey, 32);
-        ok = 1;
-    }
-    spin_unlock_irqrestore(&fr_lock, fl);
-    return ok;
+    PX_FILL(263);
+    return lookup_late(cluster, out, key);
 }
 
 // The size to show for a sealed entry: its real size when the version is
@@ -616,23 +608,11 @@ PX_COLD void fcrypt_entry_put(fat32_dirent_t* d, const uint8_t n[7]) {
 
 // --- Which saves are encrypted --------------------------------------------------------
 
+PX_LATE3 static int path_late(const char* path);
+// stage 65: the body is path_late (.pxl_text3); this stub keeps the old size here
 PX_COLD int fcrypt_path(const char* path) {
-    char p[FS_PATH_MAX];
-    if (fs_path_join(NULL, path, p, sizeof p) < 0) return -1;
-    static const char home[] __attribute__((section(".rodata.px"))) = "/HOME/";
-    for (int i = 0; i < 6; i++) if (up(p[i]) != home[i]) return 0;
-    int s = 6, e = s;
-    while (p[e] && p[e] != '/') e++;
-    if (e == s || p[e] != '/' || !p[e + 1]) return 0;     // /HOME itself, or a home folder
-    int mine = 0;
-    uint64_t fl = spin_lock_irqsave(&fr_lock);
-    if (fkey_ok && fhome_len == e) {
-        mine = 1;
-        for (int i = 0; i < e; i++) if (up(p[i]) != up(fhome[i])) { mine = 0; break; }
-    }
-    spin_unlock_irqrestore(&fr_lock, fl);
-    if (mine) return 1;
-    return users_home_keyed(p + s, e - s) ? -1 : 0;
+    PX_FILL(354);
+    return path_late(path);
 }
 
 // --- Stage 58: names -------------------------------------------------------------------
@@ -658,15 +638,11 @@ PX_COLD static void name_keys_make(void) {
     crypto_blake2b_keyed(nenc, 32, fkey, 32, (const uint8_t*)e, sizeof e - 1);
 }
 
+PX_LATE3 static void names_on_late(void);
+// stage 65: the body is names_on_late (.pxl_text3); this stub keeps the old size here
 PX_COLD static void names_on(void) {
-    ec_wipe();     // names made with keys of an earlier home
-    uint64_t fl = spin_lock_irqsave(&fr_lock);
-    if (fkey_ok) {
-        name_keys_make();
-        __atomic_fetch_add(&fhome_gen, 1, __ATOMIC_ACQ_REL);
-        __atomic_store_n(&fcrypt_names, 1, __ATOMIC_RELEASE);
-    }
-    spin_unlock_irqrestore(&fr_lock, fl);
+    PX_FILL(95);
+    names_on_late();
 }
 
 PX_COLD static int name_keys(uint8_t mk[32], uint8_t ek[32]) {
@@ -2047,50 +2023,11 @@ PX_COLD int fcrypt_unlock(const char* home, const uint8_t key[32]) {
     return unlock_late(home, key);
 }
 
+PX_LATE3 static void lock_late3(void);
+// stage 65: the body is lock_late3 (.pxl_text3); this stub keeps the old size here
 PX_LATE static void lock_late(void) {
-    if (__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) map_write(1);   // stage 59: the session ends here
-    hst_kick(4 | 8);                  // stage 62: the counter up, and the record closed
-    hst_seen = 0;
-    uint64_t fl = spin_lock_irqsave(&map_lock);
-    __atomic_store_n(&map_on, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&fcrypt_map_due, 0, __ATOMIC_RELEASE);
-    if (mtab) { crypto_wipe(mtab, mcap * sizeof(mrec_t)); kfree(mtab); }
-    if (dtab) kfree(dtab);
-    mtab = NULL; dtab = NULL;
-    mcap = mcount = dcap = dcount = 0;
-    crypto_wipe(hmap_key, sizeof hmap_key);
-    spin_unlock_irqrestore(&map_lock, fl);
-    fl = spin_lock_irqsave(&fr_lock);
-    fent_t* t = ftab;
-    uint32_t cap = fcap;
-    int was = fkey_ok;
-    ftab = NULL;
-    fcap = 0;
-    __atomic_store_n(&fcrypt_n, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&fcrypt_names, 0, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&fhome_gen, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&fcrypt_legacy, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&fcrypt_v1names, 0, __ATOMIC_RELEASE);
-    crypto_wipe(nmac, sizeof nmac);
-    crypto_wipe(nenc, sizeof nenc);
-    crypto_wipe(fkey, sizeof fkey);
-    fkey_ok = 0;
-    fhome[0] = 0;
-    fhome_len = 0;
-    __atomic_store_n(&hgen, 0, __ATOMIC_RELAXED);
-    spin_unlock_irqrestore(&fr_lock, fl);
-    ec_wipe();     // the plain names lookups remembered
-    // Its decrypted copies leave the file cache (programs that still hold
-    // one keep it until they let go: the user's programs end at logout)
-    for (uint32_t i = 0; i < cap; i++) if (t[i].used) fcache_forget_cluster(t[i].cluster);
-    if (t) { crypto_wipe(t, cap * sizeof(fent_t)); kfree(t); }
-    if (was) {
-        write_serial(PX_STRL("[VAULT] home closed, shared jobs "));
-        write_serial_hex(fcrypt_crew_jobs);
-        write_serial(PX_STRL(" chunks by other cores "));
-        write_serial_hex(fcrypt_crew_chunks);
-        write_serial(PX_STRL("\n"));
-    }
+    PX_FILL(640);
+    lock_late3();
 }
 // stage 61: the body is lock_late (.pxl_text); this stub keeps the old size here
 PX_COLD void fcrypt_lock(void) {
@@ -2307,13 +2244,11 @@ PX_COLD int fcrypt_key(uint8_t out[32]) {
 
 // --- Reading --------------------------------------------------------------------------
 
+PX_LATE3 static uint32_t read_file_late65(uint32_t start_cluster, uint32_t file_size, uint8_t* out);
+// stage 65: the body is read_file_late65 (.pxl_text3); this stub keeps the old size here
 PX_SIDE uint32_t fcrypt_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
-    uint32_t n = fat32_read_file(start_cluster, file_size, out);
-    if (__builtin_expect(fcrypt_n, 0) && n == file_size && fcrypt_open_buf(start_cluster, n, out) < 0) {
-        crypto_wipe(out, n);
-        return 0;
-    }
-    return n;
+    PX_FILL(75);
+    return read_file_late65(start_cluster, file_size, out);
 }
 
 PX_LATE3 static int read_pages_late(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys) {
@@ -2332,3 +2267,406 @@ PX_SIDE int fcrypt_read_pages(uint32_t start_cluster, uint32_t file_size, const 
 // out 11 bytes shorter once the name cache took a lock too. This filler,
 // listed after it in kernel/layout.order, keeps terminal_post where it was.
 PX_PAD(veil_pad, 11)
+
+
+// --- Stage 65 (Disk Hop): the system files ------------------------------------------
+//
+// With the machine key sealed in a TPM, everything written outside the homes
+// and outside /EFI (the boot files, which the firmware reads) is stored the
+// way the open home's files are: contents sealed (XChaCha20, padded, the end
+// block, Poly1305 checked on every read) and names hidden, under a system
+// key made from the machine key. So the accounts, the consent and home
+// records, the maps and root's own files read as noise from a disk taken
+// away, or from a start that the TPM does not trust. The folders HOME,
+// SYSTEM, APPS and EFI at the top, and each home's own folder, keep their
+// names (the paths that the kernel builds name them); names written before
+// stage 65 stay as they are and are found by a second search, and the signed
+// programs put on the disk when it was made stay plain (public, and checked
+// by their signatures). Without a TPM the machine key sits on the disk next
+// to what it would lock, so nothing changes.
+PX_BSS_LATE11 static uint8_t skey[32], snmac[32], snenc[32];
+PX_BSS_LATE11 static int skey_ok;
+PX_BSS_LATE11 int fcrypt_sys;              // the system key is here: system files sealed, names hidden
+PX_BSS_LATE11 static int sys_locked;       // sealed system files, but no system key this start
+PX_BSS_LATE11 uint32_t fcrypt_sys_files, fcrypt_sys_bad, fcrypt_sys_moved;
+
+// /EFI or below (case as FAT compares)
+PX_LATE3 static int sys_efi(const char* p) {
+    return p[0] == '/' && up(p[1]) == 'E' && up(p[2]) == 'F' && up(p[3]) == 'I' && (!p[4] || p[4] == '/');
+}
+
+
+PX_LATE3 static int lookup_late(uint32_t cluster, fent_t* out, uint8_t key[32]) {
+    if (!__atomic_load_n(&fcrypt_n, __ATOMIC_ACQUIRE)) return 0;
+    uint8_t gen = fat32_cluster_gen(cluster);
+    int ok = 0;
+    uint64_t fl = spin_lock_irqsave(&fr_lock);
+    fent_t* e = find_locked(cluster, 0);
+    if (e && e->gen == gen) {
+        int sys = (e->sealed & 2) != 0;    // stage 65: a system file's version, under the system key
+        if (sys ? skey_ok : fkey_ok) {
+            *out = *e;
+            if (key) memcpy(key, sys ? skey : fkey, 32);
+            ok = 1;
+        }
+    }
+    spin_unlock_irqrestore(&fr_lock, fl);
+    return ok;
+}
+
+// fcrypt_begin for what fcrypt_path said (2: a system file)
+PX_LATE3 int fcrypt_begin2(int st, uint32_t first, uint32_t disk, uint32_t len, uint8_t nonce[7],
+                           uint8_t key[32], uint64_t* gen) {
+    if (st != 2) return fcrypt_begin(first, disk, len, nonce, key, gen);
+    random_bytes(nonce, 7);
+    *gen = 0;                            // (no map: the end block says 0)
+    uint64_t fl = spin_lock_irqsave(&fr_lock);
+    int ok = skey_ok;
+    memcpy(key, skey, 32);
+    spin_unlock_irqrestore(&fr_lock, fl);
+    if (ok) add(first, disk, len, 3, nonce, 0);
+    else crypto_wipe(key, 32);
+    return ok;
+}
+
+// Which part of a path a top-level name stands for: 1 /EFI, 2 /HOME, 3 /SYSTEM
+// or /APPS (kept as they are), 4 a boot file the loader or the firmware reads
+// (KERNEL.ELF, limine.conf, NvVars: plain), 0 any other (hidden)
+PX_LATE3 int fcrypt_sys_top(const char* s, int n) {
+    static const struct { char c[48]; } tops __attribute__((section(".pxl_rodata3"))) =
+        { "EFI\0HOME\0SYSTEM\0APPS\0KERNEL.ELF\0LIMINE.CONF\0NVVARS" };
+    const char* t = tops.c;
+    for (int k = 0; k < 7; k++) {
+        int m = 0;
+        while (t[m]) m++;
+        if (m == n) {
+            int same = 1;
+            for (int i = 0; i < n; i++) if (up(s[i]) != t[i]) { same = 0; break; }
+            if (same) return k < 2 ? k + 1 : k < 4 ? 3 : 4;
+        }
+        t += m + 1;
+    }
+    return 0;
+}
+
+// The stored form of a system name: stage 60's, under the system name keys
+PX_LATE3 static int sys_name_enc(uint32_t dir, const char* s, int len, char* out) {
+    int k = n2_parts(len);
+    if (len < 1 || !k || !__atomic_load_n(&skey_ok, __ATOMIC_ACQUIRE)) return -1;
+    uint8_t b[136], nn[24];
+    uint32_t cap = n2_cap(k), pl = cap - 8;
+    memset(b, 0, sizeof b);
+    memcpy(b + 8, s, (uint32_t)len);
+    name_tag2(snmac, dir, b + 8, pl, b);
+    name_nonce2(b, nn);
+    crypto_chacha20_x(b + 8, b + 8, pl, snenc, nn, 0);
+    uint64_t acc = 0;
+    uint32_t bits = 0, o = 0, i = 0;
+    for (int unit = 0; unit < 13 * k; unit++) {
+        while (bits < 14) { acc = (acc << 8) | (i < cap ? b[i] : 0); i++; bits += 8; }
+        uint32_t v = N2_BASE + (uint32_t)((acc >> (bits - 14)) & 0x3FFF);
+        bits -= 14;
+        acc &= (1ull << bits) - 1;
+        out[o++] = (char)(0xE0 | (v >> 12));
+        out[o++] = (char)(0x80 | ((v >> 6) & 63));
+        out[o++] = (char)(0x80 | (v & 63));
+    }
+    out[o] = 0;
+    crypto_wipe(b, sizeof b);
+    return (int)o;
+}
+
+PX_LATE3 int fcrypt_sys_name_stored(uint32_t dir, const char* s, int len, fat_name_t* out) {
+    if (len < 1 || len > FCRYPT_NAME_MAX) return 0;
+    if (ec_get(dir, s, len, out)) return 1;
+    if (!fat_name_parse(s, len, out)) return 0;
+    char enc[240];
+    int el = sys_name_enc(dir, s, len, enc);
+    if (el < 0 || !fat_name_parse(enc, el, out)) return 0;
+    v2_basis(out);
+    ec_put(dir, s, len, out);
+    return 1;
+}
+
+PX_LATE3 int fcrypt_sys_name_dec(uint32_t dir, const char* s, int n, char* out, int cap) {
+    uint16_t u[78];
+    if (!__atomic_load_n(&skey_ok, __ATOMIC_ACQUIRE)) return 0;
+    int m = v2_units(s, n, u);
+    return m ? name_dec_v2(snmac, snenc, dir, u, m, out, cap) : 0;
+}
+
+// The boot scan: each sealed file outside /HOME and /EFI goes in the table,
+// its real size from its end block (one that does not open with the system
+// key is refused when read)
+struct sscan {
+    uint32_t* dirs;
+    int n, cap, base;
+    uint32_t cur, root;
+};
+
+PX_LATE3 static int sscan_cb(const char* name, int len, const fat32_dirent_t* d, uint32_t slot, void* x) {
+    (void)slot;
+    struct sscan* s = (struct sscan*)x;
+    if (!name) { s->n = s->base; return 0; }   // the folder changed: start it over
+    uint32_t c = ((uint32_t)d->fst_clus_hi << 16) | d->fst_clus_lo;
+    if (d->attr & 0x10) {
+        if (c < 2 || c == s->root) return 0;
+        if (s->cur == s->root) { int k = fcrypt_sys_top(name, len); if (k == 1 || k == 2) return 0; }
+        if (s->n == s->cap) {
+            int cap = s->cap ? s->cap * 2 : 64;
+            if (cap > 65536) return 0;
+            uint32_t* t = (uint32_t*)kmalloc((uint32_t)cap * 4);
+            if (!t) return 0;
+            if (s->dirs) { memcpy(t, s->dirs, (uint32_t)s->n * 4); kfree(s->dirs); }
+            s->dirs = t;
+            s->cap = cap;
+        }
+        s->dirs[s->n++] = c;
+        return 0;
+    }
+    uint8_t nonce[7];
+    if (c < 2 || !d->file_size || !(d->attr & FCRYPT_SEALED) || !fcrypt_entry_nonce(d, nonce)) return 0;
+    fent_t e;
+    memset(&e, 0, sizeof e);
+    e.cluster = c;
+    e.disk = d->file_size;
+    memcpy(e.nonce, nonce, 7);
+    uint8_t tail[FCRYPT_TAIL];
+    uint64_t g = 0;
+    int64_t L = e.disk >= 4096 && fat32_read_tail(c, e.disk, tail) ? tail_len(skey, &e, tail, &g) : -1;
+    add(c, e.disk, L < 0 ? 0 : (uint32_t)L, 3, nonce, g);
+    if (L < 0) {
+        uint64_t fl = spin_lock_irqsave(&fr_lock);
+        fent_t* f = find_locked(c, 0);
+        if (f) f->bad = 1;
+        spin_unlock_irqrestore(&fr_lock, fl);
+        fcrypt_sys_bad++;
+    }
+    fcrypt_sys_files++;
+    return 0;
+}
+
+PX_LATE3 static void sys_scan(void) {
+    struct sscan s;
+    memset(&s, 0, sizeof s);
+    s.root = fat32_root_dir();
+    s.dirs = (uint32_t*)kmalloc(64 * 4);
+    if (!s.dirs) return;
+    s.cap = 64;
+    s.dirs[s.n++] = s.root;
+    for (int i = 0; i < s.n; i++) {
+        s.base = s.n;
+        s.cur = s.dirs[i];
+        fat32_list_dir(s.dirs[i], 0, sscan_cb, &s, NULL);
+    }
+    kfree(s.dirs);
+}
+
+// Any sealed file in the folder (its names are hidden: they are not looked up)
+PX_LATE3 static int sealed_cb(const char* name, int len, const fat32_dirent_t* d, uint32_t slot, void* x) {
+    (void)name; (void)len; (void)slot;
+    if (d && !(d->attr & 0x10) && (d->attr & FCRYPT_SEALED)) *(int*)x = 1;
+    return 0;
+}
+
+// users.c, once the file system is up and before the accounts load: the
+// system key, if the machine key came from the TPM
+PX_LATE3 void fcrypt_sys_start(void) {
+    static const struct { char c[28]; } lbl __attribute__((section(".pxl_rodata3"))) = { "proxima system files v1" };
+    static const struct { char c[28]; } nt __attribute__((section(".pxl_rodata3"))) = { "proxima system name tag v1" };
+    static const struct { char c[28]; } nk __attribute__((section(".pxl_rodata3"))) = { "proxima system name key v1" };
+    uint8_t k[32];
+    if (!tpm_ready() || !app_machine_kdf(lbl.c, NULL, 0, k)) {
+        // no key: a disk whose accounts are sealed stays shut (users.c)
+        fat32_info_t in;
+        int sealed = 0;
+        if (fat32_lookup(PX_STRL3("/SYSTEM"), &in, 0) == FSE_OK && (in.attr & 0x10))
+            fat32_list_dir(in.cluster, 0, sealed_cb, &sealed, NULL);
+        if (sealed) {
+            sys_locked = 1;
+            write_serial(PX_STRL3("[VAULT] system files are sealed and this start has no machine key: locked\n"));
+        }
+        crypto_wipe(k, sizeof k);
+        return;
+    }
+    uint64_t fl = spin_lock_irqsave(&fr_lock);
+    memcpy(skey, k, 32);
+    crypto_blake2b_keyed(snmac, 32, skey, 32, (const uint8_t*)nt.c, 26);
+    crypto_blake2b_keyed(snenc, 32, skey, 32, (const uint8_t*)nk.c, 26);
+    __atomic_store_n(&skey_ok, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&fhome_gen, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&fcrypt_sys, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&fcrypt_names, 1, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&fr_lock, fl);
+    crypto_wipe(k, sizeof k);
+    fcrypt_set_on(1);
+    sys_scan();
+    write_serial(PX_STRL3("[VAULT] system files sealed, known "));
+    write_serial_hex(fcrypt_sys_files);
+    if (fcrypt_sys_bad) { write_serial(PX_STRL3(" not opening ")); write_serial_hex(fcrypt_sys_bad); }
+    write_serial(PX_STRL3("\n"));
+}
+
+PX_LATE3 int fcrypt_sys_locked(void) { return sys_locked; }
+
+// After the accounts loaded: /SYSTEM's files from before stage 65 are sealed
+// where they are (each saved again; their names stay as they are)
+struct smig { int n; char name[16][FCRYPT_NAME_MAX + 1]; uint8_t attr[16]; };
+PX_LATE3 static int smig_cb(const char* name, int len, const fat32_dirent_t* d, uint32_t slot, void* x) {
+    (void)slot;
+    struct smig* m = (struct smig*)x;
+    if (!name) { m->n = 0; return 0; }
+    if ((d->attr & (0x10 | FCRYPT_MARK)) || !d->file_size || len > FCRYPT_NAME_MAX || m->n == 16) return 0;
+    memcpy(m->name[m->n], name, (uint32_t)len);
+    m->name[m->n][len] = 0;
+    m->attr[m->n] = d->attr;
+    m->n++;
+    return 0;
+}
+
+PX_LATE3 void fcrypt_sys_migrate(void) {
+    if (!__atomic_load_n(&skey_ok, __ATOMIC_ACQUIRE)) return;
+    static const struct { char c[9]; } sd __attribute__((section(".pxl_rodata3"))) = { "/SYSTEM/" };
+    fat32_info_t in;
+    if (fat32_lookup(PX_STRL3("/SYSTEM"), &in, 0) != FSE_OK || !(in.attr & 0x10)) return;
+    struct smig* m = (struct smig*)kmalloc(sizeof *m);
+    if (!m) return;
+    memset(m, 0, sizeof *m);
+    fat32_list_dir(in.cluster, 0, smig_cb, m, NULL);
+    for (int i = 0; i < m->n; i++) {
+        char path[FS_PATH_MAX];
+        int o = 0;
+        for (; sd.c[o]; o++) path[o] = sd.c[o];
+        for (int k = 0; m->name[i][k] && o < FS_PATH_MAX - 1; k++) path[o++] = m->name[i][k];
+        path[o] = 0;
+        fat32_info_t f;
+        if (fat32_lookup(path, &f, 0) != FSE_OK || (f.attr & (0x10 | FCRYPT_MARK)) || !f.size) continue;
+        uint8_t* b = (uint8_t*)kmalloc(f.size);
+        if (!b) continue;
+        if (fat32_read_file(f.cluster, f.size, b) != f.size) { kfree(b); continue; }
+        uint32_t fl = FSW_GIFT | FSW_ROOT | FSW_ATTR_SET | ((uint32_t)f.attr << 24);
+        if (fat32_save(path, b, f.size, fl) == FSE_OK) fcrypt_sys_moved++;
+    }
+    crypto_wipe(m, sizeof *m);
+    kfree(m);
+    if (fcrypt_sys_moved) {
+        fat32_sync();
+        write_serial(PX_STRL3("[VAULT] system files sealed where they were "));
+        write_serial_hex(fcrypt_sys_moved);
+        write_serial(PX_STRL3("\n"));
+    }
+}
+
+PX_LATE3 static int path_late(const char* path) {
+    char p[FS_PATH_MAX];
+    if (fs_path_join(NULL, path, p, sizeof p) < 0) return -1;
+    static const char home[] __attribute__((section(".rodata.px"))) = "/HOME/";
+    int sys = 0;                         // stage 65: a system file, unless the boot reads it
+    if (__atomic_load_n(&skey_ok, __ATOMIC_ACQUIRE) && !sys_efi(p)) {
+        int e = 1;
+        while (p[e] && p[e] != '/') e++;
+        sys = p[e] || fcrypt_sys_top(p + 1, e - 1) != 4 ? 2 : 0;
+    }
+    for (int i = 0; i < 6; i++) if (up(p[i]) != home[i]) return sys;
+    int s = 6, e = s;
+    while (p[e] && p[e] != '/') e++;
+    if (e == s || p[e] != '/' || !p[e + 1]) return sys;   // /HOME itself, or a home folder
+    int mine = 0;
+    uint64_t fl = spin_lock_irqsave(&fr_lock);
+    if (fkey_ok && fhome_len == e) {
+        mine = 1;
+        for (int i = 0; i < e; i++) if (up(p[i]) != up(fhome[i])) { mine = 0; break; }
+    }
+    spin_unlock_irqrestore(&fr_lock, fl);
+    if (mine) return 1;
+    return users_home_keyed(p + s, e - s) ? -1 : sys;
+}
+
+PX_LATE3 static void lock_late3(void) {
+    if (__atomic_load_n(&map_on, __ATOMIC_ACQUIRE)) map_write(1);   // stage 59: the session ends here
+    hst_kick(4 | 8);                  // stage 62: the counter up, and the record closed
+    hst_seen = 0;
+    uint64_t fl = spin_lock_irqsave(&map_lock);
+    __atomic_store_n(&map_on, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fcrypt_map_due, 0, __ATOMIC_RELEASE);
+    if (mtab) { crypto_wipe(mtab, mcap * sizeof(mrec_t)); kfree(mtab); }
+    if (dtab) kfree(dtab);
+    mtab = NULL; dtab = NULL;
+    mcap = mcount = dcap = dcount = 0;
+    crypto_wipe(hmap_key, sizeof hmap_key);
+    spin_unlock_irqrestore(&map_lock, fl);
+    fl = spin_lock_irqsave(&fr_lock);
+    fent_t* t = ftab;
+    uint32_t cap = fcap;
+    int was = fkey_ok;
+    ftab = NULL;
+    fcap = 0;
+    __atomic_store_n(&fcrypt_n, 0, __ATOMIC_RELEASE);
+    // Stage 65: the system files' versions stay known (a new table, made
+    // here under the lock, so no read finds them missing meanwhile)
+    for (uint32_t i = 0; i < cap; i++) {
+        if (!t[i].used || !(t[i].sealed & 2)) continue;
+        if ((uint32_t)(fcrypt_n + 1) * 4 > fcap * 3 && !grow_locked()) break;
+        fent_t* e = find_locked(t[i].cluster, 1);
+        if (!e) break;
+        *e = t[i];
+        fcrypt_n++;
+    }
+    __atomic_store_n(&fcrypt_names, __atomic_load_n(&fcrypt_sys, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&fcrypt_home_names, 0, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&fhome_gen, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&fcrypt_legacy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fcrypt_v1names, 0, __ATOMIC_RELEASE);
+    crypto_wipe(nmac, sizeof nmac);
+    crypto_wipe(nenc, sizeof nenc);
+    crypto_wipe(fkey, sizeof fkey);
+    fkey_ok = 0;
+    fhome[0] = 0;
+    fhome_len = 0;
+    __atomic_store_n(&hgen, 0, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&fr_lock, fl);
+    ec_wipe();     // the plain names lookups remembered
+    // Its decrypted copies leave the file cache (programs that still hold
+    // one keep it until they let go: the user's programs end at logout)
+    for (uint32_t i = 0; i < cap; i++) if (t[i].used && !(t[i].sealed & 2)) fcache_forget_cluster(t[i].cluster);
+    if (t) { crypto_wipe(t, cap * sizeof(fent_t)); kfree(t); }
+    if (was) {
+        write_serial(PX_STRL("[VAULT] home closed, shared jobs "));
+        write_serial_hex(fcrypt_crew_jobs);
+        write_serial(PX_STRL(" chunks by other cores "));
+        write_serial_hex(fcrypt_crew_chunks);
+        write_serial(PX_STRL("\n"));
+    }
+}
+
+// Stage 65: the bytes as on the disk (fat32_read_file opens system files itself)
+PX_LATE3 static uint32_t read_file_late65(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
+    uint32_t n = fat32_read_file_raw(start_cluster, file_size, out);
+    if (__builtin_expect(fcrypt_n, 0) && n == file_size && fcrypt_open_buf(start_cluster, n, out) < 0) {
+        crypto_wipe(out, n);
+        return 0;
+    }
+    return n;
+}
+
+// A known system file's version starts at cluster
+PX_LATE3 int fcrypt_sys_version(uint32_t cluster) {
+    fent_t e;
+    return lookup(cluster, &e, NULL) && (e.sealed & 2);
+}
+
+// Stage 65: the open home's names show as plain names in listings only from
+// here (the login scan before it reads the stored names; with the system key
+// fcrypt_names is on all along)
+PX_BSS_LATE11 int fcrypt_home_names;
+PX_LATE3 static void names_on_late(void) {
+    ec_wipe();     // names made with keys of an earlier home
+    uint64_t fl = spin_lock_irqsave(&fr_lock);
+    if (fkey_ok) {
+        name_keys_make();
+        __atomic_fetch_add(&fhome_gen, 1, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&fcrypt_names, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&fcrypt_home_names, 1, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&fr_lock, fl);
+}

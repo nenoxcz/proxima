@@ -141,4 +141,24 @@ extern uint64_t fcrypt_crew_jobs, fcrypt_crew_chunks;
 // The readers of file contents call these in place of fat32's own
 uint32_t fcrypt_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out);
 int fcrypt_read_pages(uint32_t start_cluster, uint32_t file_size, const uint64_t* phys);
+// Stage 65 (system files, fcrypt.c): with the machine key from a TPM, files
+// outside the homes and /EFI are sealed under a system key and their names
+// hidden. fcrypt_path says 2 for them. sys_top: what a top-level name is (1
+// EFI, 2 HOME, 3 SYSTEM or APPS, 0 another: hidden); the names under the
+// system key; start and migrate: users.c at boot; locked: sealed accounts
+// but no key this start
+extern int fcrypt_sys;
+extern int fcrypt_home_names;   // the open home's names are open (after its login scan)
+extern uint32_t fcrypt_sys_files, fcrypt_sys_bad, fcrypt_sys_moved;
+int fcrypt_begin2(int st, uint32_t first, uint32_t disk, uint32_t len, uint8_t nonce[7], uint8_t key[32], uint64_t* gen);
+int fcrypt_sys_top(const char* s, int n);
+int fcrypt_sys_name_stored(uint32_t dir, const char* s, int len, fat_name_t* out);
+int fcrypt_sys_name_dec(uint32_t dir, const char* s, int n, char* out, int cap);
+void fcrypt_sys_start(void);
+void fcrypt_sys_migrate(void);
+int fcrypt_sys_locked(void);
+uint32_t fat32_root_dir(void);
+int fcrypt_sys_version(uint32_t cluster);
+uint32_t fat32_read_file_raw(uint32_t start_cluster, uint32_t file_size, uint8_t* out);
+
 #endif

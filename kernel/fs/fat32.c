@@ -520,9 +520,10 @@ PX_LATE3 static uint32_t read_file_late(uint32_t start_cluster, uint32_t file_si
 }
 
 // stage 63: the body is read_file_late (.pxl_text3); this stub keeps the old size here
+PX_LATE3 static uint32_t read_file_dec(uint32_t start_cluster, uint32_t file_size, uint8_t* out);
 __attribute__((noinline)) uint32_t fat32_read_file(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
     PX_FILL(644);
-    return read_file_late(start_cluster, file_size, out);
+    return read_file_dec(start_cluster, file_size, out);
 }
 
 // --- Writing ------------------------------------------------------------
@@ -1700,78 +1701,13 @@ PX_COLD static int crypt_path_tidy(const char* p) {
     }
 }
 
+PX_LATE3 static int path_resolve_crypt3(const char* path, fnode_t* f, dio_t* io, uint32_t need, int full,
+                                       int aliases, uint32_t* last, uint32_t* total, int* rc);
+// stage 65: the body is path_resolve_crypt3 (.pxl_text3); this stub keeps the old size here
 PX_COLD static int path_resolve_crypt(const char* path, fnode_t* f, dio_t* io, uint32_t need, int full,
                                       int aliases, uint32_t* last, uint32_t* total, int* rc) {
-    // Paths from system calls are already tidy: then only the home's prefix
-    // is compared, and nothing is copied unless the path is in the home
-    const char* t = path;
-    if (!crypt_path_tidy(path)) {
-        if (fs_path_join(NULL, path, f->buf, FS_PATH_MAX) < 0) return 0;
-        t = f->buf;
-    }
-    int at = fcrypt_home_prefix(t);
-    if (!at) return 0;
-    if (t != f->buf) {
-        int n = 0;
-        while (t[n]) n++;
-        memcpy(f->buf, t, (size_t)n + 1);
-    }
-    f->path = f->buf;
-    // The plain name and a second search, only for a name that is not found
-    // by its stored name, when it may be on the disk as it is: the home has
-    // names from before stage 58 (fcrypt_legacy), or the name has the shape
-    // of a stored one (listed as stored because it no longer opens)
-    fat_name_t* plain = NULL;
-    dsearch_t* s2 = NULL;
-    f->dir = fat32_root_cluster;
-    f->is_root = 0;
-    const char* p = f->path + 1;
-    for (;;) {
-        const char* e = p;
-        while (*e && *e != '/') e++;
-        int leaf = !*e, len = (int)(e - p);
-        int hid = p - f->path >= at;
-        if (hid ? !fcrypt_name_stored(f->dir, p, len, &f->nm) : !fcrypt_name_plain(f->dir, p, len, &f->nm)) {
-            *rc = leaf ? FSE_NAME : FSE_NOENT;
-            break;
-        }
-        if (leaf) {
-            if (need == NEED_AUTO) need = (uint32_t)fat_lfn_count(&f->nm) + 1;
-            if (!crypt_search(f->dir, &f->s, &f->nm, need, full, aliases && !f->nm.fits83, io, last, total)) { *rc = FSE_IO; break; }
-        } else if (!crypt_search(f->dir, &f->s, &f->nm, 0, 0, 0, io, NULL, NULL)) { *rc = FSE_IO; break; }
-        // Stage 60: a home with names stored the stage 58 way is searched
-        // that way too, then (as before) for the name as it is
-        int bad = 0;
-        for (int pass = 0; hid && !f->s.found && !bad && pass < 2; pass++) {
-            if (!pass ? !__atomic_load_n(&fcrypt_v1names, __ATOMIC_RELAXED)
-                      : !(__atomic_load_n(&fcrypt_legacy, __ATOMIC_RELAXED) || fcrypt_name_looks_stored(p, len)))
-                continue;
-            if (!plain) {
-                plain = (fat_name_t*)kmalloc(sizeof(fat_name_t) + sizeof(dsearch_t));
-                if (!plain) { *rc = FSE_SPACE; bad = 1; break; }
-                s2 = (dsearch_t*)(plain + 1);
-            }
-            if (!pass ? !fcrypt_name_stored_v1(f->dir, p, len, plain) : !fat_name_parse(p, len, plain)) continue;
-            if (!crypt_search(f->dir, s2, plain, 0, 0, 0, io, NULL, NULL)) { *rc = FSE_IO; bad = 1; break; }
-            if (s2->found) {               // found that way: that entry, by that name
-                if (leaf) {
-                    f->nm = *plain;
-                    f->s.slot = s2->slot;
-                    f->s.first_slot = s2->first_slot;
-                }
-                f->s.found = 1;
-                f->s.ent = s2->ent;
-            }
-        }
-        if (bad) break;
-        if (leaf) { *rc = FSE_OK; break; }
-        if (!f->s.found) { *rc = FSE_NOENT; break; }
-        if (!(f->s.ent.attr & 0x10)) { *rc = FSE_NOTDIR; break; }
-        f->dir = dir_cluster_of(&f->s.ent);
-        p = e + 1;
-    }
-    if (plain) kfree(plain);
-    return 1;
+    PX_FILL(1137);
+    return path_resolve_crypt3(path, f, io, need, full, aliases, last, total, rc);
 }
 
 // FSE_OK with f->s.found saying whether the last part is there; NOENT or
@@ -1889,15 +1825,11 @@ struct lctx {
 
 // Stage 58: an entry of the open home as it is shown, its stored name
 // opened and a sealed file's real size
+PX_LATE3 static int list_slot_crypt3(struct lctx* l, uint32_t slot, const fat32_dirent_t* e, int n);
+// stage 65: the body is list_slot_crypt3 (.pxl_text3); this stub keeps the old size here
 PX_COLD static int list_slot_crypt(struct lctx* l, uint32_t slot, const fat32_dirent_t* e, int n) {
-    fat32_dirent_t d = *e;
-    char nm[FCRYPT_NAME_MAX + 1];
-    int m = fcrypt_name_dec(l->dir, l->name, n, nm, sizeof nm);
-    if (m > 0) { memcpy(l->name, nm, (uint32_t)m + 1); n = m; }
-    if (d.attr & FCRYPT_SEALED) d.file_size = fcrypt_size(ent_cluster(&d), d.file_size);
-    if (l->fn(l->name, n, &d, slot, l->ctx)) return 1;
-    l->next = slot + 1;
-    return 0;
+    PX_FILL(201);
+    return list_slot_crypt3(l, slot, e, n);
 }
 
 static int list_slot(uint32_t slot, const fat32_dirent_t* e, void* x) {
@@ -2693,6 +2625,7 @@ PX_BSS_LATE10 static void (*volatile bh_end_fn)(void);
 // that: bh_acall(fn, arg) calls fn(arg) on a 16-byte aligned stack
 void bh_acall(void (*fn)(void*), void* arg);
 __asm__(".pushsection .pxl_text3,\"ax\",@progbits\n"
+        ".globl bh_acall\n"
         ".type bh_acall,@function\n"
         "bh_acall:\n"
         "    push %rbp\n"
@@ -2916,7 +2849,7 @@ PX_LATE3 static int crypt_write_late3(const char* path, const uint8_t* data, uin
             uint8_t* t = inplace ? (uint8_t*)kmalloc(disk - base) : enc + base;
             uint8_t key[32];
             uint64_t gen = 0;
-            if (!t || !fcrypt_begin(first, disk, len, nonce, key, &gen)) {   // logged out meanwhile
+            if (!t || !fcrypt_begin2(st, first, disk, len, nonce, key, &gen)) {   // logged out meanwhile
                 if (inplace && t) kfree(t);
                 if (cached) fcache_forget_cluster(first);
                 free_chain(first, c.scratch);
@@ -2990,7 +2923,7 @@ PX_LATE3 static int crypt_write_late3(const char* path, const uint8_t* data, uin
         d->file_size = disk;
         stamp(d, 0);
         if (st > 0 && first) fcrypt_entry_put(d, nonce);
-        if (st > 0) fcrypt_map_put(f->dir, &f->nm, d, f->path);      // stage 59: the home's map
+        if (st == 1) fcrypt_map_put(f->dir, &f->nm, d, f->path);     // stage 59: the home's map
         if (h == 2 && !hold_sync(lba, sec)) goto out;
     } else {
         fat32_dirent_t base;
@@ -3005,7 +2938,7 @@ PX_LATE3 static int crypt_write_late3(const char* path, const uint8_t* data, uin
             if (first) free_chain(first, c.scratch);
             goto out;
         }
-        if (st > 0) fcrypt_map_put(f->dir, &f->nm, &base, f->path);
+        if (st == 1) fcrypt_map_put(f->dir, &f->nm, &base, f->path);
     }
 
     if (old_cluster) free_later(old_cluster);
@@ -3022,4 +2955,120 @@ out:
         kfree(plain_own);
     }
     return wend(&c, rc);
+}
+
+// Stage 65: also the system files' names (fcrypt.h). Each part of the path
+// is one of: inside the open home (the home's names, as stage 58-60 had it),
+// hidden under the system key (a second search for the name as it is, since
+// names from before stage 65 and the signed programs keep theirs), or kept
+// as it is (the top folders HOME, SYSTEM, APPS and EFI, each home's folder,
+// all below /EFI, and homes that are not open)
+PX_LATE3 static int path_resolve_crypt3(const char* path, fnode_t* f, dio_t* io, uint32_t need, int full,
+                                       int aliases, uint32_t* last, uint32_t* total, int* rc) {
+    const char* t = path;
+    if (!crypt_path_tidy(path)) {
+        if (fs_path_join(NULL, path, f->buf, FS_PATH_MAX) < 0) return 0;
+        t = f->buf;
+    }
+    int at = fcrypt_home_prefix(t);
+    int sys = __atomic_load_n(&fcrypt_sys, __ATOMIC_ACQUIRE);
+    if (!at && !(sys && t[1])) return 0;
+    if (t != f->buf) {
+        int n = 0;
+        while (t[n]) n++;
+        memcpy(f->buf, t, (size_t)n + 1);
+    }
+    f->path = f->buf;
+    fat_name_t* plain = NULL;
+    dsearch_t* s2 = NULL;
+    f->dir = fat32_root_cluster;
+    f->is_root = 0;
+    const char* p = f->path + 1;
+    int part = 0, top = 0;
+    for (;;) {
+        const char* e = p;
+        while (*e && *e != '/') e++;
+        int leaf = !*e, len = (int)(e - p);
+        int hid = at && p - f->path >= at;
+        int shid = 0;
+        if (!hid && sys) {
+            if (!part) top = fcrypt_sys_top(p, len);
+            shid = !part ? !top : (top == 0 || top == 3);
+        }
+        if (hid ? !fcrypt_name_stored(f->dir, p, len, &f->nm)
+                : shid ? !fcrypt_sys_name_stored(f->dir, p, len, &f->nm)
+                       : !fcrypt_name_plain(f->dir, p, len, &f->nm)) {
+            *rc = leaf ? FSE_NAME : FSE_NOENT;
+            break;
+        }
+        if (leaf) {
+            if (need == NEED_AUTO) need = (uint32_t)fat_lfn_count(&f->nm) + 1;
+            if (!crypt_search(f->dir, &f->s, &f->nm, need, full, aliases && !f->nm.fits83, io, last, total)) { *rc = FSE_IO; break; }
+        } else if (!crypt_search(f->dir, &f->s, &f->nm, 0, 0, 0, io, NULL, NULL)) { *rc = FSE_IO; break; }
+        int bad = 0;
+        for (int pass = 0; (hid || shid) && !f->s.found && !bad && pass < 2; pass++) {
+            if (hid ? (!pass ? !__atomic_load_n(&fcrypt_v1names, __ATOMIC_RELAXED)
+                             : !(__atomic_load_n(&fcrypt_legacy, __ATOMIC_RELAXED) || fcrypt_name_looks_stored(p, len)))
+                    : !pass)
+                continue;
+            if (!plain) {
+                plain = (fat_name_t*)kmalloc(sizeof(fat_name_t) + sizeof(dsearch_t));
+                if (!plain) { *rc = FSE_SPACE; bad = 1; break; }
+                s2 = (dsearch_t*)(plain + 1);
+            }
+            if (hid && !pass ? !fcrypt_name_stored_v1(f->dir, p, len, plain) : !fat_name_parse(p, len, plain)) continue;
+            if (!crypt_search(f->dir, s2, plain, 0, 0, 0, io, NULL, NULL)) { *rc = FSE_IO; bad = 1; break; }
+            if (s2->found) {
+                if (leaf) {
+                    f->nm = *plain;
+                    f->s.slot = s2->slot;
+                    f->s.first_slot = s2->first_slot;
+                }
+                f->s.found = 1;
+                f->s.ent = s2->ent;
+            }
+        }
+        if (bad) break;
+        if (leaf) { *rc = FSE_OK; break; }
+        if (!f->s.found) { *rc = FSE_NOENT; break; }
+        if (!(f->s.ent.attr & 0x10)) { *rc = FSE_NOTDIR; break; }
+        f->dir = dir_cluster_of(&f->s.ent);
+        p = e + 1;
+        part++;
+    }
+    if (plain) kfree(plain);
+    return 1;
+}
+
+// Stage 65: a name that is not the open home's may be a system one
+PX_LATE3 static int list_slot_crypt3(struct lctx* l, uint32_t slot, const fat32_dirent_t* e, int n) {
+    fat32_dirent_t d = *e;
+    char nm[FCRYPT_NAME_MAX + 1];
+    int m = __atomic_load_n(&fcrypt_home_names, __ATOMIC_ACQUIRE) || !__atomic_load_n(&fcrypt_sys, __ATOMIC_ACQUIRE)
+            ? fcrypt_name_dec(l->dir, l->name, n, nm, sizeof nm) : 0;
+    if (m <= 0 && __atomic_load_n(&fcrypt_sys, __ATOMIC_ACQUIRE)) m = fcrypt_sys_name_dec(l->dir, l->name, n, nm, sizeof nm);
+    if (m > 0) { memcpy(l->name, nm, (uint32_t)m + 1); n = m; }
+    if (d.attr & FCRYPT_SEALED) d.file_size = fcrypt_size(ent_cluster(&d), d.file_size);
+    if (l->fn(l->name, n, &d, slot, l->ctx)) return 1;
+    l->next = slot + 1;
+    return 0;
+}
+
+PX_LATE3 uint32_t fat32_root_dir(void) { return fat32_root_cluster; }
+
+// Stage 65: a system file read whole comes back decrypted (the accounts,
+// the consent and home records, the maps: their code reads them this way
+// and checks its own format), so a sealed one opens with the system key;
+// fcrypt_read_file reads the bytes as they are on the disk and opens them itself
+PX_LATE3 uint32_t fat32_read_file_raw(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
+    return read_file_late(start_cluster, file_size, out);
+}
+PX_LATE3 static uint32_t read_file_dec(uint32_t start_cluster, uint32_t file_size, uint8_t* out) {
+    uint32_t n = read_file_late(start_cluster, file_size, out);
+    if (__builtin_expect(fcrypt_sys, 0) && n == file_size && fcrypt_sys_version(start_cluster)
+        && fcrypt_open_buf(start_cluster, n, out) < 0) {
+        crypto_wipe_bytes(out, n);
+        return 0;
+    }
+    return n;
 }

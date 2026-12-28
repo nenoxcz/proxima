@@ -28,30 +28,13 @@ PX_BSS_LATE4 static int cf_state;   // 0 not checked, 1 SSE2, 2 AVX2, -1 Monocyp
 
 PX_COLD static int use_avx2(void) { return cpu_has(CPUF_AVX2) && (fpu_xcr0 & 6) == 6; }
 
+PX_LATE3 static uint64_t run_late(uint8_t* out, const uint8_t* in, size_t len,
+                                  const uint8_t key[32], const uint8_t nonce[8], uint64_t ctr, int avx);
+// stage 65: the body is run_late (.pxl_text3); this stub keeps the old size here
 PX_COLD static uint64_t run(uint8_t* out, const uint8_t* in, size_t len,
                             const uint8_t key[32], const uint8_t nonce[8], uint64_t ctr, int avx) {
-    size_t unit = avx ? 512 : 256;
-    if (len >= unit) {
-        uint32_t k[8], n[2];
-        memcpy(k, key, 32);
-        memcpy(n, nonce, 8);
-        while (len >= unit) {
-            size_t g = len / unit;
-            if (g > PIECE / unit) g = PIECE / unit;
-            uint64_t fl = sched_simd_begin();
-            if (avx) chacha_avx2(k, ctr, n, in, out, g);
-            else { chacha_sse2(k, ctr, n, in, out, g); chacha_simd_clear(); }
-            sched_simd_end(fl);
-            size_t done = g * unit;
-            in += done;
-            out += done;
-            len -= done;
-            ctr += done / 64;
-        }
-        crypto_wipe(k, sizeof k);
-    }
-    if (len) ctr = crypto_chacha20_djb(out, in, len, key, nonce, ctr);
-    return ctr;
+    PX_FILL(377);
+    return run_late(out, in, len, key, nonce, ctr, avx);
 }
 
 // Against Monocypher: 1100 bytes (whole groups, then a tail) from a counter
@@ -136,4 +119,52 @@ PX_COLD uint64_t px_chacha20_x(uint8_t* out, const uint8_t* in, size_t len,
     ctr = px_chacha20_djb(out, in, len, sub, nonce + 16, ctr);
     crypto_wipe(sub, sizeof sub);
     return ctr;
+}
+
+// Stage 65: the vector code keeps registers on the stack with aligned
+// moves, and core 0's idle loop (which now writes sealed files: the homes'
+// record and maps are system files) runs on a stack that is not 16-byte
+// aligned. There it goes through fat32.c's bh_acall, which aligns it.
+PX_LATE3 static uint64_t run_body(uint8_t* out, const uint8_t* in, size_t len,
+                                  const uint8_t key[32], const uint8_t nonce[8], uint64_t ctr, int avx) {
+    size_t unit = avx ? 512 : 256;
+    if (len >= unit) {
+        uint32_t k[8], n[2];
+        memcpy(k, key, 32);
+        memcpy(n, nonce, 8);
+        while (len >= unit) {
+            size_t g = len / unit;
+            if (g > PIECE / unit) g = PIECE / unit;
+            uint64_t fl = sched_simd_begin();
+            if (avx) chacha_avx2(k, ctr, n, in, out, g);
+            else { chacha_sse2(k, ctr, n, in, out, g); chacha_simd_clear(); }
+            sched_simd_end(fl);
+            size_t done = g * unit;
+            in += done;
+            out += done;
+            len -= done;
+            ctr += done / 64;
+        }
+        crypto_wipe(k, sizeof k);
+    }
+    if (len) ctr = crypto_chacha20_djb(out, in, len, key, nonce, ctr);
+    return ctr;
+}
+
+typedef struct {
+    uint8_t* out; const uint8_t* in; size_t len;
+    const uint8_t* key; const uint8_t* nonce; uint64_t ctr; int avx;
+} run_args_t;
+void bh_acall(void (*fn)(void*), void* arg);
+PX_LATE3 static void run_thunk(void* x) {
+    run_args_t* a = (run_args_t*)x;
+    a->ctr = run_body(a->out, a->in, a->len, a->key, a->nonce, a->ctr, a->avx);
+}
+PX_LATE3 static uint64_t run_late(uint8_t* out, const uint8_t* in, size_t len,
+                                  const uint8_t key[32], const uint8_t nonce[8], uint64_t ctr, int avx) {
+    if (__builtin_expect(((uintptr_t)__builtin_frame_address(0) & 15) == 0, 1))
+        return run_body(out, in, len, key, nonce, ctr, avx);
+    run_args_t a = { out, in, len, key, nonce, ctr, avx };
+    bh_acall(run_thunk, &a);
+    return a.ctr;
 }
