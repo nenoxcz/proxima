@@ -134,6 +134,7 @@ struct pgate;
 void sys_other(struct regs* r);    // any call the main table lacks
 int handle_jail_ok(struct pgate* pg, const char* path);   // path: absolute, normalized
 void handle_process_gone(struct process* p);              // leader reaped (proc_lock held)
+void handle_desk_give(struct process* c);                  // stage 68: keys, pointer, screen for the desktop
 void app_finish(struct process* c);                       // stage 44: entitlements and its folder, before it runs
 // Stage 49 (Dev Hop)
 int px_gate_more(struct process* g, uint32_t need);       // the gate refused: do lent abilities cover it? 1 yes
@@ -141,6 +142,7 @@ extern volatile uint32_t px_dev_focus;                    // 1: a program has th
 int handle_key_in(char c);                                // interrupt: 1 if a program took the key
 int handle_ptr_in(int dx, int dy, int buttons);           // interrupt: 1 if a program took the move
 void handle_attention(void);                              // F12: the keys and pointer come back to the console
+void handle_attention_desk(void);   // stage 68: F12 from the keyboard: handle_attention, then the desktop
 void handle_key_route(char c);                            // keyboard interrupt: the terminal or the focus
 void handle_ptr_route(int dx, int dy, int buttons);       // mouse interrupt: the window manager or the focus
 int handle_shell_word(const char* w);                     // "+keys" etc. before a program in `run`

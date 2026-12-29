@@ -50,6 +50,7 @@
 #include "fcache.h"
 #include "fb.h"
 #include "consent.h"
+#include "desk.h"
 
 #define PX_EPIPE 32
 #define DEVQ 240                // bytes a device object queues (stage 49)
@@ -1311,7 +1312,9 @@ PX_SIDE void handle_ptr_route(int dx, int dy, int buttons) {
 }
 
 // Secure attention key: whoever had the keys or the pointer loses that
-// handle (every copy of it), and both come back to the console
+// handle (every copy of it), and both come back to the console. Stage 68:
+// the keyboard calls handle_attention_desk, which then hands the screen
+// back from the desktop, or starts the desktop again from the console.
 PX_SIDE void handle_attention(void) {
     int had = 0;
     spin_lock(&h_lock);
@@ -1325,6 +1328,13 @@ PX_SIDE void handle_attention(void) {
     }
     spin_unlock(&h_lock);
     if (had) write_serial(PX_STR("[DEV] F12: keys and pointer back to the console\n"));
+}
+// Stage 68: F12 from the keyboard comes here (px_dev_focus: a program had
+// the keys or the pointer)
+PX_SIDE5 void handle_attention_desk(void) {
+    int had = __atomic_load_n(&px_dev_focus, __ATOMIC_ACQUIRE) != 0;
+    handle_attention();
+    desk_attention(had);
 }
 
 PX_SIDE static long dev_capture(kobj_t* o, px_devio_t* d) {
@@ -1570,11 +1580,140 @@ PX_SIDE static long px_handle_call(uint64_t nr, struct regs* r) {
 // A call number the main table doesn't have. Stage 66: the body moved
 // (.pxl_text3) to take SYS_WIN too; this stub keeps sys_other's size
 PX_LATE4 static void sys_other_late(struct regs* r);
+PX_LATE5 static void sys_other_late5(struct regs* r);
 PX_SIDE void sys_other(struct regs* r) {
     PX_FILL(18);
-    sys_other_late(r);
+    sys_other_late5(r);
 }
 PX_LATE4 static void sys_other_late(struct regs* r) {
     if (r->rax == SYS_WIN) { r->rax = (uint64_t)sys_win(r); return; }
     r->rax = (uint64_t)px_handle_call(r->rax, r);
+}
+
+// --- Glass Hop (stage 68): the desktop ------------------------------------------
+
+
+// The desktop's start handles: the keys, the pointer and the screen (as
+// `run +keys +mouse +screen` gives them)
+PX_LATE5 void handle_desk_give(process_t* c) {
+    shell_devs = (1u << DEV_KEYS) | (1u << DEV_POINTER) | (1u << DEV_SCREEN);
+    handle_shell_give(c);
+}
+
+// g holds hv, a screen handle it may read
+PX_LATE5 static int desk_screen_ok(process_t* g, long hv) {
+    long err;
+    int ok = 0;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    hent_t* e = slot_get_locked(g->ht, hv, &err);
+    if (e && e->o->kind == KO_DEV && e->o->dev.kind == DEV_SCREEN && (e->rights & H_READ) && e->ogen == e->o->gen) ok = 1;
+    spin_unlock_irqrestore(&h_lock, fl);
+    return ok;
+}
+
+// What waits for the desktop now: keys, pointer moves (DESK_W_*)
+PX_LATE5 static uint32_t desk_pending(void) {
+    uint32_t w = 0;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    if (focus_keys && focus_keys->dev.n) w |= DESK_W_KEYS;
+    if (focus_ptr && focus_ptr->dev.n) w |= DESK_W_PTR;
+    spin_unlock_irqrestore(&h_lock, fl);
+    return w;
+}
+
+PX_LATE5 static long desk_present(uint64_t ua) {
+    px_desk_rect_t q;
+    if (copy_in(&q, ua, sizeof q)) return -PX_EINVAL;
+    if (!fb || q.w <= 0 || q.h <= 0 || q.stride < fb_w) return -PX_EINVAL;
+    int32_t x0 = q.x < 0 ? 0 : q.x, y0 = q.y < 0 ? 0 : q.y;
+    int32_t x1 = q.x + q.w, y1 = q.y + q.h;
+    if (x1 > (int32_t)fb_w) x1 = (int32_t)fb_w;
+    if (y1 > (int32_t)fb_h) y1 = (int32_t)fb_h;
+    if (x0 >= x1 || y0 >= y1) return 0;
+    uint64_t first = q.buf + ((uint64_t)y0 * q.stride + (uint64_t)x0) * 4;
+    uint64_t end = q.buf + ((uint64_t)(y1 - 1) * q.stride + (uint64_t)x1) * 4;
+    if (end < first || !user_range_ok(first, end - first, 0)) return -PX_EINVAL;
+    uint32_t* screen = (uint32_t*)fb->address;
+    uint64_t row = (uint64_t)(x1 - x0) * 4;
+    for (int32_t y = y0; y < y1; y++) {
+        const uint32_t* src = (const uint32_t*)(q.buf + ((uint64_t)y * q.stride + (uint64_t)x0) * 4);
+        size_t off = (size_t)y * fb_stride + (size_t)x0;
+        memcpy(screen + off, src, row);
+    }
+    return 0;
+}
+
+PX_LATE5 static long sys_desk(struct regs* r) {
+    process_t* me = current_process;
+    process_t* g = proc_group(me);
+    uint32_t op = (uint32_t)r->rdi;
+    if (!desk_screen_ok(g, (long)r->rsi)) { g->denied++; return -PX_EPERM; }
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_OWN) return desk_take(g->id);
+    if (desk_owner() != g->id) return -PX_EPERM;      // the rest: only the program with the screen
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_PRESENT) return desk_present(r->rdx);
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_INFO) {
+        px_desk_info_t d;
+        desk_info(&d);
+        return copy_out(r->rdx, &d, sizeof d) ? -PX_EINVAL : 0;
+    }
+    px_desk_text_t t;
+    if (copy_in(&t, r->rdx, sizeof t)) return -PX_EINVAL;
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_TEXT) {             // at once: DESK_WAIT waits
+        char tmp[512];
+        if (!t.len || !user_range_ok(t.buf, t.len, 1)) return -PX_EINVAL;
+        uint32_t n = desk_text_take(tmp, t.len < sizeof tmp ? t.len : sizeof tmp, &t.pos);
+        memcpy((void*)t.buf, tmp, n);
+        return copy_out(r->rdx, &t, sizeof t) ? -PX_EINVAL : (long)n;
+    }
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_TYPE) {
+        char tmp[512];
+        if (t.len > sizeof tmp || copy_in(tmp, t.buf, t.len)) return -PX_EINVAL;
+        long n = desk_type(tmp, t.len);
+        memset(tmp, 0, sizeof tmp);
+        return n;
+    }
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_WAIT) {
+        uint64_t until = sched_now_ms() + (t.timeout_ms ? t.timeout_ms : 1);
+        for (int first = 1;; first = 0) {
+            uint32_t w = desk_pending();
+            if (desk_text_pos() > t.pos) w |= DESK_W_TEXT;
+            if (w) return w;
+            long s = wait_step(until, first);
+            if (s == -PX_ETIMEDOUT) return 0;
+            if (s) return s;
+        }
+    }
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_PROCS) {
+        px_desk_proc_t* info = desk_procs_buf();
+        if (!info) return -PX_ENOMEM;
+        uint32_t room = t.len / sizeof info[0];
+        if (room > 32) room = 32;
+        if (!room || !user_range_ok(t.buf, (uint64_t)room * sizeof info[0], 1)) return -PX_EINVAL;
+        int n = sched_desk_procs(info, (int)room);
+        memcpy((void*)t.buf, info, (uint64_t)n * sizeof info[0]);
+        return n;
+    }
+    __asm__ volatile("" : "+r"(op));
+    if (op == DESK_LINE) {
+        char tmp[64];
+        int n = terminal_cur_line(tmp, sizeof tmp);
+        if (!t.len || !user_range_ok(t.buf, t.len, 1)) return -PX_EINVAL;
+        if ((uint32_t)n >= t.len) n = (int)t.len - 1;
+        memcpy((void*)t.buf, tmp, (uint64_t)n);
+        ((char*)t.buf)[n] = 0;
+        return n;
+    }
+    return -PX_EINVAL;
+}
+
+PX_LATE5 static void sys_other_late5(struct regs* r) {
+    if (r->rax == SYS_DESK) { r->rax = (uint64_t)sys_desk(r); return; }
+    sys_other_late(r);
 }

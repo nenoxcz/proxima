@@ -7,6 +7,7 @@
 #include "fb.h"
 #include "headless.h"
 #include "px_cold.h"
+#include "desk.h"
 #include "fat32.h"
 #include "fcrypt.h"
 #include "fatname.h"
@@ -55,7 +56,10 @@ PX_COLD static void term_headless_flush(int newline) {
 PX_COLD void terminal_headless_flush(void) { term_headless_flush(0); }
 PX_COLD static void term_headless_nl(void) { term_headless_flush(1); }
 
-__attribute__((noinline)) static void term_newline(void) {
+// Stage 68: term_newline (.pxl_text5, below) first hands the finished line
+// to the desktop's copy of the console; the old body keeps its place here
+PX_SIDE5 static void term_newline(void);
+__attribute__((noinline)) static void term_newline_body(void) {
     if (__builtin_expect(px_headless, 0)) term_headless_nl();
     term_col = 0;
     term_row++;
@@ -1563,4 +1567,23 @@ PX_LATE4 static int cmd_run_late(const char* arg) {
     terminal_putnum((uint64_t)proc->id);
     terminal_putc('\n');
     return 1;
+}
+
+// Stage 68: the line the console is writing now (the prompt and what is
+// being typed), for the desktop's Terminal
+PX_LATE5 int terminal_cur_line(char* out, int cap) {
+    int n = 0;
+    while (n < cap - 1 && n < TERM_COLS && term_buf[term_row][n]) { out[n] = term_buf[term_row][n]; n++; }
+    out[n] = 0;
+    return n;
+}
+
+// Stage 68: the lines on the console now, for the desktop's scrollback
+PX_LATE5 void terminal_desk_seed(void) {
+    for (int r = 0; r < term_row && r < TERM_ROWS; r++) desk_line(term_buf[r]);
+}
+
+PX_SIDE5 static void term_newline(void) {
+    desk_line(term_buf[term_row]);
+    term_newline_body();
 }

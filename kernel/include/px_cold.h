@@ -33,6 +33,12 @@
 // Stage 66+: after everything stage 65 put last, so that code keeps its addresses
 #define PX_LATE4 __attribute__((cold, noinline, section(".pxl_text4")))
 #define PX_STRL4(s) ({ static const struct { char c[sizeof s]; } px_strl4_ __attribute__((section(".pxl_rodata4"))) = { s }; px_strl4_.c; })
+// Stage 68+: after everything stage 67 put last
+#define PX_LATE5 __attribute__((cold, noinline, section(".pxl_text5")))
+// The same place for a function that hot code calls (not cold: a call to a
+// cold function makes the caller's code around it cold)
+#define PX_SIDE5 __attribute__((noinline, section(".pxl_text5")))
+#define PX_STRL5(s) ({ static const struct { char c[sizeof s]; } px_strl5_ __attribute__((section(".pxl_rodata5"))) = { s }; px_strl5_.c; })
 // A string literal kept in .rodata.px
 #define PX_STR(s) ({ static const char px_str_[] __attribute__((section(".rodata.px"))) = s; px_str_; })
 // A variable kept in .bss.px (last in .bss)
@@ -53,3 +59,4 @@
 #define PX_BSS_LATE10 __attribute__((section(".bss.px_late10")))  // stage 64 (encryption after close): after every PX_BSS_LATE9 variable
 #define PX_BSS_LATE11 __attribute__((section(".bss.px_late11")))  // stage 65 (system files): after every PX_BSS_LATE10 variable
 #define PX_BSS_LATE12 __attribute__((section(".bss.px_late12")))  // stage 66 (Windows programs): after every PX_BSS_LATE11 variable
+#define PX_BSS_LATE13 __attribute__((section(".bss.px_late13")))  // stage 68 (the desktop): after every PX_BSS_LATE12 variable

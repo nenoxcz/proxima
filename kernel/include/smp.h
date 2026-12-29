@@ -13,6 +13,8 @@ struct process;
 #define SMP_SVC_TLB    1u     // cpu.svc_req: flush the TLB
 #define SMP_SVC_DRAIN  2u     // cpu.svc_req: give cached free pages back
 #define SMP_SVC_CREW   4u     // cpu.svc_req: help encrypt (stage 61, fs/fcrypt.c)
+extern void (*volatile smp_desk_hook)(void);   // stage 68: gui/desk.c
+#define SMP_SVC_DESK   8u     // cpu.svc_req, core 0: keys the desktop typed (stage 68, gui/desk.c)
 #define SMP_HEAP_CLASSES 10   // blocks of 32, 64, ... 16384 bytes (a kernel stack)
 #define SMP_HEAP_KEEP    32   // freed blocks a core keeps per size class
 

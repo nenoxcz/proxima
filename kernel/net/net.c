@@ -707,3 +707,10 @@ void net_format_ip(uint32_t ip, char* out) {
     }
     out[pos] = 0;
 }
+
+// Stage 68: the desktop's network line (gui/desk.c); net_get_info's copy
+PX_LATE5 void net_info_late(net_info_t* o) {
+    o->ip = my_ip; o->mask = my_mask; o->gw = my_gw; o->dns = my_dns;
+    o->dhcp_done = dhcp_done;
+    o->rx = st_rx; o->tx = st_tx; o->arp_hits = st_arp_hits; o->arp_misses = st_arp_misses;
+}

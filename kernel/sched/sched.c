@@ -44,6 +44,7 @@
 #include "fcache.h"
 #include "kstack.h"
 #include "px_cold.h"
+#include "desk.h"
 
 spinlock_t proc_lock __attribute__((aligned(64))) = SPINLOCK_INIT;   // all_procs and the planner's state
 static process_t* all_procs = NULL;
@@ -1133,4 +1134,38 @@ PX_SIDE int sched_kill_side(int pid) {      // sched_kill's body: its other call
     }
     spin_unlock_irqrestore(&proc_lock, fl);
     return found;
+}
+
+// Stage 68: is program pid still running (the desktop, gui/desk.c). A copy
+// of sched_owner's loop, so that a new caller doesn't change how the
+// compiler builds the old ones
+PX_LATE5 int sched_alive_late(int pid) {
+    int found = 0;
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    for (process_t* p = all_procs; p; p = p->all_next)
+        if (p->id == pid && p->state != TASK_DEAD) { found = 1; break; }
+    spin_unlock_irqrestore(&proc_lock, fl);
+    return found;
+}
+
+// Stage 68: the programs for the desktop's System Monitor (DESK_PROCS), in
+// its own record, newest first
+PX_LATE5 int sched_desk_procs(px_desk_proc_t* out, int max) {
+    int n = 0;
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
+    for (process_t* p = all_procs; p && n < max; p = p->all_next) {
+        if (p->state == TASK_DEAD) continue;
+        px_desk_proc_t* o = &out[n++];
+        o->pid = p->id;
+        o->cpu = p->cpu;
+        o->state = p->state == TASK_RUNNING ? 1 : p->state == TASK_SLEEPING || p->state == TASK_BLOCKED ? 2 : 0;
+        o->uid = p->uid;
+        o->usage = p->usage;
+        o->demand = p->demand;
+        o->run_ms = 0;
+        memcpy(o->name, p->name, sizeof p->name);
+        o->name[13] = o->name[14] = o->name[15] = 0;
+    }
+    spin_unlock_irqrestore(&proc_lock, fl);
+    return n;
 }

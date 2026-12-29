@@ -44,6 +44,7 @@ Application → Rabbit Gate (권한 검증) → Target Module → Hardware
 | 디스크 전체 암호화 (Disk Hop) | 기계 키가 TPM에 봉인돼 있으면 홈 밖의 파일 (계정, 허락 기록, 홈 지도, root 파일, 앱 데이터)도 홈 파일처럼 봉함: 내용은 XChaCha20, 크기는 채워 감추고, Poly1305로 무결성 확인, 이름도 숨김 (`EFI`·`HOME`·`SYSTEM`·`APPS`와 사용자 폴더 이름, 부트로더와 펌웨어가 읽는 파일은 그대로). 부팅 때 시스템 영역을 훑어 열고, 기계 키 없이 켜면 콘솔이 잠긴 채로 남음. TPM이 없으면 아무것도 바뀌지 않음 |
 | 윈도우 프로그램 (Win Hop) | 64비트 윈도우 콘솔 프로그램 (.exe, PE32+)을 그대로 실행: `run "jq.exe .tags t.json"`. 커널이 exe와 Proxima가 직접 쓴 `NTDLL.DLL`·`KERNEL32.DLL`·`MSVCRT.DLL`을 올리고 (exe는 자리를 무작위로, 쓰기와 실행이 같이 되는 페이지는 거절) import를 묶음. `api-ms-win-crt-*`, `ucrtbase`, `vcruntime140` 같은 이름도 이 셋에서 찾음. kernel32는 파일·폴더·콘솔·메모리·스레드·잠금·시간·환경 등 약 330개, msvcrt는 C 라이브러리 약 700개 (printf·scanf·strtod·수학은 musl). 서명 없는 exe는 서명 없는 ELF처럼 `/APPS/UNSIGNED`에 갇힘. mingw로 만든 프로그램, Lua 5.4, GitHub 배포판 jq 1.7.1과 ripgrep 14.1.1이 1·4코어에서 돎 |
 | exe 옆 DLL과 C++ 런타임 (Lib Hop) | exe가 들고 온 DLL을 시작 때와 `LoadLibrary`로 올림 (exe 폴더에서, 서명된 exe면 같은 앱 신원으로 서명된 DLL만, 겹치지 않는 무작위 자리, W^X). Visual C++ 프로그램용 `MSVCP140.DLL`을 Microsoft STL 소스로 빌드해 넣음 (iostream·locale·filesystem·thread·format 등 1553개 이름), `new`/`delete`·RTTI·`dynamic_cast`는 msvcrt에. Proxima TCP 위의 `WS2_32.DLL` (IPv4 TCP, select/WSAPoll). GitHub 배포판 llama.cpp b13773 (MSVC C++, DLL 20여 개)이 CPU별 DLL 13개를 훑어 고르고 llama 모델을 읽어 글을 만듦 (1·4코어). C++ 예외 전달은 아직 |
+| 데스크톱 (Glass Hop) | Claude Design의 OS 디자인 (화면 초안)을 실제 화면으로: 잠금 화면, 메뉴 막대, 독, 런치패드, 찾기, 제어 센터, 알림 센터, 끌고 크기를 바꾸는 창, 밝은·어두운 테마. 커널 밖의 서명된 `DESKTOP.ELF`가 화면·키보드·마우스를 넘겨받아 plutovg와 Inter 글꼴로 그림. Terminal은 커널 콘솔 그 자체, File Explorer는 실제 디스크, System Monitor는 코어·메모리·프로그램, Settings는 진짜 계정·네트워크·시간대. F12는 콘솔로 돌아가는 보안 주의 키 |
 | 하드웨어 방어 | NX와 W^X (어떤 페이지도 쓰기와 실행이 동시에 안 됨, JIT는 쓰기로 만들고 실행으로 바꿈), 커널 코드는 읽기 전용, SMEP·SMAP (커널이 프로그램 메모리를 건드리는 곳은 사용자 주소 검사 뒤로 모음), 스택 카나리 (프로그램은 `AT_RANDOM`, 커널은 `make KSSP=1`로 부팅마다 무작위), 커널 스택 아래 16 KB 가드와 이중 오류 전용 스택, ASLR (C 프로그램은 static-pie로 코드·스택·힙·mmap 모두 실행마다 다른 자리), 커널 난수는 RDSEED/RDRAND를 섞은 ChaCha20 |
 | 파일 시스템 | FAT32 읽기·쓰기 (만들기, 덮어쓰기, 덧붙이기, 지우기, 속성, 하위 폴더, 이름 바꾸기·옮기기). 긴 파일 이름 (VFAT, UTF-8로 한글 포함 255자, 대소문자 보존, 찾을 때는 대소문자 무시, 8.3 별칭 `NAME~N` 자동), 프로그램마다 작업 폴더. 이름 캐시 (찾은 항목의 자리를 기억하고, 쓸 때마다 디스크 캐시의 항목과 다시 맞춰 봄). 쓰기는 copy-on-write. 락 없는 섹터 캐시와 파일 캐시, FAT 섹터는 모아서 한 번에 씀, 저장할 때 데이터와 FAT 두 벌을 기다리지 않고 한꺼번에 보내고, 닫을 때도 그 쓰기가 끝나길 기다리지 않음 (버퍼는 파일 시스템이 넘겨받아 쓰기가 끝나면 돌려줌). 디렉터리 항목은 기다리지 않고 메모리에 모았다가 쉴 때 정해진 순서 (데이터·FAT → 디스크 캐시 비우기 → 항목 → 캐시 비우기 → 지운 공간 반납)로 내보내서, 전원이 나가도 파일 시스템이 깨지지 않음 (`tools/crashcheck.py`로 끊길 수 있는 상태 수천 개를 확인), `fsync`·`fdatasync`·`sync`는 그때까지의 저장을 정전에도 남게 함, 저장하는 동안 디스크를 기다리며 코어를 내줌, 파일을 프로그램에 복사 없이 매핑 |
 | 드라이버 | AHCI SATA (읽기·쓰기, NCQ로 명령 32개까지 한꺼번에, 명령 하나에 페이지 여러 장, 완료 인터럽트: 큰 파일을 읽는 동안 같은 코어의 다른 프로그램이 돎, 기다리는 프로그램이 없으면 끄는 알림 줄이기), Intel e1000 랜카드 (받기 인터럽트), PS/2 키보드·마우스, CMOS 시계, PCI, ACPI 전원 끄기·재시작, 시리얼 |
@@ -81,6 +82,10 @@ GPL은 OS 전체를 GPL로 묶기 때문에 쓰지 않는다.
 | [musl](https://musl.libc.org/) (Rich Felker 외, 77eea77) | MIT | 66단계의 `MSVCRT.DLL` 안: printf·scanf 몸체 (`vfprintf.c`, `vfscanf.c`), 숫자 읽기 (`floatscan.c`, `intscan.c`, `shgetc.c`), 수학 함수 `src/math`. `win/crt/musl/`에 넣고 (`COPYRIGHT`), 고친 곳은 파일 첫머리에 적음 (출력 통로와 이름) |
 | [mingw-w64](https://www.mingw-w64.org/) GCC 13 | 도구만 (ZPL·GPL 런타임 예외) | 코드는 넣지 않음. 66단계 시험용 윈도우 프로그램 (`win/tests/`)을 빌드하는 데만 씀 |
 | [Microsoft STL](https://github.com/microsoft/STL) (Microsoft, f3ae96af) | Apache 2.0 + LLVM 예외 | 67단계의 `MSVCP140.DLL`. `third_party/msstl/`에 `stl/inc`와 필요한 `stl/src`만 넣음 (`LICENSE.txt`, `NOTICE.txt`, 고친 곳은 `PROXIMA.txt`). `win/stl/build.sh`가 clang 20으로 빌드 |
+| [plutovg](https://github.com/sammycage/plutovg) (Samuel Ugochukwu, e37550c) | MIT (안의 래스터라이저는 FreeType 프로젝트 라이선스) | 68단계 데스크톱의 도형 그리기와 배경화면 JPEG 읽기 (안에 든 stb_image). `third_party/plutovg/`에 고치지 않고 넣음 (`LICENSE`, `source/FTL.TXT`) |
+| [stb_truetype](https://github.com/nothings/stb) v1.28 (Sean Barrett, 2186693) | public domain 또는 MIT | 68단계 데스크톱의 글자 그리기. `third_party/stb/`에 고치지 않고 넣음 (`LICENSE`) |
+| [Inter](https://github.com/rsms/inter) 4.1 (The Inter Project Authors) | SIL OFL 1.1 | 데스크톱 글꼴 (Regular, Medium, SemiBold, Bold, Display SemiBold). `third_party/fonts/` (`Inter-LICENSE.txt`) |
+| [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) 2.304 (The JetBrains Mono Project Authors) | SIL OFL 1.1 | Terminal 창 글꼴. `third_party/fonts/` (`JetBrainsMono-OFL.txt`) |
 | mingw-w64 C 헤더 (`/usr/x86_64-w64-mingw32/include`) | 대부분 public domain, ZPL | 코드는 넣지 않음. 67단계에서 STL 소스를 컴파일할 때 C 라이브러리 선언으로만 씀 (`wchar.h`의 `mbstate_t` 부분은 빌드 폴더의 복사본에서 감쌈) |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) b13773 배포판, `models/ggml-vocab-llama-spm.gguf`, `gguf-py` | MIT | 코드는 넣지 않음. 67단계 시험에서 윈도우 배포판을 그대로 돌리고, 어휘 파일과 `gguf-py`로 무작위 가중치 시험 모델을 만듦 |
 | [swtpm](https://github.com/stefanberger/swtpm) (Stefan Berger 외) | BSD-3-Clause | 코드는 넣지 않음. QEMU에 붙이는 소프트웨어 TPM 2.0으로 봉인 시험과 `make run TPM=1`에만 씀 |
@@ -121,6 +126,9 @@ make                                  # libc++가 있으면 cxxtest, SwiftShader
 커널은 그 키로 서명된 프로그램만 서명된 앱으로 본다. 프로그램마다 앱 이름과 권한은 `tools/apps.txt`에 있다.
 
 서브모듈 없이 받았다면 `git submodule update --init`. 코어 수는 `make run SMP=2`처럼 바꾼다.
+부팅하면 데스크톱 (`DESKTOP.ELF`)이 화면을 넘겨받는다. F12를 누르면 커널 콘솔로 돌아가고, 다시 누르면 데스크톱이 새로 시작한다.
+콘솔만 쓰려면 `PX_NODESK=1 make`로 이미지를 만든다 (`/EFI/NODESK`). 배경화면 그림은 저장소에 없다: `user/desk/wallpaper.jpg`
+(1280×800 JPEG)를 두고 빌드하면 들어가고, 없으면 그라디언트 배경을 그린다.
 보안 부팅 서명에는 `openssl`과 `sbsign` (Ubuntu `sbsigntool`), QEMU에서 키를 넣은 펌웨어 변수를 만드는 데는
 `virt-fw-vars` (Ubuntu `python3-virt-firmware`)가 쓰인다. 없으면 부트로더는 서명 없이 디스크에 들어가고, 보안 부팅을 끈
 PC에서는 예전처럼 부팅한다. 실제 PC에 키를 넣는 방법은 `docs/RABBIT_HOP.md` 48단계에 있다.

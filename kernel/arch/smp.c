@@ -248,10 +248,23 @@ PX_LATE static void smp_serve_late(struct cpu* c, uint32_t req) {
     }
     __atomic_fetch_and(&c->svc_req, ~req, __ATOMIC_RELEASE);   // only what was done
 }
+// stage 68: core 0 also types the keys the desktop sent (gui/desk.c)
+// (through a pointer that gui/desk.c sets, so the build's call graph for the
+// typing code stays as stage 67 had it)
+PX_BSS_LATE13 void (*volatile smp_desk_hook)(void);
+PX_LATE5 static void smp_serve_late5(struct cpu* c, uint32_t req) {
+    if (req & SMP_SVC_DESK) {
+        __atomic_fetch_and(&c->svc_req, ~SMP_SVC_DESK, __ATOMIC_ACQ_REL);
+        req &= ~SMP_SVC_DESK;
+        void (*h)(void) = smp_desk_hook;
+        if (h) h();
+    }
+    if (req) smp_serve_late(c, req);
+}
 // stage 61: the body is smp_serve_late (.pxl_text); this stub keeps the old size here
 PX_COLD static void smp_serve(struct cpu* c, uint32_t req) {
     PX_FILL(55);
-    smp_serve_late(c, req);
+    smp_serve_late5(c, req);
 }
 
 void smp_tlb_service(void) {

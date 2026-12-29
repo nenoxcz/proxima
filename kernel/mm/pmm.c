@@ -367,3 +367,6 @@ size_t pmm_free_page_count(void) {
 __attribute__((naked, used, section(".text.pmm_pad"))) static void pmm_pad(void) {
     __asm__ volatile(".fill 48, 1, 0xcc");
 }
+
+// Stage 68: pmm_total_page_count's copy for the desktop (gui/desk.c)
+PX_LATE5 size_t pmm_total_late(void) { return pmm_usable_pages; }

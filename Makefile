@@ -158,6 +158,28 @@ $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2) $(PXCRYP
 	$(LD) -static -pie --no-dynamic-linker -z text -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $< $(ISA_NOTE) $(STRING_AVX2) \
 	      $(PXCRYPTO) $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
 
+# Stage 68 (Glass Hop): the desktop, user/desk. plutovg 1.x (MIT, with
+# FreeType's rasterizer under the FreeType License) draws the shapes,
+# stb_truetype (public domain / MIT) the text, in Inter and JetBrains Mono
+# (SIL OFL 1.1, third_party/fonts).
+DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c)
+PLUTOVG_SRCS := $(wildcard third_party/plutovg/source/*.c)
+DESK_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(DESK_SRCS)) $(patsubst third_party/plutovg/source/%.c,$(BUILD)/plutovg/%.o,$(PLUTOVG_SRCS)) $(BUILD)/user/desk/assets.o
+DESK_INC := -Ithird_party/plutovg/include -Ithird_party/stb -Iabi -Iuser/desk -DPLUTOVG_BUILD_STATIC
+DESK_PROG := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),desktop.elf)
+$(BUILD)/user/desk/%.o: user/desk/%.c user/desk/desk.h abi/pxdesk.h $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) $(DESK_INC) -Wno-unused-parameter -c $< -o $@
+$(BUILD)/plutovg/%.o: third_party/plutovg/source/%.c $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) $(DESK_INC) -w -c $< -o $@
+$(BUILD)/user/desk/assets.o: user/desk/assets.S $(wildcard third_party/fonts/*.ttf) $(wildcard user/desk/wallpaper.jpg)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) --target=x86_64-unknown-none-elf -fPIE $(if $(wildcard user/desk/wallpaper.jpg),-DHAVE_WALL) -c $< -o $@
+desktop.elf: $(DESK_OBJS) $(ISA_NOTE) $(STRING_AVX2)
+	$(LD) -static -pie --no-dynamic-linker -z text -o $@ $(LIBC_DIR)/lib/crt1.o $(LIBC_DIR)/lib/crti.o $(DESK_OBJS) $(ISA_NOTE) $(STRING_AVX2) \
+	      $(LIBC_DIR)/lib/libc.a $(LIBC_DIR)/lib/crtn.o
+
 CRYPTO_INC := -Iuser/crypto -Ithird_party/monocypher -Ithird_party/blake3 -Iabi
 B3_DEFS := -DBLAKE3_NO_AVX512
 PXCRYPTO_OBJS := $(addprefix $(BUILD)/user/crypto/,px_crypto.o sha256.o monocypher.o monocypher-ed25519.o \
@@ -294,7 +316,7 @@ MSSTL_SRC := win/stl/build.sh win/stl/dllcrt.c win/stl/px_excptptr.cpp $(wildcar
 $(BUILD)/win/MSVCP140.DLL: $(BUILD)/win/NTDLL.DLL $(MSSTL_SRC)
 	sh win/stl/build.sh $(BUILD)/win
 
-proxima.img: bootloader.efi $(SB_BOOT) $(LIMINE_TOOL) kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) $(WIN_DLLS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
+proxima.img: bootloader.efi $(SB_BOOT) $(LIMINE_TOOL) kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) $(DESK_PROG) $(WIN_DLLS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
 	$(PYTHON) tools/make_esp.py
 
 image: proxima.img
@@ -396,6 +418,6 @@ $(BUILD)/hailmary_test: tests/hailmary_test.c kernel/sched/hailmary.c kernel/sch
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -Ikernel/include tests/hailmary_test.c kernel/sched/hailmary.c kernel/sched/plan.c -o $@
 
 clean:
-	rm -rf $(BUILD) bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) proxima.img
+	rm -rf $(BUILD) bootloader.efi kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) desktop.elf proxima.img
 
 -include $(KERNEL_OBJS:.o=.d)

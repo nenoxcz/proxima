@@ -7,6 +7,8 @@
 #include "fb.h"
 #include "gui.h"
 #include "terminal.h"
+#include "px_cold.h"
+#include "desk.h"
 
 
 static struct window* window_list = NULL;
@@ -155,7 +157,10 @@ static int collect_rects(struct window* win, struct rect* out, int n) {
     return n;
 }
 
-void graphics_compose() {
+// Stage 68: graphics_compose (.pxl_text5, at the end of this file) draws
+// nothing while the desktop program has the screen; the drawing stays
+// here, where it always was, under a new name
+__attribute__((noinline)) static void graphics_compose_body(void) {
     if (!fb || !backbuffer) return;
     
     // What this frame draws: windows, the dock, the mouse cursor
@@ -407,4 +412,11 @@ void wm_handle_mouse(int rel_x, int rel_y, int left_button) {
     }
     
     graphics_compose();
+}
+
+// Stage 68: the console draws only while no desktop program has the screen
+PX_SIDE5 void graphics_compose(void) {
+    if (!fb || !backbuffer) return;
+    if (desk_compose_check()) { prev_count = -1; return; }   // the next one redraws everything
+    graphics_compose_body();
 }

@@ -16,3 +16,8 @@ NvVars
 
 # Stage 44: the build signing key (tools/pxsign.c). Keep it private.
 keys/
+
+# Stage 68: the desktop's wallpaper picture (from the design; not ours to
+# publish). Put a 1280x800 JPEG here to build it in; without it the desktop
+# draws the design's gradient wallpaper.
+user/desk/wallpaper.jpg

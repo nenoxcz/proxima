@@ -43,6 +43,7 @@
 #include "fcrypt.h"
 #include "app.h"
 #include "consent.h"
+#include "desk.h"
 #include "../../third_party/monocypher/monocypher.h"
 
 #define U_MAX 16
@@ -873,4 +874,18 @@ PX_LATE3 static void keyed_update_late(void) {
     int any = 0;
     for (int k = 0; k < ucount; k++) if (utab[k].flags & U_KEY) any = 1;
     fcrypt_set_on(any || __atomic_load_n(&fcrypt_sys, __ATOMIC_ACQUIRE));
+}
+
+// Stage 68: what the desktop's lock screen shows (DESK_INFO): the accounts'
+// names, who is logged in at the console, whether it waits for a password
+PX_LATE5 void users_desk_info(px_desk_info_t* d) {
+    d->users = (uint32_t)ucount;
+    d->locked = ucount > 0 && sess < 0 && !elevated;
+    d->prompting = pmode != P_NONE;
+    // names are at most 15 letters and a NUL (U_NAME == DESK_NAME)
+    for (int i = 0; i < ucount && i < 4; i++) memcpy(d->names[i], utab[i].name, DESK_NAME);
+    if (sess >= 0) {
+        memcpy(d->session, utab[sess].name, DESK_NAME);
+        d->session_uid = utab[sess].uid;
+    }
 }

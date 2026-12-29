@@ -40,7 +40,7 @@ void keyboard_handler_byte(uint8_t sc) {
     if (sc & 0x80) return;                                     // key release
 
     char c = kbd_shift ? kbd_map_shift[sc] : kbd_map[sc];
-    if (!c || c == 27) { if (sc == 0x58) handle_attention(); return; }   // F12: keys back to the console (stage 49)
+    if (!c || c == 27) { if (sc == 0x58) handle_attention_desk(); return; }   // F12: keys back to the console (stage 49; 68: and the screen)
     if (kbd_caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
     handle_key_route(c);        // to the terminal, or to a program that has the keys (stage 49)
 }

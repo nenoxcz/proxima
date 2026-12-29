@@ -3072,3 +3072,15 @@ PX_LATE3 static uint32_t read_file_dec(uint32_t start_cluster, uint32_t file_siz
     }
     return n;
 }
+
+// Stage 68: the desktop's disk line (gui/desk.c): what `df` counted last
+// (free stays 0 until something counted it)
+PX_LATE5 void fat32_space_late(uint64_t* free_bytes, uint64_t* total_bytes) {
+    *free_bytes = *total_bytes = 0;
+    if (!fat32_ready) return;
+    if (free_count >= 0) *free_bytes = (uint64_t)free_count * fat32_cluster_bytes;
+    *total_bytes = (uint64_t)(fat32_clusters - 2) * fat32_cluster_bytes;
+}
+
+// Stage 68: the file system is up (the desktop starts after this)
+PX_LATE5 int fat32_up_late(void) { return fat32_ready; }

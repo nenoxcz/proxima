@@ -448,6 +448,20 @@ def main():
     # cluster chained after it (cluster 2 -> root2)
     root2_data = bytearray(512)
     root2_data[0:32] = make_dir_entry("VMTEST", "ELF", 0x01, vmtest_cluster, vmtest_size)
+    # Stage 68: the desktop (user/desk) sits at the end of the disk, just
+    # before the Windows libraries, so every other file (and every file a
+    # program makes) is where stage 67 had it
+    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
+    win_need = 1 + sum((len(sign(f, open(os.path.join("build", "win", f.upper()), "rb").read())) + 511) // 512 for f in win_files) if win_files else 0
+    desk_entry = None
+    if os.path.exists("desktop.elf"):
+        desk_data = read_program("desktop.elf")
+        saved_next = next_cluster
+        next_cluster = 2 + (partition_sectors - DATA) - 1 + 1 - win_need - (len(desk_data) + 511) // 512
+        assert next_cluster > saved_next + 1024, "no room at the end of the disk"
+        cl, sz = allocate_file(desk_data)
+        desk_entry = make_dir_entry("DESKTOP", "ELF", 0x01, cl, sz)
+        next_cluster = saved_next
     # Programs built on mlibc, when they were built (see the Makefile)
     slot = 1
     for fname in ("tcpb.elf", "chello.elf", "cthread.elf", "cbig.elf", "cxxtest.elf", "cbench.elf", "cdisk.elf", "cwrite.elf", "cmp.elf", "cdir.elf", "cmem.elf", "ccrash.elf", "vkdemo.elf", "cguard.elf", "csmash.elf", "chandle.elf", "ccrypt.elf", "capp.elf", "capps.elf", "cdev.elf", "cask.elf"):
@@ -456,6 +470,9 @@ def main():
             base, ext = fname.upper().split(".")
             root2_data[slot * 32:(slot + 1) * 32] = make_dir_entry(base, ext, 0x01, cl, sz)
             slot += 1
+    if desk_entry:
+        root2_data[slot * 32:(slot + 1) * 32] = desk_entry
+        slot += 1
     root2_cluster, _ = allocate_file(root2_data)
     fat[8:12] = root2_cluster.to_bytes(4, 'little')
     # Stage 66: the Windows layer's libraries (win/build.sh), signed like the
@@ -464,7 +481,6 @@ def main():
     # disk is laid out as in stage 65 everywhere else and the files programs make
     # land where they did. /EFI is never sealed (stage 65), and they are public.
     # Stage 67: MSVCP140.DLL (win/stl/build.sh) joins them, for Visual C++ programs.
-    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
     if win_files:
         win_data = []
         for fname in win_files:
@@ -492,6 +508,12 @@ def main():
         disk[efi_off:efi_off + 512] = efi_dir_data
         assert next_cluster == last_cluster + 1
         next_cluster = saved_next
+    # Stage 68: PX_NODESK=1 puts an empty /EFI/NODESK on the disk: the kernel
+    # then keeps its own console and starts no desktop (tests type there)
+    if os.environ.get("PX_NODESK") == "1":
+        efi_dir_data[128:160] = make_dir_entry("NODESK", "", 0x01, 0, 0)
+        efi_off = (start_lba + DATA + (efi_dir_cluster - 2)) * 512
+        disk[efi_off:efi_off + 512] = efi_dir_data
     
     # Write FAT tables back to disk
     fat1_offset = part_offset + 32 * 512
