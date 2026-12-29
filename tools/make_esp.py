@@ -173,10 +173,12 @@ def limine_pinned(kernel_data):
         return conf, cfg, f.read()
 
 def main():
-    print("[make_esp] Creating 64MB GPT disk image with FAT32 ESP (proxima.img)...")
+    # 64MB disk = 131072 sectors. PX_DISK_MB makes a bigger test disk (stage 67:
+    # room for big Windows programs); the default image is unchanged
+    disk_mb = int(os.environ.get("PX_DISK_MB", "64"))
+    print("[make_esp] Creating %dMB GPT disk image with FAT32 ESP (proxima.img)..." % disk_mb)
     sector_size = 512
-    # 64MB disk = 131072 sectors
-    total_sectors = 131072
+    total_sectors = disk_mb * 2048
     disk = bytearray(total_sectors * sector_size)
     
     # --- 1. LBA 0: Protective MBR ---
@@ -283,6 +285,9 @@ def main():
     
     # FAT32 specific BPB fields
     sectors_per_fat32 = 1000 # 1000 sectors per FAT (covering up to 128000 clusters)
+    if disk_mb > 64:
+        sectors_per_fat32 = (partition_sectors + 127) // 128 + 8
+    DATA = 32 + 2 * sectors_per_fat32     # first data sector (2032 on the 64MB disk)
     bs[36:40] = sectors_per_fat32.to_bytes(4, 'little')
     bs[40:42] = (0).to_bytes(2, 'little') # Ext flags (Mirroring active)
     bs[42:44] = (0).to_bytes(2, 'little') # FS Version
@@ -351,9 +356,9 @@ def main():
         start_cluster = next_cluster
         for i in range(clusters_needed):
             curr = next_cluster + i
-            # Data area begins at LBA: start_lba + Reserved(32) + FATs(2 * 1000) = start_lba + 2032
-            # For Cluster curr, offset = start_lba + 2032 + (curr - 2) * sectors_per_cluster
-            offset = start_lba + 2032 + (curr - 2)
+            # Data area begins at LBA: start_lba + Reserved(32) + FATs(2 * 1000) = start_lba + DATA
+            # For Cluster curr, offset = start_lba + DATA + (curr - 2) * sectors_per_cluster
+            offset = start_lba + DATA + (curr - 2)
             data_offset = offset * 512
             chunk = data[i*cluster_size : (i+1)*cluster_size]
             disk[data_offset : data_offset + len(chunk)] = chunk
@@ -407,7 +412,7 @@ def main():
     _, _ = allocate_file(efi_dir_data)
     
     # Update BOOT directory's parent pointer to point to EFI directory (efi_dir_cluster)
-    boot_dir_offset = (start_lba + 2032 + (boot_dir_cluster - 2)) * 512
+    boot_dir_offset = (start_lba + DATA + (boot_dir_cluster - 2)) * 512
     disk[boot_dir_offset + 32 : boot_dir_offset + 64] = make_dir_entry("..", "", 0x10, efi_dir_cluster, 0)
     
     # Create Root Directory data (Cluster 2)
@@ -436,7 +441,7 @@ def main():
     root_dir_data[448:480] = make_dir_entry("MATMUL", "ELF", 0x01, matmul_cluster, matmul_size)
     root_dir_data[480:512] = make_dir_entry("PAGES", "ELF", 0x01, pages_cluster, pages_size)
     
-    root_dir_offset = (start_lba + 2032) * 512
+    root_dir_offset = (start_lba + DATA) * 512
     disk[root_dir_offset : root_dir_offset + 512] = root_dir_data
 
     # The root's first cluster holds 16 entries; the rest go in a second
@@ -458,14 +463,15 @@ def main():
     # root keeps the entries it had) and in the last clusters of the disk, so the
     # disk is laid out as in stage 65 everywhere else and the files programs make
     # land where they did. /EFI is never sealed (stage 65), and they are public.
-    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
+    # Stage 67: MSVCP140.DLL (win/stl/build.sh) joins them, for Visual C++ programs.
+    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
     if win_files:
         win_data = []
         for fname in win_files:
             with open(os.path.join("build", "win", fname.upper()), "rb") as f:
                 win_data.append((fname, sign(fname, f.read())))
         need = 1 + sum((len(d) + 511) // 512 for _, d in win_data)
-        last_cluster = 2 + (partition_sectors - 2032) - 1
+        last_cluster = 2 + (partition_sectors - DATA) - 1
         saved_next = next_cluster
         next_cluster = last_cluster + 1 - need
         assert next_cluster > saved_next + 1024, "no room at the end of the disk"
@@ -482,7 +488,7 @@ def main():
             win_dir[64 + i * 32:96 + i * 32] = e
         allocate_file(win_dir)
         efi_dir_data[96:128] = make_dir_entry("WIN", "", 0x11, win_cluster, 0)
-        efi_off = (start_lba + 2032 + (efi_dir_cluster - 2)) * 512
+        efi_off = (start_lba + DATA + (efi_dir_cluster - 2)) * 512
         disk[efi_off:efi_off + 512] = efi_dir_data
         assert next_cluster == last_cluster + 1
         next_cluster = saved_next

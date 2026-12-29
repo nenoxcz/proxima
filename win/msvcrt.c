@@ -210,7 +210,10 @@ EXPORT void* memmove(void* d, const void* s, size_t n) {
     uint8_t* a = (uint8_t*)d; const uint8_t* b = (const uint8_t*)s;
     if (a == b || !n) return d;
     if (a < b || a >= b + n) { pxw_memcpy(d, s, n); return d; }
-    __asm__ volatile("std; rep movsb; cld" : "+D"(a), "+S"(b), "+c"(n) : "D"(a + n - 1), "S"(b + n - 1) : "memory");
+    // overlapping with the destination above: copy from the end down (stage 67 fix:
+    // the start pointers were given to the instruction instead of the last bytes)
+    uint8_t* ae = a + n - 1; const uint8_t* be = b + n - 1;
+    __asm__ volatile("std; rep movsb; cld" : "+D"(ae), "+S"(be), "+c"(n) : : "memory");
     return d;
 }
 EXPORT void* memset(void* d, int c, size_t n) { pxw_memset(d, c, n); return d; }
@@ -1947,7 +1950,6 @@ EXPORT __attribute__((noreturn)) void _wassert(const wchar_t* msg, const wchar_t
 EXPORT __attribute__((noreturn)) void _purecall(void) { fputs("pure virtual function call\n", &_iob[2]); abort(); }
 EXPORT void _invalid_parameter_noinfo(void) {}
 EXPORT __attribute__((noreturn)) void _invalid_parameter_noinfo_noreturn(void) { abort(); }
-EXPORT __attribute__((noreturn)) void terminate(void) { abort(); }
 EXPORT int __uncaught_exception(void) { return 0; }
 
 // Structured exceptions are not delivered yet (no fault reaches a program's handlers),
@@ -1957,9 +1959,32 @@ EXPORT int __CxxFrameHandler3(void* rec, void* frame, void* ctx, void* disp) { (
 EXPORT int __CxxFrameHandler(void* rec, void* frame, void* ctx, void* disp) { (void)rec; (void)frame; (void)ctx; (void)disp; return 1; }
 EXPORT int _XcptFilter(unsigned long code, void* p) { (void)code; (void)p; return 0; }
 EXPORT int __CppXcptFilter(unsigned long code, void* p) { (void)code; (void)p; return 0; }
+// Stage 67: says what was thrown (the type, and what() for a std::exception), from
+// MSVC's throw information: ThrowInfo -> CatchableTypeArray -> CatchableType ->
+// TypeDescriptor, all as offsets from the throwing module's base
 EXPORT __attribute__((noreturn)) void _CxxThrowException(void* obj, void* info) {
-    (void)obj; (void)info;
     fputs("\nA C++ exception was thrown, and Proxima does not deliver them yet.\n", &_iob[2]);
+    const pxwin_mod_t* m = info ? PxModuleOf((uint64_t)info) : NULL;
+    if (m) {
+        const uint8_t* base = (const uint8_t*)m->base;
+        const int32_t* ti = (const int32_t*)info;
+        const int32_t* cta = ti[3] ? (const int32_t*)(base + ti[3]) : NULL;
+        int is_std = 0;
+        const char* first = NULL;
+        for (int i = 0; cta && i < cta[0] && i < 32; i++) {
+            const int32_t* ct = (const int32_t*)(base + cta[1 + i]);
+            const char* name = (const char*)(base + ct[1] + 16);
+            if (!first) first = name;
+            if (!strcmp(name, ".?AVexception@std@@")) is_std = 1;
+        }
+        if (first) { fputs("  type: ", &_iob[2]); fputs(first, &_iob[2]); fputs("\n", &_iob[2]); }
+        if (is_std && obj) {
+            typedef const char* (*what_t)(void*);
+            void** vt = *(void***)obj;
+            const char* w = ((what_t)vt[1])(obj);
+            if (w) { fputs("  what: ", &_iob[2]); fputs(w, &_iob[2]); fputs("\n", &_iob[2]); }
+        }
+    }
     _exit(3);
 }
 
@@ -2672,3 +2697,75 @@ EXPORT double _jn(int n, double x) { return jn(n, x); }
 EXPORT double _y0(double x) { return y0(x); }
 EXPORT double _y1(double x) { return y1(x); }
 EXPORT double _yn(int n, double x) { return yn(n, x); }
+
+// --- Stage 67: what msvcp140 (the Microsoft STL) and MSVC C++ programs need besides ---
+
+// Locale names per category: NULL is the "C" locale
+static wchar_t* lc_names[6];
+EXPORT wchar_t** ___lc_locale_name_func(void) { return lc_names; }
+EXPORT void _lock_locales(void) {}
+EXPORT void _unlock_locales(void) {}
+
+// Day and month names ("C" locale), as the UCRT hands them to the STL's time facets
+static char* dup_s(const char* s) { size_t n = strlen(s) + 1; char* p = (char*)malloc(n); if (p) memcpy(p, s, n); return p; }
+static wchar_t* dup_w(const char* s) {
+    size_t n = strlen(s) + 1;
+    wchar_t* p = (wchar_t*)malloc(n * sizeof(wchar_t));
+    if (p) for (size_t i = 0; i < n; i++) p[i] = (uint8_t)s[i];
+    return p;
+}
+#define PX_DAYS ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday"
+#define PX_MONTHS ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December"
+EXPORT char* _Getdays(void) { return dup_s(PX_DAYS); }
+EXPORT char* _Getmonths(void) { return dup_s(PX_MONTHS); }
+EXPORT wchar_t* _W_Getdays(void) { return dup_w(PX_DAYS); }
+EXPORT wchar_t* _W_Getmonths(void) { return dup_w(PX_MONTHS); }
+// Opaque to the STL: passed back to strftime-like calls (which use the "C" names) and freed
+EXPORT void* _Gettnames(void) { return calloc(1, 64); }
+EXPORT void* _W_Gettnames(void) { return calloc(1, 64); }
+EXPORT size_t _Strftime(char* s, size_t n, const char* f, const struct tm_* t, void* names) { (void)names; return strftime(s, n, f, t); }
+
+// The STL's filebuf may work straight in a FILE's buffer; Proxima's FILEs keep theirs
+// elsewhere, so it is given an empty one (and goes through fread/fwrite/fgetc)
+typedef struct { char* base; char* ptr; int cnt; } sbp_t;
+static sbp_t sbp[NIOB];
+EXPORT int _get_stream_buffer_pointers(MSFILE* f, char*** base, char*** ptr, int** cnt) {
+    if (!is_iob(f)) return EINVAL;
+    sbp_t* b = &sbp[f - _iob];
+    b->base = b->ptr = 0;
+    b->cnt = 0;
+    if (base) *base = &b->base;
+    if (ptr) *ptr = &b->ptr;
+    if (cnt) *cnt = &b->cnt;
+    return 0;
+}
+
+EXPORT wchar_t* _wgetcwd(wchar_t* buf, int n) {
+    char tmp[260];
+    if (!_getcwd(tmp, sizeof tmp)) return 0;
+    size_t len = strlen(tmp);
+    if (!buf) { n = (int)len + 1; buf = (wchar_t*)malloc((size_t)n * sizeof(wchar_t)); if (!buf) return 0; }
+    if ((int)len + 1 > n) { seterr(ERANGE); return 0; }
+    for (size_t i = 0; i <= len; i++) buf[i] = (uint8_t)tmp[i];
+    return buf;
+}
+EXPORT int _wrmdir(const wchar_t* p) { char* s = w2u(p); int r = s ? _rmdir(s) : -1; free(s); return r; }
+EXPORT int _wsopen_dispatch(const wchar_t* path, int flags, int share, int pm, int* fd, int secure) {
+    (void)share; (void)pm; (void)secure;
+    *fd = _wopen(path, flags);
+    return *fd < 0 ? td()->err : 0;
+}
+EXPORT int _sopen_dispatch(const char* path, int flags, int share, int pm, int* fd, int secure) {
+    (void)share; (void)pm; (void)secure;
+    *fd = _open(path, flags);
+    return *fd < 0 ? td()->err : 0;
+}
+// Sign bits (the UCRT's _dsign family)
+EXPORT int _dsign(double x) { uint64_t u; memcpy(&u, &x, 8); return (int)(u >> 63) ? 0x8000 : 0; }
+EXPORT int _fdsign(float x) { uint32_t u; memcpy(&u, &x, 4); return (int)(u >> 31) ? 0x8000 : 0; }
+EXPORT int _ldsign(long double x) { return _dsign((double)x); }
+EXPORT size_t _Wcsftime(wchar_t* s, size_t n, const wchar_t* f, const struct tm_* t, void* names) { (void)names; return wcsftime(s, n, f, t); }
+EXPORT float wcstof(const wchar_t* s, wchar_t** e) { return (float)wcstod(s, e); }
+EXPORT long double wcstold(const wchar_t* s, wchar_t** e) { return wcstod(s, e); }
+double lgamma(double);
+EXPORT long double lgammal(long double x) { return lgamma((double)x); }

@@ -2644,10 +2644,82 @@ cmp는 62단계와 번갈아 6번씩 재서 암호화 홈 1코어·4코어와 ro
 - MSVC C++ 런타임 (`msvcp140.dll`)을 쓰는 프로그램, 32비트 (x86) exe, .NET 프로그램.
 - 서명 없는 exe는 `/APPS/UNSIGNED` 밖에 쓸 수 없어서 `C:\` 아래에 쓰려는 프로그램은 거절당함 (의도한 것).
 
+## 67단계: exe 옆 DLL과 C++ 런타임 (Lib Hop)
+
+윈도우 프로그램이 들고 오는 DLL을 올리고, Visual C++로 만든 C++ 프로그램이 쓰는 C++ 표준 라이브러리 (`MSVCP140.DLL`)를
+Microsoft의 STL 소스로 직접 빌드해 넣었다. llama.cpp의 윈도우 배포판 (MSVC로 빌드, DLL 20여 개)이 Proxima에서 모델을 읽고
+글을 만든다.
+
+- **시작 때 DLL** (`kernel/sched/pe.c`): exe와 그 DLL들이 가져다 쓰는 DLL 이름을 끝까지 따라가며 (깊이 우선, 먼저 필요한 것이
+  먼저) 모두 올린다. 이름마다 `/EFI/WIN/<대문자 이름>` (Proxima 키 서명, 0xC0000000 위 고정 자리)을 먼저 보고, 없으면 exe가
+  있는 폴더를 본다. 서명된 exe 옆의 DLL은 같은 앱 신원 (서명 블록의 앱 ID)으로 서명돼 있어야 하고, 서명 없는 exe는 서명 없는
+  DLL을 받는다 (어느 쪽이든 그 폴더 밖의 파일은 못 씀). 폴더의 DLL은 재배치 정보가 있어야 하고, 1~2.75 GB 안의 64 KB 단위
+  무작위 자리 가운데 다른 모듈과 겹치지 않는 곳에 놓는다. 하나라도 서명이나 모양이 틀리면 프로그램을 시작하지 않는다.
+  DLL마다 `DllMain`과 TLS 콜백은 그 DLL이 쓰는 DLL 다음에 부른다. 부트 블록은 두 쪽 (모듈 48개까지).
+- **실행 중 `LoadLibrary`**: `SYS_WIN`에 두 가지를 더했다. `PXWIN_MAP`은 이름이나 경로로 DLL을 찾아 (위와 같은 순서와 서명
+  규칙) 확인하고 펼치고 재배치해서 빈 자리에 놓는데, 빈 자리인지는 그 프로세스의 페이지 표로 확인한다. 코드는 읽기·실행,
+  나머지는 처음엔 읽기·쓰기다. ntdll이 import를 묶은 뒤 `PXWIN_SEAL`을 부르면 쓰기 표시가 없는 섹션과 헤더의 쓰기를 끈다
+  (모든 코어의 TLB도 비움). ntdll (`PxLoad`)은 그 DLL이 쓰는 DLL도 같은 길로 올리고, TLS 칸 번호를 새로 주고 살아 있는
+  스레드마다 TLS 블록을 만들고, TLS 콜백과 `DllMain`을 부른다 (모듈 표는 잠금 하나로 지키고 같은 스레드는 다시 들어올 수
+  있음). `GetProcAddress`, 같은 DLL을 다시 부르면 같은 핸들, `GetModuleFileName` (폴더의 DLL은 그 폴더 경로),
+  `GetModuleHandleEx` (주소로 찾기), `DisableThreadLibraryCalls`도 된다. 없는 DLL은 `NULL`과 `ERROR_MOD_NOT_FOUND`.
+- **C++ 표준 라이브러리** (`MSVCP140.DLL`, `win/stl/build.sh`): Microsoft STL (`third_party/msstl`, 커밋 f3ae96af, Apache 2.0
+  + LLVM 예외)의 `stl/src`를 clang 20 (`--target=x86_64-pc-windows-msvc`)으로 컴파일해서 우리 `MSVCRT.DLL`, `KERNEL32.DLL`에
+  묶는다. 내보내는 이름 1553개 (iostream, locale, 파일 시스템, 스레드·뮤텍스·조건 변수, `std::format`, 정규식 등). Visual C++가
+  따로 주는 헤더 (`vcruntime.h`, `eh.h`, `ppltasks.h` 등)는 `win/stl/include`에 직접 썼고, C 라이브러리 선언은 mingw-w64
+  헤더를 빌드 때만 씀 (저장소에 넣지 않음). 고친 곳은 `third_party/msstl/PROXIMA.txt`에 적었다: clang이 내보내는 스트림 객체마다
+  초기화를 따로 두어 `cerr.tie(&cout)`가 `cerr`보다 먼저 돌던 것을 `#pragma init_seg(lib)`로 뒤로 미룸, `wlocale.cpp`의
+  `template <>`. 예외 객체를 담는 `exception_ptr` 쪽은 Visual C++ 컴파일러 내부 표가 필요해서 `win/stl/px_excptptr.cpp`로 바꿈.
+- **vcruntime 쪽** (`win/vcrt.cpp`, `MSVCRT.DLL` 안): `operator new`/`delete` (정렬, nothrow 포함), `type_info` (이름 풀기, 비교,
+  해시), `dynamic_cast` (`__RTDynamicCast`: 기본 클래스 배열과 가상 기본 클래스 자리 따라가기), `typeid`, `std::terminate`,
+  `_set_new_handler`. 모든 RTTI 형식 기술자가 가리키는 `type_info`의 vftable은 DLL마다 하나씩 (`win/stl/dllcrt.c`).
+- **윈도우 소켓** (`WS2_32.DLL`, `win/ws2_32.c`): Winsock 2를 Proxima TCP 위에 (IPv4 TCP만): `socket`, `bind`, `listen`,
+  `accept`, `connect`, `send`, `recv` (`MSG_PEEK`, `SO_RCVTIMEO`), `select`와 `WSAPoll` (받을 것을 미리 읽어 두는 방식),
+  비블로킹 (`FIONBIO`), `getaddrinfo` (숫자와 `localhost`만, DNS는 아직), `inet_pton`/`ntop`. 서수로 가져가는 프로그램이 많아서
+  서수도 윈도우와 같다. 네트워크는 55단계처럼 처음 쓸 때 묻는다. UDP와 IPv6 소켓은 윈도우 오류 번호로 거절.
+- **kernel32·msvcrt에 더한 것**: 프로세서 정보 (`GetLogicalProcessorInformationEx`), 메모리 상태, 스레드 풀 작업, `CreateFile2`,
+  `MoveFileEx`, `CopyFile2`, 파일 잠금 (늘 됨), 사용자 폴더 환경 변수 (`USERPROFILE`, `APPDATA`, `LOCALAPPDATA`: 프로그램이 시작한
+  폴더 아래), `GetCurrentProcessorNumber`, `GetDiskFreeSpaceEx`, C++ 라이브러리가 쓰는 로캘·시간 이름 함수 (`_Getdays`,
+  `_Strftime` 등), 수학 함수 (`erff`, `fmaf`, `lgammaf` 등 musl). `_CxxThrowException`은 던진 형식과 `what()`을 알리고 끝낸다.
+- **고친 것**: `memmove`가 겹치는 자리로 뒤에서부터 복사할 때 시작 주소를 넘겨서 내용이 깨졌다 (66단계부터. 글을 앞에 끼워
+  넣는 C++ 문자열에서 드러남). `UnmapViewOfFile`이 매핑을 못 찾던 것, 매핑 핸들의 `CloseHandle`.
+- **배치**: 새 커널 코드는 66단계처럼 `.pxl_text4`·`.pxl_rodata4`. `sys_win`의 비교들을 컴파일러가 점프 표로 바꿔 `.rodata`의
+  옛 표 앞에 끼워 넣었기에 (0x30바이트 밀림) 비교 사이에 빈 asm을 두어 막았다. 66단계와 주소가 다른 것은 `pe.c`의 늦은 함수뿐.
+- **시험용 큰 디스크**: `PX_DISK_MB=512 python3 tools/make_esp.py`로 512 MB 이미지 (기본은 64 MB 그대로).
+- **속도** (cmp, 66단계 이미지와 번갈아 6번씩, TPM 없음): 홈 1코어 24/24, 홈 4코어 24/24, root 1코어
+  24/24 항목이 겹친다. 홈 4코어 stat 중앙값 3.43 → 3.38 µs, 열고 읽기 4.34 → 4.31 µs, root 4 MB 닫기 331 → 320 MB/s (범위 296~343이
+  겹침). 윈도우 프로그램이 없으면 바뀐 커널 코드는 돌지 않는다.
+
+돈 프로그램 (QEMU, 1코어와 4코어):
+
+- **llama.cpp b13773** (GitHub 배포판 `llama-b13773-bin-win-cpu-x64.zip`, MSVC로 빌드한 C++, exe 옆에 `llama.dll`,
+  `llama-common.dll`, `ggml-base.dll`, `ggml.dll`, `libomp.dll`, CPU별 `ggml-cpu-*.dll` 13개 등): 모두 서명 없는 프로그램으로
+  `/APPS/UNSIGNED`에 넣고 돌림.
+  - `llama-tokenize -m vocab.gguf -p Hello_world --ids` (llama.cpp 저장소의 llama SPM 어휘 파일): `<s>`, `▁Hello`(15043), `▁`, `world`.
+  - `llama-completion -m tiny.gguf -p Once -n 8 -t 1 -no-cnv -fit off --temp 0`: 시작할 때 `ggml-cpu-*.dll` 13개를 `LoadLibrary`로
+    차례로 올려 CPU에 맞는 것을 고르고 (QEMU에서는 `ggml-cpu-x64.dll`), 무작위 가중치로 직접 만든 16 MB llama 모델 (층 2개,
+    폭 64, 어휘 32000)을 읽어 토큰 8개를 만든다 ("Once Again injection individual FIFA Mason..."). 1코어 초당 41토큰,
+    4코어 (`-t 4`, OpenMP 스레드)는 같은 글을 초당 139토큰, 전체 73 ms (1코어 209 ms)에.
+- **직접 쓴 시험** `win/tests/dlltest.c`, `libone.c`, `libtwo.c` (mingw-w64): 시작 때 올린 DLL의 `DllMain`, `LoadLibrary`로 올린
+  DLL이 시작 때 DLL을 쓰기, `GetProcAddress`, 다시 부르면 같은 핸들, 경로, 없는 DLL 오류, kernel32 핸들, 주소로 모듈 찾기: 8개 모두 통과.
+- 66단계 프로그램 (hello, wtest, wcs, Lua 5.4.7, jq 1.7.1, ripgrep 14.1.1): 1·4코어 모두 66단계와 같은 결과
+  (종료 코드 7, 0, 0, 3, 0, 0, 없는 import는 0xC0000139).
+- 다른 검사도 66단계와 같다: 계정·홈 암호화·홈 지도·허락 묻기·앱 묶음·장치 시험, 전원 끊기 root 5521번×2 깨진 것 0,
+  홈 4코어 8번과 TPM 디스크 root·홈 8번씩 깨끗함.
+
+안 되는 것 (아직):
+
+- **C++ 예외 전달**: `throw`를 잡지 못한다 (스택 되감기 `RtlUnwindEx`와 `__CxxFrameHandler4`가 없음). llama.cpp는 시작할 때 메모리에
+  맞추는 단계 (`-fit`)가 예외를 던지고 스스로 잡는데, Proxima에서는 그 자리에서 끝나서 `-fit off`를 줘야 한다. 인자가 틀렸을
+  때 도움말을 보여 주는 것도 예외로 가서 끝남. Rust 패닉 되감기도 같다.
+- 키보드 입력 (stdin)이 없어서 대화형 `llama-cli`는 못 씀. `CreateProcess`, 파이프, DNS (`getaddrinfo`는 숫자만), UDP·IPv6 소켓,
+  `CRYPT32` (인증서), 창이 있는 프로그램.
+- STL의 위성 DLL (`msvcp140_1.dll` 메모리 자원, `_2` 특수 수학 함수, `_atomic_wait`, `_codecvt_ids`)은 아직 빌드하지 않음.
+
 ## 다음 단계
 
-1. 윈도우 층 (66단계 다음): 구조적 예외 (SEH)와 스택 되감기 (C++ 예외, Rust 패닉), exe가 들고 온 DLL 올리기,
-   `CreateProcess`와 파이프, 키보드 입력 (stdin), 우리 DLL의 ASLR, MSVC C++ 런타임 (`msvcp140.dll`), ELF에도 명령줄 인자.
+1. 윈도우 층 (67단계 다음): 구조적 예외 (SEH)와 스택 되감기 (C++ 예외, Rust 패닉), `CreateProcess`와 파이프,
+   키보드 입력 (stdin), DNS, 우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,
    시스템 파일의 지도와 되돌리기 막기),

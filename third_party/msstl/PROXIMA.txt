@@ -1,0 +1,19 @@
+Microsoft's C++ Standard Library (https://github.com/microsoft/STL), commit
+f3ae96af460b8fcb7d77c46fc1ad7d312900d1e7 (May 2026, the last one that builds
+with Clang 20). License: Apache License v2.0 with LLVM Exception (LICENSE.txt,
+NOTICE.txt). Copyright (c) Microsoft Corporation.
+
+Proxima builds MSVCP140.DLL from it (win/stl/build.sh) so that programs built
+with Visual C++ find their C++ library. Only stl/inc and the stl/src files that
+go into msvcp140.dll are kept here.
+
+Changes made by Proxima:
+- src/wlocale.cpp: "template <>" added before the definition of
+  time_put<wchar_t>::id (clang requires it).
+- src/excptptr.cpp is not used; win/stl/px_excptptr.cpp replaces it (it needs
+  the Visual C++ compiler's own exception tables).
+- src/cerr.cpp, cin.cpp, clog.cpp, cout.cpp, wcerr.cpp, wcin.cpp, wclog.cpp,
+  wcout.cpp: "#pragma init_seg(lib)" before the _Init_* object, so it runs
+  after the stream objects (clang puts each exported stream's constructor in a
+  section of its own, which the linker places after the file's other
+  initializers).

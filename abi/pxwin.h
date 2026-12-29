@@ -7,9 +7,15 @@
 #define SYS_WIN          120      // op in rdi, then rsi, rdx (sys_other)
 #define PXWIN_SET_TEB    1        // rsi: this thread's TEB (GS base, and FS base)
 #define PXWIN_EXIT       3        // rsi: exit code (logged), then the process ends
+// Stage 67: a library loaded while the program runs (LoadLibrary). MAP lays it
+// out and maps it (relocated, code runnable and read-only, everything else
+// writable for now, imports not bound); ntdll binds the imports, then SEAL
+// takes the write bit off the pages whose sections are read-only.
+#define PXWIN_MAP        4        // rsi: name or full path (UTF-8), rdx: pxwin_mod_t out; 0 or -error
+#define PXWIN_SEAL       5        // rsi: its base
 
 #define PXWIN_MAGIC      0x4E495758u   // "XWIN"
-#define PXWIN_MAX_MOD    16
+#define PXWIN_MAX_MOD    48       // at start (stage 67: 16 -> 48, the boot block is two pages)
 
 // The modules the kernel mapped and bound (imports already filled in)
 typedef struct {
@@ -18,8 +24,8 @@ typedef struct {
     uint64_t entry;              // its entry point (address), 0 if none
     uint64_t tls_dir;            // its IMAGE_TLS_DIRECTORY64 (address), 0 if none
     uint32_t is_exe;             // 1 for the program itself
-    uint32_t pad;
-    char name[32];               // file name as the importers spell it (e.g. KERNEL32.DLL)
+    uint32_t pad;                // stage 67: 1 when it came from the program's folder
+    char name[48];               // file name as the importers spell it (e.g. KERNEL32.DLL)
 } pxwin_mod_t;
 
 typedef struct {
@@ -28,9 +34,9 @@ typedef struct {
     uint64_t peb, teb;           // the process and first thread blocks
     uint64_t stack_base, stack_limit;   // the first thread's stack (top, bottom)
     uint64_t missing;            // imports nobody exports, bound to stubs (count)
-    pxwin_mod_t mod[PXWIN_MAX_MOD];
     char cmdline[512];           // the command line (UTF-8)
-    char exe_path[256];          // the program's full path on the disk
+    char exe_path[256];          // the program's full path on the disk (in the first page)
+    pxwin_mod_t mod[PXWIN_MAX_MOD];
 } pxwin_boot_t;
 
 // Fixed places below 4 GB (programs and libraries are mapped by the kernel

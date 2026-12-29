@@ -156,6 +156,34 @@ EXPORT BOOL RtlFreeHeap(void* heap, uint32_t flags, void* p) { (void)heap; (void
 EXPORT size_t RtlSizeHeap(void* heap, uint32_t flags, const void* p) { (void)heap; (void)flags; return PxHeapSize(p); }
 
 // --- Modules ------------------------------------------------------------------------
+// The kernel's list at start (the boot block), then libraries loaded while the
+// program runs (stage 67: LoadLibrary). Readers see a prefix of mods[] that
+// never changes under them; loading holds ldr (a lock the same thread may
+// take again: a DllMain may load another library).
+
+#define MAX_MODS 128
+#define TLS_MAX  128
+static pxwin_mod_t mods[MAX_MODS];
+static int tls_of[MAX_MODS];             // its TLS index, -1: none
+static uint8_t no_thread_calls[MAX_MODS];
+static volatile uint32_t nmods;
+static uint32_t tls_next;
+
+static spin_t ldr_spin;
+static volatile uint64_t ldr_owner;      // the TEB holding it
+static int ldr_depth;
+static void ldr_lock(void) {
+    uint64_t me = (uint64_t)pxw_teb();
+    if (__atomic_load_n(&ldr_owner, __ATOMIC_ACQUIRE) == me) { ldr_depth++; return; }
+    lock(&ldr_spin);
+    __atomic_store_n(&ldr_owner, me, __ATOMIC_RELEASE);
+    ldr_depth = 1;
+}
+static void ldr_unlock(void) {
+    if (--ldr_depth) return;
+    __atomic_store_n(&ldr_owner, 0, __ATOMIC_RELEASE);
+    unlock(&ldr_spin);
+}
 
 static int same_dll(const char* a, const char* b) {
     int i = 0;
@@ -166,11 +194,23 @@ static int same_dll(const char* a, const char* b) {
 }
 
 EXPORT const pxwin_mod_t* PxModule(const char* name) {
-    const pxwin_boot_t* b = pxw_boot();
-    for (uint32_t i = 0; i < b->nmods; i++) {
-        if (!name ? b->mod[i].is_exe : same_dll(b->mod[i].name, name)) return &b->mod[i];
+    uint32_t n = __atomic_load_n(&nmods, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!name ? mods[i].is_exe : same_dll(mods[i].name, name)) return &mods[i];
     }
     return NULL;
+}
+// The module an address is in
+EXPORT const pxwin_mod_t* PxModuleOf(uint64_t a) {
+    uint32_t n = __atomic_load_n(&nmods, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n; i++)
+        if (a >= mods[i].base && a < mods[i].base + mods[i].size) return &mods[i];
+    return NULL;
+}
+// DisableThreadLibraryCalls
+EXPORT void PxNoThreadCalls(uint64_t base) {
+    uint32_t n = __atomic_load_n(&nmods, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n; i++) if (mods[i].base == base) no_thread_calls[i] = 1;
 }
 
 static uint32_t rd32(const uint8_t* p) { uint32_t v; pxw_memcpy(&v, p, 4); return v; }
@@ -189,11 +229,14 @@ EXPORT void* PxExport(uint64_t base, const char* name, uint32_t ordinal) {
     const uint8_t* aord = img + rd32(d + 36);
     uint32_t idx = 0xFFFFFFFFu;
     if (name) {
-        for (uint32_t i = 0; i < nname; i++) {
-            const char* s = (const char*)img + rd32(aname + i * 4);
+        uint32_t lo = 0, hi = nname;                     // names are sorted
+        while (lo < hi) {
+            uint32_t mid = (lo + hi) / 2;
+            const uint8_t* s = img + rd32(aname + mid * 4);
             int k = 0;
-            while (s[k] && s[k] == name[k]) k++;
-            if (s[k] == name[k]) { idx = rd16(aord + i * 2); break; }
+            while (s[k] && s[k] == (uint8_t)name[k]) k++;
+            if (s[k] == (uint8_t)name[k]) { idx = rd16(aord + mid * 2); break; }
+            if (s[k] < (uint8_t)name[k]) lo = mid + 1; else hi = mid;
         }
     } else if (ordinal >= obase) idx = ordinal - obase;
     if (idx >= nfun) return NULL;
@@ -201,9 +244,9 @@ EXPORT void* PxExport(uint64_t base, const char* name, uint32_t ordinal) {
     if (!f) return NULL;
     if (f >= rva && f < rva + sz) {                  // forwarder "DLL.Name"
         const char* fw = (const char*)img + f;
-        char dll[32];
+        char dll[48];
         int i = 0;
-        while (fw[i] && fw[i] != '.' && i < 31) { dll[i] = fw[i]; i++; }
+        while (fw[i] && fw[i] != '.' && i < 47) { dll[i] = fw[i]; i++; }
         dll[i] = 0;
         const pxwin_mod_t* m = PxModule(dll);
         return m && fw[i] == '.' ? PxExport(m->base, fw + i + 1, 0) : NULL;
@@ -213,7 +256,8 @@ EXPORT void* PxExport(uint64_t base, const char* name, uint32_t ordinal) {
 
 // --- TLS --------------------------------------------------------------------------
 // Each module with a TLS directory gets an index; every thread gets a copy of
-// its template, reached through TEB->ThreadLocalStoragePointer[index]
+// its template, reached through TEB->ThreadLocalStoragePointer[index]. A
+// library loaded later gets the next index, and a block in every live thread.
 
 typedef struct {
     uint64_t start, end, index_at, callbacks;
@@ -222,38 +266,70 @@ typedef struct {
 
 typedef void (*tls_cb_t)(void* base, DWORD reason, void* reserved);
 
+static spin_t thr_lock;
+static uint8_t* threads[1024];           // TEBs of the live threads
+
+static void* tls_block(const tls_dir_t* t) {
+    size_t data = t->end > t->start ? (size_t)(t->end - t->start) : 0;
+    uint8_t* blk = (uint8_t*)PxHeapAlloc(data + t->zero_fill + 16, 1);
+    if (blk && data) pxw_memcpy(blk, (const void*)t->start, data);
+    return blk;
+}
+
 static void tls_blocks(uint8_t* teb) {
-    const pxwin_boot_t* b = pxw_boot();
-    void** slots = (void**)PxHeapAlloc(sizeof(void*) * PXWIN_MAX_MOD, 1);
+    void** slots = (void**)PxHeapAlloc(sizeof(void*) * TLS_MAX, 1);
     if (!slots) return;
-    uint32_t idx = 0;
-    for (uint32_t i = 0; i < b->nmods; i++) {
-        if (!b->mod[i].tls_dir) continue;
-        const tls_dir_t* t = (const tls_dir_t*)b->mod[i].tls_dir;
-        size_t data = t->end > t->start ? (size_t)(t->end - t->start) : 0;
-        uint8_t* blk = (uint8_t*)PxHeapAlloc(data + t->zero_fill + 16, 1);
-        if (blk) {
-            if (data) pxw_memcpy(blk, (const void*)t->start, data);
-            slots[idx] = blk;
-        }
-        if (t->index_at) *(uint32_t*)t->index_at = idx;
-        idx++;
-    }
+    uint32_t n = __atomic_load_n(&nmods, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n; i++)
+        if (tls_of[i] >= 0) slots[tls_of[i]] = tls_block((const tls_dir_t*)mods[i].tls_dir);
     *(void***)(teb + TEB_TLS_PTR) = slots;
 }
 
-static void tls_callbacks(DWORD reason, int exe_only) {
-    const pxwin_boot_t* b = pxw_boot();
-    for (uint32_t i = 0; i < b->nmods; i++) {
-        if (!b->mod[i].tls_dir || (exe_only && !b->mod[i].is_exe)) continue;
-        const tls_dir_t* t = (const tls_dir_t*)b->mod[i].tls_dir;
-        if (!t->callbacks) continue;
-        for (const uint64_t* cb = (const uint64_t*)t->callbacks; *cb; cb++)
-            ((tls_cb_t)*cb)((void*)b->mod[i].base, reason, NULL);
+static void thread_add(uint8_t* teb) {
+    lock(&thr_lock);
+    for (int i = 0; i < 1024; i++) if (!threads[i]) { threads[i] = teb; break; }
+    unlock(&thr_lock);
+}
+static void thread_del(uint8_t* teb) {
+    lock(&thr_lock);
+    for (int i = 0; i < 1024; i++) if (threads[i] == teb) { threads[i] = NULL; break; }
+    unlock(&thr_lock);
+}
+
+// Module i's index (it has a TLS directory); blocks in every live thread when late
+static void tls_assign(uint32_t i, int late) {
+    tls_of[i] = -1;
+    if (!mods[i].tls_dir || tls_next >= TLS_MAX) return;
+    const tls_dir_t* t = (const tls_dir_t*)mods[i].tls_dir;
+    int idx = (int)tls_next++;
+    if (t->index_at) *(uint32_t*)t->index_at = (uint32_t)idx;
+    tls_of[i] = idx;
+    if (!late) return;
+    lock(&thr_lock);
+    for (int k = 0; k < 1024; k++) {
+        if (!threads[k]) continue;
+        void** slots = *(void***)(threads[k] + TEB_TLS_PTR);
+        if (slots) slots[idx] = tls_block(t);
     }
+    unlock(&thr_lock);
+}
+
+static void tls_callbacks_of(uint32_t i, DWORD reason) {
+    if (!mods[i].tls_dir) return;
+    const tls_dir_t* t = (const tls_dir_t*)mods[i].tls_dir;
+    if (!t->callbacks) return;
+    for (const uint64_t* cb = (const uint64_t*)t->callbacks; *cb; cb++)
+        ((tls_cb_t)*cb)((void*)mods[i].base, reason, NULL);
 }
 
 typedef BOOL (*dllmain_t)(void* inst, DWORD reason, void* reserved);
+
+// A library's start: TLS callbacks, then its entry point
+static BOOL mod_start(uint32_t i) {
+    tls_callbacks_of(i, 1);
+    if (mods[i].is_exe || !mods[i].entry || same_dll(mods[i].name, "NTDLL")) return TRUE;
+    return ((dllmain_t)mods[i].entry)((void*)mods[i].base, 1, NULL);      // DLL_PROCESS_ATTACH
+}
 
 // A new thread (kernel32 CreateThread): its TEB, then TLS (returns the TEB)
 EXPORT uint8_t* PxThreadSetup(void) {
@@ -266,18 +342,161 @@ EXPORT uint8_t* PxThreadSetup(void) {
     pxw_memcpy(teb + TEB_PEB, parent + TEB_PEB, 8);
     pxw_memcpy(teb + TEB_PID, parent + TEB_PID, 8);
     if (q2(SYS_WIN, PXWIN_SET_TEB, (int64_t)teb) < 0) return NULL;
+    ldr_lock();                                      // no library half-loaded under it
     tls_blocks(teb);
-    const pxwin_boot_t* b = pxw_boot();
-    for (uint32_t i = 0; i < b->nmods; i++)
-        if (!b->mod[i].is_exe && b->mod[i].entry && !same_dll(b->mod[i].name, "NTDLL"))
-            ((dllmain_t)b->mod[i].entry)((void*)b->mod[i].base, 2, NULL);   // DLL_THREAD_ATTACH
-    tls_callbacks(2, 0);
+    thread_add(teb);
+    uint32_t n = nmods;
+    ldr_unlock();
+    for (uint32_t i = 0; i < n; i++) {
+        tls_callbacks_of(i, 2);                      // DLL_THREAD_ATTACH
+        if (!mods[i].is_exe && mods[i].entry && !no_thread_calls[i] && !same_dll(mods[i].name, "NTDLL"))
+            ((dllmain_t)mods[i].entry)((void*)mods[i].base, 2, NULL);
+    }
     return teb;
 }
 
 EXPORT void PxThreadGone(uint8_t* teb) {
-    tls_callbacks(3, 0);                      // DLL_THREAD_DETACH
-    (void)teb;
+    uint32_t n = __atomic_load_n(&nmods, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n; i++) {
+        tls_callbacks_of(i, 3);                      // DLL_THREAD_DETACH
+        if (!mods[i].is_exe && mods[i].entry && !no_thread_calls[i] && !same_dll(mods[i].name, "NTDLL"))
+            ((dllmain_t)mods[i].entry)((void*)mods[i].base, 3, NULL);
+    }
+    thread_del(teb ? teb : pxw_teb());
+}
+
+// --- Loading a library while the program runs (LoadLibrary) -------------------------
+// The kernel finds the file (Proxima's own in /EFI/WIN first, then the program's
+// folder), checks its signature, lays it out and maps it (PXWIN_MAP); here its
+// imports are bound (loading what they need first), the read-only pages are
+// sealed (PXWIN_SEAL), and it is started.
+
+static int by_name(const char* d) {
+    static const char* pre[] = { "api-ms-win-", "ext-ms-", "ucrtbase", "vcruntime", "msvcr", "kernelbase" };
+    for (int i = 0; i < 6; i++) {
+        const char* p = pre[i];
+        int k = 0;
+        while (p[k] && pxw_up(d[k]) == pxw_up(p[k])) k++;
+        if (!p[k]) return 1;
+    }
+    return 0;
+}
+
+static void* any_export(const char* dll, const char* fn) {
+    int crt = 0;                                                   // C runtime names: msvcrt first
+    static const char* cp[] = { "api-ms-win-crt-", "ucrtbase", "vcruntime", "msvcr" };
+    for (int i = 0; i < 4 && !crt; i++) {
+        const char* p = cp[i];
+        int k = 0;
+        while (p[k] && pxw_up(dll[k]) == pxw_up(p[k])) k++;
+        crt = !p[k];
+    }
+    const char* order[3] = { crt ? "MSVCRT" : "KERNEL32", crt ? "KERNEL32" : "MSVCRT", "NTDLL" };
+    for (int i = 0; i < 3; i++) {
+        const pxwin_mod_t* m = PxModule(order[i]);
+        void* a = m ? PxExport(m->base, fn, 0) : NULL;
+        if (a) return a;
+    }
+    return NULL;
+}
+
+// Stubs for imports nobody exports (as the kernel makes them at start)
+static uint8_t* stub_page;
+static uint32_t stub_used;
+static void* late_stub(const char* dll, const char* fn, uint32_t ord) {
+    if (!stub_page || stub_used + 24 > 4096) {
+        stub_page = (uint8_t*)vmap(4096);
+        stub_used = 0;
+        if (!stub_page) return NULL;
+    }
+    char* nm = (char*)PxHeapAlloc(pxw_strlen(dll) + (fn ? pxw_strlen(fn) : 12) + 4, 0);
+    if (!nm) return NULL;
+    size_t k = 0;
+    for (const char* q = dll; *q; q++) nm[k++] = *q;
+    nm[k++] = '!';
+    if (fn) for (const char* q = fn; *q; q++) nm[k++] = *q;
+    else { nm[k++] = '#'; char t[12]; int j = 0; do { t[j++] = (char)('0' + ord % 10); ord /= 10; } while (ord); while (j) nm[k++] = t[--j]; }
+    nm[k] = 0;
+    uint8_t* t = stub_page + stub_used;
+    uint64_t a = (uint64_t)nm, f = (uint64_t)&PxMissingImport;
+    t[0] = 0x48; t[1] = 0xB8; pxw_memcpy(t + 2, &a, 8);
+    t[10] = 0xFF; t[11] = 0x25; pxw_memset(t + 12, 0, 4);
+    pxw_memcpy(t + 16, &f, 8);
+    stub_used += 24;
+    return t;
+}
+static void stubs_seal(void) {
+    if (stub_page && stub_used) {
+        q3(PX_VM_PROTECT, (int64_t)stub_page, 4096, PXV_EXEC);
+        stub_page = NULL;                            // the next ones on a new page
+    }
+}
+
+static uint64_t load(const char* name, int depth);
+
+static int bind(uint32_t mi, int depth) {
+    uint8_t* img = (uint8_t*)mods[mi].base;
+    uint32_t nt = rd32(img + 0x3C);
+    uint32_t rva = rd32(img + nt + 24 + 120);
+    if (!rva) return 1;
+    for (uint8_t* d = img + rva; ; d += 20) {
+        uint32_t oft = rd32(d), nm = rd32(d + 12), ft = rd32(d + 16);
+        if (!nm && !ft) break;
+        const char* dll = (const char*)img + nm;
+        const pxwin_mod_t* from = PxModule(dll);
+        if (!from && !by_name(dll)) {
+            if (load(dll, depth + 1)) from = PxModule(dll);
+        }
+        uint64_t* lt = (uint64_t*)(img + (oft ? oft : ft));
+        uint64_t* iat = (uint64_t*)(img + ft);
+        for (uint32_t i = 0; lt[i]; i++) {
+            uint64_t e = lt[i];
+            const char* fn = NULL;
+            uint32_t ord = 0;
+            if (e >> 63) ord = (uint32_t)(e & 0xFFFF);
+            else fn = (const char*)img + (uint32_t)e + 2;
+            void* a = from ? PxExport(from->base, fn, ord) : NULL;
+            if (!a && fn) a = any_export(dll, fn);
+            if (!a) a = late_stub(dll, fn, ord);
+            if (!a) return 0;
+            iat[i] = (uint64_t)a;
+        }
+    }
+    stubs_seal();
+    return 1;
+}
+
+static uint64_t load(const char* name, int depth) {
+    const char* file = name;
+    for (const char* q = name; *q; q++) if (*q == '/') file = q + 1;
+    const pxwin_mod_t* have = PxModule(file);
+    if (have) return have->base;
+    if (depth > 16 || nmods >= MAX_MODS) return 0;
+    pxwin_mod_t info;
+    pxw_memset(&info, 0, sizeof info);
+    if (q3(SYS_WIN, PXWIN_MAP, (int64_t)name, (int64_t)&info) < 0) return 0;
+    uint32_t i = nmods;
+    pxw_memcpy(&mods[i], &info, sizeof info);
+    tls_of[i] = -1;
+    __atomic_store_n(&nmods, i + 1, __ATOMIC_RELEASE);
+    if (!bind(i, depth)) return 0;
+    q2(SYS_WIN, PXWIN_SEAL, (int64_t)info.base);
+    tls_assign(i, 1);
+    if (!mod_start(i)) {
+        PxSay("\n[ntdll] a library failed to start: ");
+        PxSay(info.name);
+        PxSay("\n");
+        return 0;
+    }
+    return info.base;
+}
+
+// LoadLibrary: a bare file name, or a full Proxima path (kernel32 turns C:\ paths into those)
+EXPORT void* PxLoad(const char* name) {
+    ldr_lock();
+    uint64_t b = load(name, 0);
+    ldr_unlock();
+    return (void*)b;
 }
 
 // --- Process start -------------------------------------------------------------------
@@ -314,21 +533,24 @@ EXPORT __attribute__((noreturn)) void PxStart(const pxwin_boot_t* b) {
     uint64_t hh = (uint64_t)&heap_handle;
     pxw_memcpy(peb + PEB_HEAP, &hh, 8);
     process_params(b, peb);
+    uint32_t n = b->nmods < MAX_MODS ? b->nmods : MAX_MODS;
+    for (uint32_t i = 0; i < n; i++) { pxw_memcpy(&mods[i], &b->mod[i], sizeof mods[i]); tls_assign(i, 0); }
+    __atomic_store_n(&nmods, n, __ATOMIC_RELEASE);
     tls_blocks(teb);
-    // Libraries in order (ntdll is this one), then the program
-    for (uint32_t i = 0; i < b->nmods; i++) {
-        const pxwin_mod_t* m = &b->mod[i];
-        if (m->is_exe || !m->entry || same_dll(m->name, "NTDLL")) continue;
-        if (!((dllmain_t)m->entry)((void*)m->base, 1, NULL)) {      // DLL_PROCESS_ATTACH
+    thread_add(teb);
+    // Libraries in order (each after what it imports; ntdll is this one), then the program
+    for (uint32_t i = 0; i < n; i++) {
+        if (mods[i].is_exe) continue;
+        if (!mod_start(i)) {
             PxSay("\n[ntdll] a library failed to start: ");
-            PxSay(m->name);
+            PxSay(mods[i].name);
             PxSay("\n");
             PxExit(0xC0000142);            // STATUS_DLL_INIT_FAILED
         }
     }
-    tls_callbacks(1, 1);                   // the program's own (DLL_PROCESS_ATTACH)
     const pxwin_mod_t* exe = PxModule(NULL);
     if (!exe || !exe->entry) PxExit(0xC000007B);
+    for (uint32_t i = 0; i < n; i++) if (mods[i].is_exe) tls_callbacks_of(i, 1);   // the program's own
     int code = ((exe_entry_t)exe->entry)(peb);
     PxExit((uint32_t)code);
 }

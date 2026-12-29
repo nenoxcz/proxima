@@ -45,6 +45,7 @@ double nearbyint(double); long lround(double); long long llround(double);
 double fabs(double); double fmod(double, double); double remainder(double, double); double remquo(double, double, int*);
 double copysign(double, double); double nextafter(double, double); double fmax(double, double); double fmin(double, double);
 double erf(double); double erfc(double); double tgamma(double); double lgamma(double); double lgamma_r(double, int*);
+float lgammaf(float); float tgammaf(float);
 float sqrtf(float); float fabsf(float);
 float acosf(float); float asinf(float); float atanf(float); float atan2f(float, float);
 float cosf(float); float sinf(float); float tanf(float); float coshf(float); float sinhf(float); float tanhf(float);
@@ -52,6 +53,8 @@ float expf(float); float exp2f(float); float expm1f(float); float logf(float); f
 float powf(float, float); float floorf(float); float ceilf(float); float fmodf(float, float); float frexpf(float, int*);
 float ldexpf(float, int); float scalbnf(float, int); float modff(float, float*); float truncf(float); float roundf(float);
 float copysignf(float, float); float fmaxf(float, float); float fminf(float, float); float hypotf(float, float); float cbrtf(float);
+float rintf(float); float nearbyintf(float); float erff(float); float erfcf(float); float fmaf(float, float, float); int ilogbf(float);
+float log1pf(float); long lroundf(float); float nextafterf(float, float);
 long lrint(double); double fdim(double, double); double fma(double, double, double);
 double j0(double); double j1(double); double jn(int, double); double y0(double); double y1(double); double yn(int, double);
 long double frexpl(long double, int*); long double scalbnl(long double, int); long double fmodl(long double, long double);

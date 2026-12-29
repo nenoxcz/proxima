@@ -54,7 +54,7 @@ enum {
     PX_FUTEX_WAIT = 32, PX_FUTEX_WAKE = 33, PX_NCPU = 34, PX_VM_MAP = 36, PX_VM_UNMAP = 37,
     PX_VM_PROTECT = 38, PX_SEEK = 39, PX_CLOCK = 40, PX_FSTAT = 41, PX_CONSOLE_WRITE = 42,
     PX_MKDIR = 43, PX_RMDIR = 44, PX_RENAME = 45, PX_STAT = 46, PX_READDIR = 47,
-    PX_CHDIR = 48, PX_GETCWD = 49, PX_FSYNC = 50, PX_GETRANDOM = 77,
+    PX_CHDIR = 48, PX_GETCWD = 49, PX_FSYNC = 50, PX_GETRANDOM = 77, PX_GETCPU = 7,
 };
 #define PXV_WRITE 0x1
 #define PXV_FIXED 0x2
@@ -104,6 +104,9 @@ NTAPI_ uint8_t* PxThreadSetup(void);               // a new thread: TEB, TLS blo
 NTAPI_ void  PxThreadGone(uint8_t* teb);
 NTAPI_ const pxwin_mod_t* PxModule(const char* name);   // by file name (case does not matter), NULL: the exe
 NTAPI_ void* PxExport(uint64_t base, const char* name, uint32_t ordinal);
+NTAPI_ const pxwin_mod_t* PxModuleOf(uint64_t addr);    // stage 67: the module an address is in
+NTAPI_ void* PxLoad(const char* name);             // LoadLibrary: bare name or full Proxima path; NULL if not
+NTAPI_ void  PxNoThreadCalls(uint64_t base);       // DisableThreadLibraryCalls
 
 // Small helpers, here so that every library has its own copy
 static inline size_t pxw_strlen(const char* s) { size_t n = 0; while (s[n]) n++; return n; }

@@ -282,9 +282,17 @@ $(BUILD)/sb/OVMF_VARS_SB.fd: $(SB_KEY)
 # (kernel/sched/pe.c) maps them under every .exe it starts.
 WIN_SRC := win/build.sh win/pxw.h abi/pxwin.h win/ntdll.c win/kernel32.c win/msvcrt.c \
            $(wildcard win/crt/include/*.h) $(wildcard win/crt/musl/*.c) $(wildcard win/crt/musl/math/*.c) $(wildcard win/crt/musl/math/*.h)
-WIN_DLLS := $(BUILD)/win/NTDLL.DLL
-$(WIN_DLLS): $(WIN_SRC)
+# (MSVCP140.DLL needs clang 20 and the mingw-w64 C headers; without them the image has no C++ library)
+HAVE_MSSTL := $(shell command -v clang++-20 >/dev/null 2>&1 && test -f /usr/x86_64-w64-mingw32/include/wchar.h && echo 1)
+WIN_DLLS := $(BUILD)/win/NTDLL.DLL $(if $(HAVE_MSSTL),$(BUILD)/win/MSVCP140.DLL)
+$(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c
 	sh win/build.sh $(BUILD)/win
+# Stage 67: MSVCP140.DLL from Microsoft's STL (third_party/msstl, Apache-2.0 WITH
+# LLVM-exception), for programs built with Visual C++
+MSSTL_SRC := win/stl/build.sh win/stl/dllcrt.c win/stl/px_excptptr.cpp $(wildcard win/stl/include/*.h) \
+             $(wildcard third_party/msstl/src/*) $(wildcard third_party/msstl/inc/*)
+$(BUILD)/win/MSVCP140.DLL: $(BUILD)/win/NTDLL.DLL $(MSSTL_SRC)
+	sh win/stl/build.sh $(BUILD)/win
 
 proxima.img: bootloader.efi $(SB_BOOT) $(LIMINE_TOOL) kernel.elf $(USER_PROGS) $(LIBC_PROGS) $(LIBCXX_PROGS) $(VK_PROGS) $(WIN_DLLS) limine/BOOTX64.EFI limine.cfg limine.conf tools/make_esp.py tools/apps.txt $(PXSIGN) $(SIGN_KEY)
 	$(PYTHON) tools/make_esp.py

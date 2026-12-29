@@ -63,9 +63,9 @@ typedef struct {
     uint32_t entry;        // AddressOfEntryPoint (rva)
     uint32_t nt;           // offset of the NT headers in img
     uint16_t nsec;
-    uint8_t is_exe, has_reloc;
+    uint8_t is_exe, has_reloc, local;
     uint8_t* prot;         // per page: 1 read, 2 write, 4 exec
-    char name[32];
+    char name[48];
 } pemod_t;
 
 typedef struct {
@@ -75,6 +75,12 @@ typedef struct {
     char* names;           // "DLL!name" strings for them
     uint32_t nthunk, names_len;
     uint64_t missing_fn;   // ntdll's PxMissingImport
+    // Stage 67: libraries found beside the program or in /EFI/WIN
+    appid_t* app;          // the program's identity (NULL: unsigned)
+    uint64_t* pml4;        // set when loading into a running program (PXWIN_MAP)
+    char exe_dir[FS_PATH_MAX];
+    char miss[64][48];     // names looked for and not found
+    int nmiss;
 } pectx_t;
 
 PX_LATE4 static uint16_t rd16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -218,9 +224,9 @@ PX_LATE4 static uint64_t pe_export(pectx_t* c, pemod_t* m, const char* name, uin
 
 // A forwarder "DLL.Name" (or "DLL.#12")
 PX_LATE4 static uint64_t pe_forward(pectx_t* c, const char* fw, int depth) {
-    char dll[32];
+    char dll[48];
     int i = 0;
-    while (fw[i] && fw[i] != '.' && i < 31) { dll[i] = fw[i]; i++; }
+    while (fw[i] && fw[i] != '.' && i < 47) { dll[i] = fw[i]; i++; }
     dll[i] = 0;
     if (fw[i] != '.' || depth > 4) return 0;
     const char* nm = fw + i + 1;
@@ -371,7 +377,7 @@ PX_LATE4 static int pe_load_dll(pectx_t* c, const char* path, const char* name) 
     kfree(f);
     if (m->base < PXWIN_DLL_LOW || m->base > 0x100000000ULL || m->base + m->size > 0x100000000ULL) { pe_say(PX_STRL4("library base out of range: "), path); return 0; }
     int i = 0;
-    for (; name[i] && i < 31; i++) m->name[i] = name[i];
+    for (; name[i] && i < 47; i++) m->name[i] = name[i];
     m->name[i] = 0;
     c->n++;
     return 1;
@@ -403,7 +409,7 @@ PX_LATE4 static int pe_map(uint64_t* pml4, const pemod_t* m) {
 }
 
 // Kernel copy of fresh zeroed pages mapped at va in the program (n pages)
-_Static_assert(sizeof(pxwin_boot_t) <= 4096, "the boot block is one page");
+_Static_assert(sizeof(pxwin_boot_t) <= 8192, "the boot block is two pages");
 // n pages at va; their kernel address when they came out contiguous (n = 1 always does)
 PX_LATE4 static uint8_t* pe_pages(uint64_t* pml4, uint64_t va, int n, uint64_t flags) {
     uint8_t* first = NULL;
@@ -428,6 +434,320 @@ PX_LATE4 static uint8_t* pe_user_page(uint64_t* pml4, uint64_t va) {
     uint64_t e = t[(va >> 12) & 0x1FF];
     if (!(e & PTE_PRESENT)) return NULL;
     return (uint8_t*)((e & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
+}
+
+// --- Stage 67: libraries beside the program, and loaded while it runs --------------
+//
+// A name the program imports that is not loaded yet is looked for as a file:
+// first among Proxima's own signed libraries (/EFI/WIN, e.g. MSVCP140.DLL),
+// then in the program's folder. A library from the program's folder must be
+// signed by the same app as the program when the program is signed (else
+// anyone could put code beside a signed app); an unsigned program's
+// libraries are as unsigned as it is. The C runtime's many names
+// (api-ms-win-*, ucrtbase, vcruntime*, msvcr*) are never files: Proxima's
+// three answer them by name, as before.
+
+// The PTE of a user page (in the given tables), or NULL
+PX_LATE4 static uint64_t* pe_user_pte(uint64_t* pml4, uint64_t va) {
+    uint64_t* t = pml4;
+    for (int lvl = 3; lvl > 0; lvl--) {
+        uint64_t e = t[(va >> (12 + 9 * lvl)) & 0x1FF];
+        if (!(e & PTE_PRESENT) || (e & PTE_HUGE)) return NULL;
+        t = (uint64_t*)((e & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET);
+    }
+    uint64_t* e = &t[(va >> 12) & 0x1FF];
+    return (*e & PTE_PRESENT) ? e : NULL;
+}
+
+// Copy to or from the program through the direct map (no SMAP window):
+// every page must be a present user page, and writable for a write
+PX_LATE4 static int pe_ucopy(uint64_t* pml4, uint64_t va, void* kbuf, uint32_t n, int write) {
+    uint8_t* k = (uint8_t*)kbuf;
+    while (n) {
+        if (va >= 0x00007FFFFFFFF000ULL) return 0;
+        uint64_t* e = pe_user_pte(pml4, va);
+        if (!e || !(*e & PTE_USER) || (write && !(*e & PTE_WRITE))) return 0;
+        uint8_t* p = (uint8_t*)((*e & 0x000FFFFFFFFFF000ULL) + HHDM_OFFSET) + (va & 0xFFF);
+        uint32_t chunk = 4096 - (uint32_t)(va & 0xFFF);
+        if (chunk > n) chunk = n;
+        if (write) memcpy(p, k, chunk); else memcpy(k, p, chunk);
+        va += chunk; k += chunk; n -= chunk;
+    }
+    return 1;
+}
+
+PX_LATE4 static int pe_same32(const uint8_t* a, const uint8_t* b) {
+    uint8_t d = 0;
+    for (int i = 0; i < 32; i++) d |= (uint8_t)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+// Never a file: answered by name from Proxima's three
+PX_LATE4 static int pe_by_name(const char* dll) {
+    return pe_starts(dll, PX_STRL4("api-ms-win-")) || pe_starts(dll, PX_STRL4("ext-ms-")) ||
+           pe_starts(dll, PX_STRL4("ucrtbase")) || pe_starts(dll, PX_STRL4("vcruntime")) ||
+           pe_starts(dll, PX_STRL4("msvcr")) || pe_starts(dll, PX_STRL4("kernelbase"));
+}
+
+PX_LATE4 static int pe_exists(const char* path) {
+    uint32_t cl = 0, sz = 0;
+    uint8_t at = 0, gen = 0;
+    return fat32_stat_gen(path, &cl, &sz, &at, &gen) && !(at & 0x10);
+}
+
+// dir + "/" + name into out (FS_PATH_MAX); upper: the name in capitals
+PX_LATE4 static int pe_join(const char* dir, const char* name, char* out, int upper) {
+    int n = 0;
+    for (; dir[n]; n++) { if (n >= FS_PATH_MAX - 2) return 0; out[n] = dir[n]; }
+    if (!n || out[n - 1] != '/') out[n++] = '/';
+    for (int i = 0; name[i]; i++) {
+        if (n >= FS_PATH_MAX - 1) return 0;
+        out[n++] = upper ? pe_up(name[i]) : name[i];
+    }
+    out[n] = 0;
+    return 1;
+}
+
+// [base, base+size) overlaps a module already placed, or (in a running
+// program) a page already mapped
+PX_LATE4 static int pe_clash(pectx_t* c, uint64_t base, uint32_t size) {
+    for (int k = 0; k < c->n; k++)
+        if (base < c->m[k].base + c->m[k].size && c->m[k].base < base + size) return 1;
+    if (c->pml4)
+        for (uint64_t va = base; va < base + size; va += 4096)
+            if (pe_user_pte(c->pml4, va)) return 1;
+    return 0;
+}
+
+// Reads, checks and lays out one library and finds it a place; it is added
+// to c->m (name as the importer spelled it). local: from the program's
+// folder (or a path the program gave). 0 on any failure (said on serial).
+PX_LATE4 static int pe_add(pectx_t* c, const char* path, const char* name, int local) {
+    if (c->n >= PXWIN_MAX_MOD) { pe_say(PX_STRL4("too many libraries; not loaded: "), path); return 0; }
+    uint32_t fsize = 0;
+    uint8_t* f = pe_read(path, &fsize);
+    if (!f) { pe_say(PX_STRL4("library not found: "), path); return 0; }
+    appid_t* a = NULL;
+    int v = elf_verify_buf(f, fsize, &a);
+    int ok = local ? v == 0 && (!c->app || (a && pe_same32(a->idh, c->app->idh)))
+                   : v == 0 && a;
+    kfree(a);
+    if (!ok) {
+        kfree(f);
+        pe_say(local ? PX_STRL4("library not signed by the program's signer: ")
+                     : PX_STRL4("library not signed by a trusted key: "), path);
+        return 0;
+    }
+    pemod_t* m = &c->m[c->n];
+    memset(m, 0, sizeof *m);
+    if (!pe_layout(m, f, fsize)) { kfree(f); pe_say(PX_STRL4("not a 64-bit Windows library: "), path); return 0; }
+    kfree(f);
+    uint64_t linked = m->base;
+    if (!local) {
+        // Proxima's own: linked at their place above 3 GB
+        if (m->base < PXWIN_DLL_LOW || m->base + m->size > 0x100000000ULL || pe_clash(c, m->base, m->size)) {
+            pe_say(PX_STRL4("library base out of range: "), path);
+            kfree(m->img); kfree(m->prot); return 0;
+        }
+    } else if (m->has_reloc) {
+        // a random 64 KB step in 1-2.75 GB where nothing is
+        uint64_t room = (0xB0000000ULL - 0x40000000ULL - m->size) / 0x10000ULL;
+        uint64_t at = 0;
+        for (int t = 0; t < 64 && !at; t++) {
+            uint64_t b = 0x40000000ULL + (random_u64() % room) * 0x10000ULL;
+            if (!pe_clash(c, b, m->size)) at = b;
+        }
+        for (uint64_t b = 0x40000000ULL; !at && b + m->size <= 0xB0000000ULL; b += 0x10000ULL)
+            if (!pe_clash(c, b, m->size)) at = b;
+        if (!at) { pe_say(PX_STRL4("no room for library: "), path); kfree(m->img); kfree(m->prot); return 0; }
+        m->base = at;
+        if (!pe_relocate(m, linked)) { pe_say(PX_STRL4("bad relocations in "), path); kfree(m->img); kfree(m->prot); return 0; }
+    } else if (m->base < 0x10000 || m->base + m->size > 0xB0000000ULL || (m->base + m->size > 0x10000000ULL && m->base < 0x40000000ULL) ||
+               pe_clash(c, m->base, m->size)) {
+        pe_say(PX_STRL4("can't be placed (fixed base, no relocations): "), path);
+        kfree(m->img); kfree(m->prot); return 0;
+    }
+    int i = 0;
+    for (; name[i] && i < 47; i++) m->name[i] = name[i];
+    m->name[i] = 0;
+    m->local = (uint8_t)local;
+    c->n++;
+    return 1;
+}
+
+// An imported name: loaded already (1), found and added (1), not a file (0),
+// or found and refused (-1: the program does not start)
+PX_LATE4 static int pe_find_add(pectx_t* c, const char* dll) {
+    for (int k = 0; k < c->n; k++) if (dll_same(c->m[k].name, dll)) return 1;
+    if (pe_by_name(dll)) return 0;
+    for (int i = 0; i < c->nmiss; i++) if (dll_same(c->miss[i], dll)) return 0;
+    int n = 0;
+    for (; dll[n]; n++) if (dll[n] == '/' || dll[n] == '\\' || dll[n] == ':') return 0;
+    if (!n || n > 47 || dll[0] == '.') return 0;
+    char path[FS_PATH_MAX];
+    if (pe_join(PX_STRL4("/EFI/WIN"), dll, path, 1) && pe_exists(path)) return pe_add(c, path, dll, 0) ? 1 : -1;
+    if (c->exe_dir[0] && pe_join(c->exe_dir, dll, path, 0) && pe_exists(path)) return pe_add(c, path, dll, 1) ? 1 : -1;
+    if (c->nmiss < 64) {
+        for (int i = 0; i <= n; i++) c->miss[c->nmiss][i] = dll[i];
+        c->nmiss++;
+    }
+    return 0;
+}
+
+// Every library the program needs, and the ones those need (c->n grows)
+PX_LATE4 static int pe_closure(pectx_t* c) {
+    for (int k = 0; k < c->n; k++) {
+        uint32_t sz, rva = pe_dir(&c->m[k], 1, &sz);
+        if (!rva) continue;
+        for (uint32_t at = rva; at + 20 <= c->m[k].size; at += 20) {
+            const uint8_t* d = c->m[k].img + at;
+            uint32_t nm = rd32(d + 12), ft = rd32(d + 16);
+            if (!nm && !ft) break;
+            const char* dll = pe_str(&c->m[k], nm);
+            if (!dll) return 0;
+            if (pe_find_add(c, dll) < 0) return 0;
+        }
+    }
+    return 1;
+}
+
+// Start order: a library after the ones it imports (depth first), the program last
+PX_LATE4 static void pe_order_visit(pectx_t* c, int k, uint8_t* seen, uint8_t* out, int* nout, int depth) {
+    if (seen[k] || depth > PXWIN_MAX_MOD) return;
+    seen[k] = 1;
+    uint32_t sz, rva = pe_dir(&c->m[k], 1, &sz);
+    for (uint32_t at = rva; rva && at + 20 <= c->m[k].size; at += 20) {
+        const uint8_t* d = c->m[k].img + at;
+        uint32_t nm = rd32(d + 12), ft = rd32(d + 16);
+        if (!nm && !ft) break;
+        const char* dll = pe_str(&c->m[k], nm);
+        if (!dll) break;
+        for (int j = 0; j < c->n; j++)
+            if (j != k && dll_same(c->m[j].name, dll)) { pe_order_visit(c, j, seen, out, nout, depth + 1); break; }
+    }
+    out[(*nout)++] = (uint8_t)k;
+}
+
+// The pages of a library loaded into a running program: code runnable and
+// read-only; everything else writable until ntdll has bound the imports
+// (PXWIN_SEAL then takes the write bit off what is read-only)
+PX_LATE4 static int pe_map_late(uint64_t* pml4, const pemod_t* m) {
+    for (uint32_t p = 0; p < m->size / 4096; p++) {
+        uint8_t pr = m->prot[p];
+        if (!pr) continue;
+        if ((pr & 2) && (pr & 4)) { pe_say(PX_STRL4("refused: a page would be both writable and runnable in "), m->name); return 0; }
+        void* phys = pmm_alloc_page();
+        if (!phys) return 0;
+        memcpy((void*)((uint64_t)phys + HHDM_OFFSET), m->img + (uint64_t)p * 4096, 4096);
+        vmm_map_page(pml4, m->base + (uint64_t)p * 4096, (uint64_t)phys,
+                     PTE_PRESENT | PTE_USER | ((pr & 4) ? 0 : (PTE_WRITE | pte_nx)));
+    }
+    return 1;
+}
+
+// PXWIN_MAP: rsi name or full path, rdx the pxwin_mod_t to fill
+PX_LATE4 static long pe_sys_map(process_t* g, uint64_t uname, uint64_t uout) {
+    uint64_t* pml4 = (uint64_t*)(g->cr3 + HHDM_OFFSET);
+    char name[FS_PATH_MAX];
+    int n = 0;
+    for (;; n++) {
+        if (n >= FS_PATH_MAX - 1 || !pe_ucopy(pml4, uname + (uint64_t)n, &name[n], 1, 0)) return -PX_EINVAL;
+        if (!name[n]) break;
+    }
+    if (!n) return -PX_EINVAL;
+    pxwin_mod_t out;
+    memset(&out, 0, sizeof out);
+    if (!pe_ucopy(pml4, uout, &out, sizeof out, 1)) return -PX_EINVAL;     // writable before any work
+    pectx_t* c = (pectx_t*)kmalloc(sizeof(pectx_t));
+    if (!c) return -PX_ENOMEM;
+    memset(c, 0, sizeof *c);
+    c->pml4 = pml4;
+    c->app = app_of(g);
+    // The program's folder, from the boot block
+    char exe[256];
+    if (pe_ucopy(pml4, PXWIN_BOOT_VA + offsetof(pxwin_boot_t, exe_path), exe, sizeof exe, 0)) {
+        exe[255] = 0;
+        int last = -1;
+        for (int i = 0; exe[i]; i++) if (exe[i] == '/') last = i;
+        for (int i = 0; i < last && i < FS_PATH_MAX - 1; i++) c->exe_dir[i] = exe[i];
+        if (last == 0) { c->exe_dir[0] = '/'; c->exe_dir[1] = 0; }
+    }
+    const char* file = name;
+    int bare = 1;
+    for (int i = 0; name[i]; i++) if (name[i] == '/') { bare = 0; file = name + i + 1; }
+    char path[FS_PATH_MAX];
+    int ok = 0;
+    uvm_lock(g);
+    if (bare && !pe_by_name(name) && name[0] != '.' && n <= 47) {
+        if (pe_join(PX_STRL4("/EFI/WIN"), name, path, 1) && pe_exists(path)) ok = pe_add(c, path, name, 0);
+        else if (c->exe_dir[0] && pe_join(c->exe_dir, name, path, 0) && pe_exists(path)) ok = pe_add(c, path, name, 1);
+    } else if (!bare && name[0] == '/' && *file) {
+        ok = pe_exists(name) && pe_add(c, name, file, 1);
+    }
+    if (ok) ok = pe_map_late(pml4, &c->m[0]);
+    uvm_unlock(g);
+    long rc = -PX_ENOENT;
+    if (ok) {
+        pemod_t* m = &c->m[0];
+        out.base = m->base;
+        out.size = m->size;
+        out.entry = m->entry ? m->base + m->entry : 0;
+        uint32_t tsz, trva = pe_dir(m, 9, &tsz);
+        out.tls_dir = trva && tsz >= 40 ? m->base + trva : 0;
+        memcpy(out.name, m->name, sizeof out.name);
+        out.pad = m->local;
+        rc = pe_ucopy(pml4, uout, &out, sizeof out, 1) ? 0 : -PX_EINVAL;
+        write_serial(PX_STRL4("[WIN] loaded library "));
+        write_serial(m->name);
+        write_serial(PX_STRL4(" at "));
+        write_serial_hex(m->base);
+        write_serial(PX_STRL4("\n"));
+    }
+    if (c->n) { kfree(c->m[0].img); kfree(c->m[0].prot); }
+    kfree(c);
+    return rc;
+}
+
+// PXWIN_SEAL: the write bit off the pages of read-only sections of the
+// library at base (only ever takes rights away)
+PX_LATE4 static long pe_sys_seal(process_t* g, uint64_t base) {
+    if ((base & 0xFFFF) || base < 0x40000000ULL || base >= 0x100000000ULL) return -PX_EINVAL;
+    uint64_t* pml4 = (uint64_t*)(g->cr3 + HHDM_OFFSET);
+    uint8_t* h = (uint8_t*)kmalloc(4096);
+    if (!h) return -PX_ENOMEM;
+    long rc = -PX_EINVAL;
+    if (!pe_ucopy(pml4, base, h, 4096, 0) || h[0] != 'M' || h[1] != 'Z') goto out;
+    uint32_t nt = rd32(h + 0x3C);
+    if (nt > 4096 - 0x108 || rd32(h + nt) != 0x00004550) goto out;
+    uint16_t nsec = rd16(h + nt + 6), ohsize = rd16(h + nt + 20);
+    uint32_t sh = nt + 24 + ohsize, isize = rd32(h + nt + 24 + 56);
+    if (nsec > 96 || sh + (uint32_t)nsec * 40 > 4096 || !isize || isize > PE_MAX_IMAGE || base + isize > 0x100000000ULL) goto out;
+    isize = (isize + 4095) & ~4095u;
+    uvm_lock(g);
+    for (uint32_t p = 1; p < isize / 4096; p++) {
+        uint64_t va = base + (uint64_t)p * 4096;
+        uint32_t pr = 0, any = 0;
+        for (uint16_t s = 0; s < nsec; s++) {
+            const uint8_t* e = h + sh + s * 40u;
+            uint32_t vsize = rd32(e + 8), sva = rd32(e + 12), span = vsize ? vsize : rd32(e + 16);
+            if (span && va - base >= (sva & ~4095u) && va - base <= ((sva + span - 1) & ~4095u)) {
+                any = 1;
+                pr |= rd32(e + 36);
+            }
+        }
+        uint64_t* pte = pe_user_pte(pml4, va);
+        if (!pte || !any || (pr & SCN_WRITE) || !(*pte & PTE_WRITE)) continue;
+        *pte &= ~(uint64_t)PTE_WRITE;
+    }
+    // the header page too
+    uint64_t* pte0 = pe_user_pte(pml4, base);
+    if (pte0) *pte0 &= ~(uint64_t)PTE_WRITE;
+    uvm_unlock(g);
+    smp_tlb_shootdown(g->cr3);
+    rc = 0;
+out:
+    kfree(h);
+    return rc;
 }
 
 PX_LATE4 process_t* spawn_pe_process(const char* path, const char* cwd) { return spawn_pe_args(path, cwd, NULL); }
@@ -468,7 +788,7 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
     if (!ok) { pe_say(PX_STRL4("could not start (step 4): "), full); kfree(app); pe_free(c); return NULL; }
     exe->is_exe = 1;
     int nl = 0;
-    for (; name[nl] && nl < 31; nl++) exe->name[nl] = name[nl];
+    for (; name[nl] && nl < 47; nl++) exe->name[nl] = name[nl];
     exe->name[nl] = 0;
     c->n++;
     uint64_t linked = exe->base;
@@ -480,6 +800,15 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
         pe_say(PX_STRL4("can't be placed (fixed base, no relocations): "), full);
         kfree(app); pe_free(c); return NULL;
     }
+    // Stage 67: the libraries it needs beyond Proxima's three (its folder, /EFI/WIN)
+    c->app = app;
+    {
+        int last = -1;
+        for (int i = 0; full[i]; i++) if (full[i] == '/') last = i;
+        for (int i = 0; i < last; i++) c->exe_dir[i] = full[i];
+        if (last == 0) { c->exe_dir[0] = '/'; c->exe_dir[1] = 0; }
+    }
+    if (!pe_closure(c)) { pe_say(PX_STRL4("could not start (a library was refused): "), full); kfree(app); pe_free(c); return NULL; }
     // ntdll's stub for missing imports, then every module bound (libraries too)
     c->missing_fn = pe_export(c, &c->m[0], PX_STRL4("PxMissingImport"), 0, 0);
     for (int k = 0; k < c->n; k++)
@@ -512,15 +841,18 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
     uint8_t* peb = pe_pages(pml4, PE_PEB_VA, 1, rw);
     uint8_t* teb0 = pe_pages(pml4, PE_TEB_VA, 1, rw);
     uint8_t* teb1 = pe_pages(pml4, PE_TEB_VA + 4096, 1, rw);
-    uint8_t* bootp = pe_pages(pml4, PXWIN_BOOT_VA, 1, ro);   // one page: _Static_assert below
-    if (!peb || !teb0 || !teb1 || !bootp) { pe_say(PX_STRL4("could not start (step 9): "), full); kfree(app); pe_free(c); return NULL; }
+    uint8_t* boot0 = pe_pages(pml4, PXWIN_BOOT_VA, 1, ro);   // two pages (stage 67): filled from bootp below
+    uint8_t* boot1 = pe_pages(pml4, PXWIN_BOOT_VA + 4096, 1, ro);
+    uint8_t* bootp = (uint8_t*)kmalloc(8192);
+    if (!peb || !teb0 || !teb1 || !boot0 || !boot1 || !bootp) { pe_say(PX_STRL4("could not start (step 9): "), full); kfree(bootp); kfree(app); pe_free(c); return NULL; }
+    memset(bootp, 0, 8192);
     (void)teb1;
     uint64_t tpp = __atomic_load_n(&time_page_phys, __ATOMIC_ACQUIRE);
     if (tpp) vmm_map_page(pml4, TIME_PAGE_VIRT_PE, tpp, PTE_PRESENT | PTE_USER | PTE_SHARED | pte_nx);
 
     // The process
     process_t* proc = (process_t*)kmalloc(sizeof(process_t));
-    if (!proc) { pe_say(PX_STRL4("could not start (step 10): "), full); kfree(app); pe_free(c); return NULL; }
+    if (!proc) { pe_say(PX_STRL4("could not start (step 10): "), full); kfree(bootp); kfree(app); pe_free(c); return NULL; }
     char pname[13];
     int pn = 0;
     for (int i = 0; name[i] && name[i] != '.' && pn < 12; i++) pname[pn++] = name[i];
@@ -540,7 +872,7 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
     uvm_lock(proc);
     long stk = uvm_map(proc, 0, PE_STACK, UVM_WRITE | UVM_SMALL);
     uvm_unlock(proc);
-    if (stk < 0) { pe_say(PX_STRL4("could not start (step 11): "), full); kfree(proc); kfree(app); pe_free(c); return NULL; }
+    if (stk < 0) { pe_say(PX_STRL4("could not start (step 11): "), full); kfree(bootp); kfree(proc); kfree(app); pe_free(c); return NULL; }
     uint64_t stack_top = (uint64_t)stk + PE_STACK;
 
     // TEB: NT_TIB (stack base and limit, Self), client id, PEB.
@@ -561,9 +893,13 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
     b->stack_base = stack_top;
     b->stack_limit = (uint64_t)stk;
     b->missing = c->nthunk;
-    // Libraries first (ntdll, kernel32, msvcrt), the program last
-    for (int k = 0; k < c->n; k++) {
-        pemod_t* m = &c->m[k];
+    // Libraries first, each after the ones it imports, the program last
+    uint8_t seen[PXWIN_MAX_MOD], order[PXWIN_MAX_MOD];
+    int nord = 0;
+    memset(seen, 0, sizeof seen);
+    for (int k = 0; k < c->n; k++) pe_order_visit(c, k, seen, order, &nord, 0);
+    for (int oi = 0; oi < nord; oi++) {
+        pemod_t* m = &c->m[order[oi]];
         pxwin_mod_t* o = &b->mod[b->nmods++];
         o->base = m->base;
         o->size = m->size;
@@ -571,6 +907,7 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
         uint32_t tsz, trva = pe_dir(m, 9, &tsz);
         o->tls_dir = trva && tsz >= 40 ? m->base + trva : 0;
         o->is_exe = m->is_exe;
+        o->pad = m->local;                     // 1: from the program's folder
         memcpy(o->name, m->name, sizeof o->name);
     }
     int k = 0;
@@ -583,6 +920,10 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
     for (k = 0; full[k] && k < (int)sizeof b->exe_path - 1; k++) b->exe_path[k] = full[k];
     b->exe_path[k] = 0;
     uint64_t ntdll_entry = c->m[0].entry ? c->m[0].base + c->m[0].entry : 0;
+    uint64_t exe_base = b->nmods ? b->mod[b->nmods - 1].base : 0;
+    memcpy(boot0, bootp, 4096);
+    memcpy(boot1, bootp + 4096, 4096);
+    kfree(bootp);
     pe_free(c);
     if (!ntdll_entry) { pe_say(PX_STRL4("could not start (step 12): "), full); kfree(proc); kfree(app); return NULL; }
 
@@ -605,7 +946,7 @@ PX_LATE4 process_t* spawn_pe_args(const char* path, const char* cwd, const char*
     write_serial(PX_STRL4("[WIN] loaded "));
     write_serial(full);
     write_serial(PX_STRL4(" at "));
-    write_serial_hex(b->mod[b->nmods - 1].base);
+    write_serial_hex(exe_base);
     write_serial(PX_STRL4("\n"));
     (void)pe_user_page;
     return proc;
@@ -650,6 +991,13 @@ PX_LATE4 long sys_win(struct regs* r) {
         gs_user[c->index & 63] = v;
         return 0;
     }
+    // (an empty asm between the tests keeps the compiler from making a jump table:
+    // it would go into .rodata ahead of older tables and move them)
+    __asm__ volatile("" : "+r"(op));
+    if (op == PXWIN_MAP) return pe_sys_map(proc_group(me), r->rsi, r->rdx);
+    __asm__ volatile("" : "+r"(op));
+    if (op == PXWIN_SEAL) return pe_sys_seal(proc_group(me), r->rsi);
+    __asm__ volatile("" : "+r"(op));
     if (op == PXWIN_EXIT) {
         write_serial(PX_STRL4("[WIN] "));
         write_serial(proc_group(me)->name);

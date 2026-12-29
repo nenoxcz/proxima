@@ -79,7 +79,14 @@ EXPORT HANDLE GetStdHandle(DWORD which) {
 }
 EXPORT BOOL SetStdHandle(DWORD which, HANDLE h) { (void)which; (void)h; return TRUE; }
 
+#define FMAP_MAGIC_ 0x50414D46u
 EXPORT BOOL CloseHandle(HANDLE h) {
+    // stage 67: a file mapping (CreateFileMapping) is closed like any handle
+    if ((uint64_t)h > 0x10000 && (uint64_t)h < (1ULL << 47) && !((uint64_t)h & 7) && *(const uint32_t*)h == FMAP_MAGIC_) {
+        *(uint32_t*)h = 0;
+        PxHeapFree(h);
+        return TRUE;
+    }
     kobj_t* o = obj(h);
     if (!o) return fail(ERROR_INVALID_HANDLE);
     if (o >= std_obj && o < std_obj + 3) return TRUE;
@@ -502,12 +509,7 @@ EXPORT BOOL VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
 }
 
 // The module an address is in, and the protection its section gives it
-static const pxwin_mod_t* mod_at(uint64_t a) {
-    const pxwin_boot_t* b = pxw_boot();
-    for (uint32_t i = 0; i < b->nmods; i++)
-        if (a >= b->mod[i].base && a < b->mod[i].base + b->mod[i].size) return &b->mod[i];
-    return NULL;
-}
+static const pxwin_mod_t* mod_at(uint64_t a) { return PxModuleOf(a); }
 static DWORD image_prot(const pxwin_mod_t* m, uint64_t a, uint64_t* sec_start, uint64_t* sec_len) {
     const uint8_t* img = (const uint8_t*)m->base;
     uint32_t nt; pxw_memcpy(&nt, img + 0x3C, 4);
@@ -647,11 +649,53 @@ EXPORT BOOL GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE* out) {
     *out = GetModuleHandleW(name);
     return *out != NULL;
 }
-EXPORT HMODULE LoadLibraryA(LPCSTR name) { return GetModuleHandleA(name); }
-EXPORT HMODULE LoadLibraryW(LPCWSTR name) { return GetModuleHandleW(name); }
-EXPORT HMODULE LoadLibraryExA(LPCSTR name, HANDLE f, DWORD fl) { (void)f; (void)fl; return GetModuleHandleA(name); }
-EXPORT HMODULE LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD fl) { (void)f; (void)fl; return GetModuleHandleW(name); }
-EXPORT BOOL FreeLibrary(HMODULE h) { (void)h; return TRUE; }
+// Stage 67: libraries are loaded for real (ntdll's PxLoad): Proxima's own from
+// /EFI/WIN, others from the program's folder or the path given
+EXPORT HMODULE LoadLibraryA(LPCSTR name) {
+    if (!name || !*name) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+    char p[260];
+    if (!px_path(name, p, sizeof p)) { SetLastError(ERROR_MOD_NOT_FOUND); return NULL; }
+    int slash = 0;
+    for (const char* q = p; *q; q++) if (*q == '/') slash = 1;
+    if (slash && p[0] != '/') {                                   // relative with folders: from the working folder
+        char full[260];
+        if (q2(PX_GETCWD, (int64_t)full, sizeof full) < 0) { SetLastError(ERROR_MOD_NOT_FOUND); return NULL; }
+        size_t n = pxw_strlen(full), k = pxw_strlen(p);
+        if (n + k + 2 > sizeof full) { SetLastError(ERROR_MOD_NOT_FOUND); return NULL; }
+        if (!n || full[n - 1] != '/') full[n++] = '/';
+        pxw_memcpy(full + n, p, k + 1);
+        pxw_memcpy(p, full, n + k + 1);
+    }
+    void* h = PxLoad(p);
+    if (!h) SetLastError(ERROR_MOD_NOT_FOUND);
+    return (HMODULE)h;
+}
+EXPORT HMODULE LoadLibraryW(LPCWSTR name) {
+    char n[260];
+    if (!name || !utf8_from_w(name, n, sizeof n)) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+    return LoadLibraryA(n);
+}
+EXPORT HMODULE LoadLibraryExA(LPCSTR name, HANDLE f, DWORD fl) {
+    (void)f;
+    if (fl & 0x22) return GetModuleHandleA(name);   // LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE): only if loaded
+    return LoadLibraryA(name);
+}
+EXPORT HMODULE LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD fl) {
+    char n[260];
+    if (!name || !utf8_from_w(name, n, sizeof n)) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+    return LoadLibraryExA(n, f, fl);
+}
+EXPORT BOOL FreeLibrary(HMODULE h) { (void)h; return TRUE; }       // libraries stay until the program ends
+EXPORT BOOL DisableThreadLibraryCalls(HMODULE h) { PxNoThreadCalls((uint64_t)h); return TRUE; }
+EXPORT BOOL GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE* out) {
+    if (flags & 4) {
+        const pxwin_mod_t* m = mod_at((uint64_t)name);
+        *out = m ? (HMODULE)m->base : NULL;
+        return m != NULL;
+    }
+    *out = GetModuleHandleA(name);
+    return *out != NULL;
+}
 EXPORT void* GetProcAddress(HMODULE h, LPCSTR name) {
     if (!h) { SetLastError(ERROR_INVALID_HANDLE); return NULL; }
     void* p = (uintptr_t)name < 0x10000 ? PxExport((uint64_t)h, NULL, (uint32_t)(uintptr_t)name) : PxExport((uint64_t)h, name, 0);
@@ -677,9 +721,15 @@ EXPORT DWORD GetModuleFileNameA(HMODULE h, LPSTR out, DWORD n) {
     if (h && h != (HMODULE)PxModule(NULL)->base) {
         const pxwin_mod_t* m = mod_at((uint64_t)h);
         if (!m) { SetLastError(ERROR_MOD_NOT_FOUND); return 0; }
-        char p[64] = "C:\\WINDOWS\\SYSTEM32\\";
-        size_t k = pxw_strlen(p);
-        for (const char* s = m->name; *s && k < 62; s++) p[k++] = *s;
+        char p[260];
+        const char* sys = "C:\\WINDOWS\\SYSTEM32\\";
+        size_t k = pxw_strlen(sys);
+        pxw_memcpy(p, sys, k + 1);
+        if (m->pad & 1) {                                // from the program's folder: beside the exe
+            k = exe_path_a(p, sizeof p);
+            while (k && p[k - 1] != '\\') k--;
+        }
+        for (const char* s = m->name; *s && k < 258; s++) p[k++] = *s;
         p[k] = 0;
         size_t c = k < n - 1 ? k : n - 1;
         pxw_memcpy(out, p, c);
@@ -1371,6 +1421,19 @@ EXPORT BOOL DllMain(void* inst, DWORD reason, void* reserved) {
         np[k++] = (char)('0' + ncpu % 10);
         np[k] = 0;
         SetEnvironmentVariableA("NUMBER_OF_PROCESSORS", np);
+        // stage 67: the user's folders, under the folder the program starts in (its
+        // home; /APPS/UNSIGNED for a program without a signature)
+        char home[300];
+        DWORD hl = GetCurrentDirectoryA(240, home);
+        if (hl && hl < 240) {
+            if (home[hl - 1] == '\\') home[--hl] = 0;
+            SetEnvironmentVariableA("USERPROFILE", home);
+            SetEnvironmentVariableA("HOMEPATH", home + 2);
+            pxw_memcpy(home + hl, "\\AppData\\Roaming", 17);
+            SetEnvironmentVariableA("APPDATA", home);
+            pxw_memcpy(home + hl, "\\AppData\\Local", 15);
+            SetEnvironmentVariableA("LOCALAPPDATA", home);
+        }
     }
     return TRUE;
 }
@@ -1930,6 +1993,10 @@ EXPORT LPVOID MapViewOfFile(HANDLE h, DWORD acc, DWORD hi, DWORD lo, SIZE_T n) {
         got += (SIZE_T)r;
     }
     if (cur >= 0) q3(PX_SEEK, o->fd, cur, 0);
+    // stage 67: remembered like VirtualAlloc's blocks, so UnmapViewOfFile can give it back
+    vb_lock();
+    for (int i = 0; i < 512; i++) if (!vblk[i].at) { vblk[i].at = (uint64_t)base; vblk[i].len = (n + 4095) & ~(SIZE_T)4095; break; }
+    vb_unlock();
     return (LPVOID)base;
 }
 EXPORT LPVOID MapViewOfFileEx(HANDLE h, DWORD acc, DWORD hi, DWORD lo, SIZE_T n, LPVOID at) { (void)at; return MapViewOfFile(h, acc, hi, lo, n); }
@@ -2019,14 +2086,9 @@ EXPORT ULONG RtlNtStatusToDosError(int32_t st) {
 }
 // The module a code address is in
 EXPORT void* RtlPcToFileHeader(void* pc, void** base) {
-    const pxwin_boot_t* b = pxw_boot();
-    for (uint32_t i = 0; i < b->nmods; i++)
-        if ((uint64_t)pc >= b->mod[i].base && (uint64_t)pc < b->mod[i].base + b->mod[i].size) {
-            *base = (void*)b->mod[i].base;
-            return *base;
-        }
-    *base = NULL;
-    return NULL;
+    const pxwin_mod_t* m = mod_at((uint64_t)pc);
+    *base = m ? (void*)m->base : NULL;
+    return *base;
 }
 // Unwinding is not here yet: no function tables are looked up, so a C++ throw or a
 // Rust panic stops the program (it says so) instead of unwinding
@@ -2115,3 +2177,253 @@ EXPORT int MessageBoxW(HANDLE w, LPCWSTR text, LPCWSTR cap, UINT t) {
     if (!cap || !w2a(cap, c, sizeof c)) { c[0] = 0; }
     return MessageBoxA(w, a, c[0] ? c : NULL, t);
 }
+
+// --- Stage 67: what msvcp140 and MSVC C++ programs (llama.cpp's) ask kernel32 for ----
+
+// Processor layout: one package, one NUMA node, one group, a core per processor
+EXPORT BOOL GetLogicalProcessorInformationEx(DWORD rel, void* buf, DWORD* len) {
+    int64_t n = q0(PX_NCPU);
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    uint64_t mask = n == 64 ? ~0ULL : ((1ULL << n) - 1);
+    int all = rel == 0xFFFF;
+    DWORD need = 0;
+    if (all || rel == 0) need += (DWORD)n * 48;          // RelationProcessorCore
+    if (all || rel == 1) need += 48;                      // RelationNumaNode
+    if (all || rel == 3) need += 48;                      // RelationProcessorPackage
+    if (all || rel == 4) need += 80;                      // RelationGroup
+    if (!len) return fail(ERROR_INVALID_PARAMETER);
+    if (!buf || *len < need) { *len = need; return fail(ERROR_INSUFFICIENT_BUFFER); }
+    uint8_t* p = (uint8_t*)buf;
+    pxw_memset(p, 0, need);
+    if (all || rel == 0)
+        for (int i = 0; i < n; i++, p += 48) {
+            *(DWORD*)p = 0; *(DWORD*)(p + 4) = 48;
+            *(uint16_t*)(p + 8 + 22) = 1;                 // GroupCount
+            uint64_t m = 1ULL << i; pxw_memcpy(p + 8 + 24, &m, 8);
+        }
+    if (all || rel == 1) {
+        *(DWORD*)p = 1; *(DWORD*)(p + 4) = 48;
+        *(uint16_t*)(p + 8 + 22) = 1;
+        pxw_memcpy(p + 8 + 24, &mask, 8);
+        p += 48;
+    }
+    if (all || rel == 3) {
+        *(DWORD*)p = 3; *(DWORD*)(p + 4) = 48;
+        *(uint16_t*)(p + 8 + 22) = 1;
+        pxw_memcpy(p + 8 + 24, &mask, 8);
+        p += 48;
+    }
+    if (all || rel == 4) {
+        *(DWORD*)p = 4; *(DWORD*)(p + 4) = 80;
+        *(uint16_t*)(p + 8) = 1; *(uint16_t*)(p + 10) = 1;
+        p[8 + 24] = (uint8_t)n; p[8 + 25] = (uint8_t)n;
+        pxw_memcpy(p + 8 + 24 + 40, &mask, 8);
+        p += 80;
+    }
+    *len = need;
+    return TRUE;
+}
+EXPORT DWORD GetActiveProcessorCount(uint16_t group) {
+    (void)group;
+    int64_t n = q0(PX_NCPU);
+    return n < 1 ? 1 : (DWORD)n;
+}
+EXPORT DWORD GetMaximumProcessorCount(uint16_t group) { return GetActiveProcessorCount(group); }
+EXPORT uint16_t GetActiveProcessorGroupCount(void) { return 1; }
+
+// Memory: a program may hold up to 1 GB of its own (the kernel's limit per process)
+typedef struct { DWORD len, load; uint64_t total, avail, tpage, apage, tvirt, avirt, aext; } memstatus_t;
+EXPORT BOOL GlobalMemoryStatusEx(memstatus_t* m) {
+    if (!m) return fail(ERROR_INVALID_PARAMETER);
+    m->load = 25;
+    m->total = 1ULL << 30; m->avail = 768ULL << 20;
+    m->tpage = m->total; m->apage = m->avail;
+    m->tvirt = 1ULL << 40; m->avirt = (1ULL << 40) - (256ULL << 20);
+    m->aext = 0;
+    return TRUE;
+}
+EXPORT BOOL GetPhysicallyInstalledSystemMemory(uint64_t* kb) { if (!kb) return fail(ERROR_INVALID_PARAMETER); *kb = 1ULL << 20; return TRUE; }
+EXPORT BOOL GetProcessWorkingSetSize(HANDLE h, SIZE_T* mn, SIZE_T* mx) { (void)h; if (mn) *mn = 200u << 10; if (mx) *mx = 1380u << 10; return TRUE; }
+EXPORT BOOL SetProcessWorkingSetSize(HANDLE h, SIZE_T mn, SIZE_T mx) { (void)h; (void)mn; (void)mx; return TRUE; }
+EXPORT BOOL SetProcessWorkingSetSizeEx(HANDLE h, SIZE_T mn, SIZE_T mx, DWORD f) { (void)h; (void)mn; (void)mx; (void)f; return TRUE; }
+EXPORT BOOL VirtualLock(LPVOID a, SIZE_T n) { (void)a; (void)n; return TRUE; }
+EXPORT BOOL VirtualUnlock(LPVOID a, SIZE_T n) { (void)a; (void)n; return TRUE; }
+EXPORT BOOL HeapQueryInformation(HANDLE h, int cls, void* info, SIZE_T len, SIZE_T* ret) {
+    (void)h; (void)cls;
+    if (info && len >= 4) *(ULONG*)info = 2;                  // a low-fragmentation heap
+    if (ret) *ret = 4;
+    return TRUE;
+}
+
+// One-time initialization in two steps (InitOnceBeginInitialize / InitOnceComplete):
+// the word is 0 (not yet), 1 (someone is at it) or the context with bit 1 set (done)
+EXPORT BOOL InitOnceBeginInitialize(void** once, DWORD flags, BOOL* pending, void** ctx) {
+    volatile uint64_t* w = (volatile uint64_t*)once;
+    for (;;) {
+        uint64_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2) { if (pending) *pending = FALSE; if (ctx) *ctx = (void*)(v & ~3ULL); return TRUE; }
+        if (flags & 1) { if (pending) *pending = TRUE; return TRUE; }            // INIT_ONCE_CHECK_ONLY
+        uint64_t z = 0;
+        if (v == 0 && __atomic_compare_exchange_n(w, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            if (pending) *pending = TRUE;
+            return TRUE;
+        }
+        fx_wait((volatile int32_t*)w, 1, 10);
+    }
+}
+EXPORT BOOL InitOnceComplete(void** once, DWORD flags, void* ctx) {
+    volatile uint64_t* w = (volatile uint64_t*)once;
+    __atomic_store_n(w, (flags & 4) ? 0 : (((uint64_t)ctx & ~3ULL) | 2), __ATOMIC_RELEASE);   // INIT_ONCE_INIT_FAILED
+    fx_wake((volatile int32_t*)w, 0x7FFFFFFF);
+    return TRUE;
+}
+
+// Thread pool work (std::async through msvcp140): each submission runs on a thread of its own
+typedef void (*tp_work_cb)(void* inst, void* ctx, void* work);
+typedef struct { tp_work_cb cb; void* ctx; volatile int32_t running; } tp_work_t;
+typedef struct { tp_work_t* w; } tp_run_t;
+static DWORD tp_main(void* p) {
+    tp_work_t* w = (tp_work_t*)p;
+    w->cb(NULL, w->ctx, w);
+    if (__atomic_sub_fetch(&w->running, 1, __ATOMIC_ACQ_REL) == 0) fx_wake(&w->running, 0x7FFFFFFF);
+    return 0;
+}
+EXPORT void* CreateThreadpoolWork(tp_work_cb cb, void* ctx, void* env) {
+    (void)env;
+    tp_work_t* w = (tp_work_t*)PxHeapAlloc(sizeof *w, 1);
+    if (!w) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    w->cb = cb;
+    w->ctx = ctx;
+    return w;
+}
+EXPORT void SubmitThreadpoolWork(void* work) {
+    tp_work_t* w = (tp_work_t*)work;
+    __atomic_add_fetch(&w->running, 1, __ATOMIC_ACQ_REL);
+    HANDLE t = CreateThread(NULL, 0, (thread_fn_t)tp_main, w, 0, NULL);
+    if (t) CloseHandle(t);
+    else if (__atomic_sub_fetch(&w->running, 1, __ATOMIC_ACQ_REL) == 0) fx_wake(&w->running, 0x7FFFFFFF);
+}
+EXPORT void WaitForThreadpoolWorkCallbacks(void* work, BOOL cancel) {
+    (void)cancel;
+    tp_work_t* w = (tp_work_t*)work;
+    for (;;) {
+        int32_t r = __atomic_load_n(&w->running, __ATOMIC_ACQUIRE);
+        if (!r) return;
+        fx_wait(&w->running, r, 50);
+    }
+}
+EXPORT void CloseThreadpoolWork(void* work) { WaitForThreadpoolWorkCallbacks(work, FALSE); PxHeapFree(work); }
+EXPORT void FreeLibraryWhenCallbackReturns(void* inst, HMODULE h) { (void)inst; (void)h; }
+EXPORT void* CreateThreadpoolTimer(void* cb, void* ctx, void* env) { (void)cb; (void)ctx; (void)env; SetLastError(ERROR_NOT_SUPPORTED); return NULL; }
+EXPORT void* CreateThreadpoolWait(void* cb, void* ctx, void* env) { (void)cb; (void)ctx; (void)env; SetLastError(ERROR_NOT_SUPPORTED); return NULL; }
+
+// Files: the newer entry points on the older ones
+typedef struct { DWORD size, attrs, flags, sqos; void* sa; HANDLE tmpl; } cf2_t;
+EXPORT HANDLE CreateFile2(LPCWSTR name, DWORD access, DWORD share, DWORD disp, cf2_t* x) {
+    return CreateFileW(name, access, share, x ? x->sa : NULL, disp, x ? (x->attrs | x->flags) : 0x80, x ? x->tmpl : NULL);
+}
+EXPORT HANDLE CreateFileMappingFromApp(HANDLE f, void* sa, ULONG prot, uint64_t size, LPCWSTR name) {
+    return CreateFileMappingW(f, sa, prot, (DWORD)(size >> 32), (DWORD)size, name);
+}
+EXPORT LPVOID MapViewOfFileFromApp(HANDLE h, ULONG acc, uint64_t off, SIZE_T n) {
+    return MapViewOfFile(h, acc, (DWORD)(off >> 32), (DWORD)off, n);
+}
+EXPORT BOOL MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
+    char a[260], b[260];
+    if (!utf8_from_w(from, a, sizeof a) || !utf8_from_w(to, b, sizeof b)) return fail(ERROR_INVALID_PARAMETER);
+    return MoveFileExA(a, b, flags);
+}
+EXPORT BOOL MoveFileW(LPCWSTR from, LPCWSTR to) { return MoveFileExW(from, to, 0); }
+EXPORT LONG CopyFile2(LPCWSTR from, LPCWSTR to, void* params) {
+    (void)params;
+    HANDLE s = CreateFileW(from, 0x80000000u, 1, NULL, 3, 0x80, NULL);
+    if (s == INVALID_HANDLE_VALUE) return (LONG)(0x80070000u | GetLastError());
+    HANDLE d = CreateFileW(to, 0x40000000u, 0, NULL, 2, 0x80, NULL);
+    if (d == INVALID_HANDLE_VALUE) { DWORD e = GetLastError(); CloseHandle(s); return (LONG)(0x80070000u | e); }
+    static char buf[65536];
+    DWORD r = 0, w = 0;
+    BOOL ok = TRUE;
+    while (ok && ReadFile(s, buf, sizeof buf, &r, NULL) && r) ok = WriteFile(d, buf, r, &w, NULL) && w == r;
+    CloseHandle(s); CloseHandle(d);
+    return ok ? 0 : (LONG)0x80004005;
+}
+EXPORT BOOL CopyFileW(LPCWSTR from, LPCWSTR to, BOOL fail_if) {
+    if (fail_if && GetFileAttributesW(to) != 0xFFFFFFFFu) return fail(ERROR_FILE_EXISTS);
+    LONG hr = CopyFile2(from, to, NULL);
+    return hr == 0 ? TRUE : fail((DWORD)hr & 0xFFFF);
+}
+EXPORT BOOL CreateHardLinkW(LPCWSTR a, LPCWSTR b, void* sa) { (void)a; (void)b; (void)sa; return fail(ERROR_NOT_SUPPORTED); }
+EXPORT uint8_t CreateSymbolicLinkW(LPCWSTR a, LPCWSTR b, DWORD f) { (void)a; (void)b; (void)f; SetLastError(ERROR_NOT_SUPPORTED); return 0; }
+EXPORT HANDLE ReOpenFile(HANDLE h, DWORD a, DWORD s, DWORD f) { (void)h; (void)a; (void)s; (void)f; SetLastError(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE; }
+EXPORT BOOL LockFileEx(HANDLE h, DWORD f, DWORD r, DWORD lo, DWORD hi, void* ov) { (void)h; (void)f; (void)r; (void)lo; (void)hi; (void)ov; return TRUE; }
+EXPORT BOOL UnlockFileEx(HANDLE h, DWORD r, DWORD lo, DWORD hi, void* ov) { (void)h; (void)r; (void)lo; (void)hi; (void)ov; return TRUE; }
+EXPORT BOOL DeviceIoControl(HANDLE h, DWORD code, void* in, DWORD inn, void* out, DWORD outn, DWORD* ret, void* ov) {
+    (void)h; (void)code; (void)in; (void)inn; (void)out; (void)outn; (void)ov;
+    if (ret) *ret = 0;
+    return fail(1);                                          // ERROR_INVALID_FUNCTION
+}
+EXPORT BOOL CancelIoEx(HANDLE h, void* ov) { (void)h; (void)ov; return fail(1168); }   // ERROR_NOT_FOUND
+EXPORT BOOL CancelSynchronousIo(HANDLE h) { (void)h; return fail(1168); }
+EXPORT BOOL SetFileCompletionNotificationModes(HANDLE h, uint8_t f) { (void)h; (void)f; return TRUE; }
+EXPORT HANDLE CreateIoCompletionPort(HANDLE f, HANDLE port, ULONG_PTR key, DWORD n) { (void)f; (void)port; (void)key; (void)n; SetLastError(ERROR_NOT_SUPPORTED); return NULL; }
+EXPORT BOOL GetQueuedCompletionStatusEx(HANDLE p, void* e, ULONG n, ULONG* got, DWORD ms, BOOL al) { (void)p; (void)e; (void)n; (void)ms; (void)al; if (got) *got = 0; return fail(ERROR_NOT_SUPPORTED); }
+EXPORT BOOL PostQueuedCompletionStatus(HANDLE p, DWORD n, ULONG_PTR key, void* ov) { (void)p; (void)n; (void)key; (void)ov; return fail(ERROR_NOT_SUPPORTED); }
+EXPORT HANDLE CreateNamedPipeA(LPCSTR n, DWORD o, DWORD m, DWORD mi, DWORD ob, DWORD ib, DWORD to, void* sa) {
+    (void)n; (void)o; (void)m; (void)mi; (void)ob; (void)ib; (void)to; (void)sa;
+    SetLastError(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE;
+}
+EXPORT BOOL PeekNamedPipe(HANDLE h, void* b, DWORD n, DWORD* r, DWORD* a, DWORD* l) { (void)h; (void)b; (void)n; (void)r; (void)a; (void)l; return fail(ERROR_INVALID_HANDLE); }
+EXPORT BOOL SetNamedPipeHandleState(HANDLE h, DWORD* m, DWORD* c, DWORD* t) { (void)h; (void)m; (void)c; (void)t; return fail(ERROR_INVALID_HANDLE); }
+EXPORT DWORD GetLogicalDrives(void) { return 1u << 2; }                 // C:
+EXPORT DWORD QueryDosDeviceW(LPCWSTR d, LPWSTR o, DWORD n) { (void)d; (void)o; (void)n; SetLastError(ERROR_FILE_NOT_FOUND); return 0; }
+EXPORT DWORD SearchPathA(LPCSTR p, LPCSTR f, LPCSTR e, DWORD n, LPSTR o, LPSTR* part) { (void)p; (void)f; (void)e; (void)n; (void)o; (void)part; SetLastError(ERROR_FILE_NOT_FOUND); return 0; }
+EXPORT DWORD GetTempPath2W(DWORD n, LPWSTR o) { return GetTempPathW(n, o); }
+
+// Jobs (process groups) are not here
+EXPORT HANDLE CreateJobObjectW(void* sa, LPCWSTR n) { (void)sa; (void)n; SetLastError(ERROR_NOT_SUPPORTED); return NULL; }
+EXPORT BOOL AssignProcessToJobObject(HANDLE j, HANDLE p) { (void)j; (void)p; return fail(ERROR_NOT_SUPPORTED); }
+EXPORT BOOL SetInformationJobObject(HANDLE j, int c, void* i, DWORD n) { (void)j; (void)c; (void)i; (void)n; return fail(ERROR_NOT_SUPPORTED); }
+EXPORT BOOL TerminateJobObject(HANDLE j, UINT c) { (void)j; (void)c; return fail(ERROR_NOT_SUPPORTED); }
+
+// Console and process odds and ends
+EXPORT BOOL AllocConsole(void) { return TRUE; }
+EXPORT BOOL SetConsoleCursorPosition(HANDLE h, DWORD pos) { (void)h; (void)pos; return TRUE; }
+EXPORT BOOL ReadConsoleInputW(HANDLE h, void* b, DWORD n, DWORD* got) { (void)h; (void)b; (void)n; if (got) *got = 0; return fail(ERROR_NOT_SUPPORTED); }
+EXPORT BOOL SetPriorityClass(HANDLE h, DWORD c) { (void)h; (void)c; return TRUE; }
+EXPORT DWORD GetPriorityClass(HANDLE h) { (void)h; return 0x20; }       // NORMAL_PRIORITY_CLASS
+EXPORT BOOL SetThreadInformation(HANDLE h, int c, void* i, DWORD n) { (void)h; (void)c; (void)i; (void)n; return TRUE; }
+EXPORT BOOL IsThreadAFiber(void) { return FALSE; }
+EXPORT int GetLocaleInfoEx(LPCWSTR loc, DWORD type, LPWSTR out, int n) { (void)loc; (void)type; (void)out; (void)n; SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+// psapi: the modules are ntdll's list
+EXPORT BOOL K32EnumProcessModules(HANDLE p, HMODULE* out, DWORD n, DWORD* need) {
+    (void)p;
+    DWORD k = 0;
+    const pxwin_mod_t* exe = PxModule(NULL);
+    if (exe) { if (n >= sizeof(HMODULE)) out[0] = (HMODULE)exe->base; k = 1; }
+    if (need) *need = k * (DWORD)sizeof(HMODULE);
+    return TRUE;
+}
+EXPORT BOOL EnumProcessModules(HANDLE p, HMODULE* out, DWORD n, DWORD* need) { return K32EnumProcessModules(p, out, n, need); }
+// Native calls a few programs make straight (no driver interface here)
+EXPORT LONG NtCreateFile(void** h, ...) { if (h) *h = NULL; return (LONG)0xC0000002; }          // STATUS_NOT_IMPLEMENTED
+EXPORT LONG NtDeviceIoControlFile(void* h, ...) { (void)h; return (LONG)0xC0000002; }
+EXPORT LONG NtCancelIoFileEx(void* h, void* a, void* b) { (void)h; (void)a; (void)b; return (LONG)0xC0000002; }
+// Disk space: the disk's size is not asked of the file system yet; a big figure keeps programs going
+EXPORT BOOL GetDiskFreeSpaceExW(LPCWSTR d, uint64_t* avail, uint64_t* total, uint64_t* freeb) {
+    (void)d;
+    if (avail) *avail = 16ULL << 30;
+    if (total) *total = 32ULL << 30;
+    if (freeb) *freeb = 16ULL << 30;
+    return TRUE;
+}
+EXPORT BOOL GetDiskFreeSpaceExA(LPCSTR d, uint64_t* avail, uint64_t* total, uint64_t* freeb) { (void)d; return GetDiskFreeSpaceExW(NULL, avail, total, freeb); }
+EXPORT void SetThreadpoolTimer(void* t, void* due, DWORD period, DWORD win) { (void)t; (void)due; (void)period; (void)win; }
+EXPORT void WaitForThreadpoolTimerCallbacks(void* t, BOOL cancel) { (void)t; (void)cancel; }
+EXPORT void CloseThreadpoolTimer(void* t) { (void)t; }
+EXPORT void SetThreadpoolWait(void* w, HANDLE h, void* to) { (void)w; (void)h; (void)to; }
+EXPORT void WaitForThreadpoolWaitCallbacks(void* w, BOOL cancel) { (void)w; (void)cancel; }
+EXPORT void CloseThreadpoolWait(void* w) { (void)w; }
+EXPORT void FlushProcessWriteBuffers(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+EXPORT DWORD GetCurrentProcessorNumber(void) { int64_t c = q0(PX_GETCPU); return c < 0 ? 0 : (DWORD)c; }
+EXPORT LPSTR GetEnvironmentStrings(void) { return GetEnvironmentStringsA(); }

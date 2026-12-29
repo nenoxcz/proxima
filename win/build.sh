@@ -14,7 +14,10 @@ $LINK /entry:DllMain /base:0xC0400000 /out:"$O/KERNEL32.DLL" /implib:"$O/kernel3
 # msvcrt: our part, then musl's printf/scanf/strtod and math (MIT, win/crt/musl/COPYRIGHT)
 MW="-Wno-shift-op-parentheses -Wno-parentheses -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-unknown-pragmas -Wno-bitwise-op-parentheses -Wno-dangling-else -Wno-implicit-int-float-conversion"
 $CC -fno-builtin -Iwin -Iwin/crt/include -c win/msvcrt.c -o "$O/obj/msvcrt.o"
-objs="$O/obj/msvcrt.o"
+# stage 67: the C++ runtime's names (new/delete, type_info, dynamic_cast, typeid)
+clang++ --target=x86_64-pc-windows-msvc -ffreestanding -nostdlibinc -O2 -fno-stack-protector -mno-stack-arg-probe \
+    -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -Wall -mno-red-zone -c win/vcrt.cpp -o "$O/obj/vcrt.o"
+objs="$O/obj/msvcrt.o $O/obj/vcrt.o"
 for f in vfprintf vfscanf floatscan intscan shgetc; do
     $CC $MW -Iwin/crt/include -c win/crt/musl/$f.c -o "$O/obj/m_$f.o"
     objs="$objs $O/obj/m_$f.o"
@@ -30,4 +33,13 @@ for b in $(llvm-nm-20 --defined-only -g "$O"/obj/math_*.o | awk '$2=="T"{print $
     expf="$expf /export:$b"
 done
 $LINK /entry:DllMain /base:0xC0800000 /out:"$O/MSVCRT.DLL" /implib:"$O/msvcrt.lib" $objs $expf "$O/kernel32.lib" "$O/ntdll.lib"
+# stage 67: Windows sockets on Proxima's TCP; ordinals as in Windows (programs import some by number)
+$CC -fno-builtin -c win/ws2_32.c -o "$O/obj/ws2_32.o"
+ords="/export:accept,@1 /export:bind,@2 /export:closesocket,@3 /export:connect,@4 /export:getpeername,@5 \
+/export:getsockname,@6 /export:getsockopt,@7 /export:htonl,@8 /export:htons,@9 /export:ioctlsocket,@10 \
+/export:inet_addr,@11 /export:inet_ntoa,@12 /export:listen,@13 /export:ntohl,@14 /export:ntohs,@15 /export:recv,@16 \
+/export:recvfrom,@17 /export:select,@18 /export:send,@19 /export:sendto,@20 /export:setsockopt,@21 /export:shutdown,@22 \
+/export:socket,@23 /export:gethostbyname,@52 /export:gethostname,@57 /export:WSAGetLastError,@111 \
+/export:WSASetLastError,@112 /export:WSAStartup,@115 /export:WSACleanup,@116 /export:__WSAFDIsSet,@151"
+$LINK /entry:DllMain /base:0xC1000000 /out:"$O/WS2_32.DLL" /implib:"$O/ws2_32.lib" "$O/obj/ws2_32.o" $ords "$O/ntdll.lib"
 ls -l "$O"/*.DLL
