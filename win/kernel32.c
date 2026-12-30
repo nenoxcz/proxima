@@ -1,6 +1,7 @@
 // Stage 66 (Win Hop): Proxima's kernel32.dll, the Win32 calls console
 // programs use, on Proxima's system calls. Paths: "C:\dir\file" and
 // "\dir\file" both mean /dir/file on the Proxima disk.
+#define PXW_KERNEL32
 #include "pxw.h"
 
 #define ERROR_SUCCESS 0
@@ -852,13 +853,6 @@ static void say_hex(uint64_t v) {
     for (int i = 0; i < 16; i++) b[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
     b[18] = 0;
     PxSay(b);
-}
-EXPORT void RaiseException(DWORD code, DWORD flags, DWORD n, const ULONG_PTR* args) {
-    (void)flags; (void)n; (void)args;
-    PxSay("\nThis Windows program raised exception ");
-    say_hex(code);
-    PxSay(", which nothing handled (exceptions are not passed on yet).\n");
-    PxExit(code);
 }
 
 // --- Threads, waits and locks -------------------------------------------------------------
@@ -2090,24 +2084,8 @@ EXPORT void* RtlPcToFileHeader(void* pc, void** base) {
     *base = m ? (void*)m->base : NULL;
     return *base;
 }
-// Unwinding is not here yet: no function tables are looked up, so a C++ throw or a
-// Rust panic stops the program (it says so) instead of unwinding
-EXPORT void* RtlLookupFunctionEntry(ULONG64 pc, ULONG64* base, void* hist) { (void)pc; (void)hist; if (base) *base = 0; return NULL; }
-EXPORT void* RtlVirtualUnwind(ULONG ht, ULONG64 base, ULONG64 pc, void* fe, void* ctx, void** hd, ULONG64* est, void* cp) {
-    (void)ht; (void)base; (void)pc; (void)fe; (void)ctx; (void)cp;
-    if (hd) *hd = NULL;
-    if (est) *est = 0;
-    return NULL;
-}
-EXPORT void RtlCaptureContext(void* ctx) { pxw_memset(ctx, 0, 1232); }
-EXPORT __attribute__((noreturn)) void RtlUnwindEx(void* frame, void* target, void* rec, void* ret, void* ctx, void* hist) {
-    (void)frame; (void)target; (void)rec; (void)ret; (void)ctx; (void)hist;
-    PxSay("\n[Proxima] this program is unwinding its stack (a C++ exception or a panic), which Proxima does not do yet\n");
-    PxExit(3);
-}
-EXPORT __attribute__((noreturn)) void RtlUnwind(void* frame, void* target, void* rec, void* ret) { RtlUnwindEx(frame, target, rec, ret, NULL, NULL); }
-EXPORT USHORT_T RtlCaptureStackBackTrace(ULONG skip, ULONG n, void** out, ULONG* hash);
-EXPORT USHORT_T RtlCaptureStackBackTrace(ULONG skip, ULONG n, void** out, ULONG* hash) { (void)skip; (void)n; (void)out; if (hash) *hash = 0; return 0; }
+// Stage 69: unwinding and exception dispatch
+#include "unwind.c"
 
 // Random numbers: the kernel's
 EXPORT BOOL ProcessPrng(void* buf, SIZE_T n) {

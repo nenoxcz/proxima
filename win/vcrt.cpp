@@ -205,11 +205,6 @@ extern "C" [[noreturn]] EXPORT void __cdecl terminate(void) {
 }
 extern "C" [[noreturn]] EXPORT void __cdecl __std_terminate(void) { terminate(); }
 // No exception is ever in flight (none are delivered yet)
-static void* no_exception;
-extern "C" EXPORT void** __cdecl __current_exception(void) { no_exception = nullptr; return &no_exception; }
-extern "C" EXPORT void** __cdecl __current_exception_context(void) { no_exception = nullptr; return &no_exception; }
-extern "C" EXPORT int __cdecl __uncaught_exceptions(void) { return 0; }
-extern "C" EXPORT int __cdecl __CxxFrameHandler4(void*, void*, void*, void*) { return 1; }   // ExceptionContinueSearch
 // The new handler (the UCRT exports these two with C++ names)
 typedef int (__cdecl* _PNH)(size_t);
 static _PNH new_handler;

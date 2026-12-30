@@ -10,7 +10,8 @@ LINK="lld-link /nologo /dll /nodefaultlib /machine:x64 /subsystem:console /dynam
 $CC -fno-builtin -c win/ntdll.c -o "$O/obj/ntdll.o"
 $LINK /entry:PxStart /base:0xC0000000 /out:"$O/NTDLL.DLL" /implib:"$O/ntdll.lib" "$O/obj/ntdll.o"
 $CC -fno-builtin -c win/kernel32.c -o "$O/obj/kernel32.o"
-$LINK /entry:DllMain /base:0xC0400000 /out:"$O/KERNEL32.DLL" /implib:"$O/kernel32.lib" "$O/obj/kernel32.o" "$O/ntdll.lib"
+$LINK /entry:DllMain /base:0xC0400000 /out:"$O/KERNEL32.DLL" /implib:"$O/kernel32.lib" "$O/obj/kernel32.o" "$O/ntdll.lib" \
+    /export:RtlCaptureContext /export:RtlRestoreContext /export:RaiseException /export:RtlUnwindEx /export:RtlRaiseException /export:RtlCaptureStackBackTrace
 # msvcrt: our part, then musl's printf/scanf/strtod and math (MIT, win/crt/musl/COPYRIGHT)
 MW="-Wno-shift-op-parentheses -Wno-parentheses -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-unknown-pragmas -Wno-bitwise-op-parentheses -Wno-dangling-else -Wno-implicit-int-float-conversion"
 $CC -fno-builtin -Iwin -Iwin/crt/include -c win/msvcrt.c -o "$O/obj/msvcrt.o"
@@ -32,7 +33,8 @@ expf=""
 for b in $(llvm-nm-20 --defined-only -g "$O"/obj/math_*.o | awk '$2=="T"{print $3}' | grep -v '^__' | sort -u); do
     expf="$expf /export:$b"
 done
-$LINK /entry:DllMain /base:0xC0800000 /out:"$O/MSVCRT.DLL" /implib:"$O/msvcrt.lib" $objs $expf "$O/kernel32.lib" "$O/ntdll.lib"
+$LINK /entry:DllMain /base:0xC0800000 /out:"$O/MSVCRT.DLL" /implib:"$O/msvcrt.lib" $objs $expf "$O/kernel32.lib" "$O/ntdll.lib" \
+    /export:_CxxThrowException /export:PxCxxThrowCopy
 # stage 67: Windows sockets on Proxima's TCP; ordinals as in Windows (programs import some by number)
 $CC -fno-builtin -c win/ws2_32.c -o "$O/obj/ws2_32.o"
 ords="/export:accept,@1 /export:bind,@2 /export:closesocket,@3 /export:connect,@4 /export:getpeername,@5 \

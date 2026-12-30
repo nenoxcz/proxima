@@ -2770,10 +2770,47 @@ Microsoft의 STL 소스로 직접 빌드해 넣었다. llama.cpp의 윈도우 �
   범위 86~117과 69~96이 겹침). 데스크톱이 없으면 새 커널 코드는 1초에 한 번 화면 그리기에서 확인 하나, 콘솔 줄바꿈마다 호출 하나, 드문 시스템 콜 경로 (`sys_other`)에서 번호 비교 하나뿐.
 
 
+## 69단계: C++ 예외 처리 (Throw Hop)
+
+윈도우 프로그램의 `throw`가 이제 `catch`에 닿는다. 67단계까지는 `_CxxThrowException`이 메시지를 내고 프로그램을 끝냈다.
+커널은 바꾸지 않았고, 모두 우리 `KERNEL32.DLL`과 `MSVCRT.DLL` 안에서 한다 (마이크로소프트가 문서로 밝힌 x64 예외 처리 규칙과
+컴파일러가 만드는 표의 모양을 보고 직접 씀).
+
+- **스택 되감기** (`win/unwind.c`, kernel32): 모듈의 예외 표 (`.pdata`의 RUNTIME_FUNCTION)에서 함수를 찾고 (`RtlLookupFunctionEntry`),
+  UNWIND_INFO의 코드 (push, 할당, 프레임 레지스터, 레지스터·XMM 저장, 사슬로 이은 표, 버전 2의 에필로그 표시)를 거꾸로 따라
+  호출한 쪽의 레지스터를 되살린다 (`RtlVirtualUnwind`). `RtlCaptureContext`, `RtlRestoreContext`, `RtlUnwindEx`, `RtlUnwind`,
+  `RaiseException`, `RtlRaiseException`, `RtlCaptureStackBackTrace`, JIT용 `RtlAddFunctionTable`도 넣음.
+  - 예외 보내기: 던진 곳에서 바깥으로 프레임마다 언어 처리기를 부르고, 아무도 안 잡으면 `SetUnhandledExceptionFilter`의 필터,
+    그다음 메시지와 함께 끝냄. 우리 DLL은 되감기 표 없이 빌드하므로, 예외를 내는 함수는 어셈블리 입구에서 부른 쪽의 레지스터를
+    그대로 저장하고 거기서부터 걷는다.
+- **C++** (`win/eh.c`, msvcrt): `_CxxThrowException`, clang과 옛 Visual C++의 `__CxxFrameHandler3`, Visual C++ 2019 이후의 압축된 표
+  `__CxxFrameHandler4`, `/GS` 처리기 (`__GSHandlerCheck_EH4` 등).
+  - 상태 번호로 지금 살아 있는 지역 객체를 알고 소멸자를 부름. catch 고르기 (형 이름, 참조, 포인터, `const`, `catch (...)`),
+    catch 객체 만들기 (값이면 복사 생성자, 가상 기반 클래스가 있는 포인터 조정 포함).
+  - catch 블록은 윈도우처럼 던진 프레임 위에서 돈다. 던진 객체가 던진 함수의 스택에 있어도 catch가 끝날 때까지 안전하고,
+    끝나면 소멸자를 부름. catch 블록 안의 `throw;`, catch 안의 try, catch에서 새로 던지기 (처음 객체는 그때 소멸)도 됨.
+  - `std::uncaught_exceptions`, `std::current_exception`·`rethrow_exception`·`make_exception_ptr` (객체를 복사해 둠,
+    `win/stl/px_excptptr.cpp`), `noexcept` 함수에서 나가는 예외는 `std::terminate`.
+  - 못 잡은 예외: 형 이름과 `what()`을 보여 주고 종료 코드 3 (윈도우의 abort와 같은 값).
+- **SEH**: `__C_specific_handler`로 `__try`/`__except` (필터 함수, 예외 코드)와 `__finally` (되감길 때 실행).
+- **시험**: `win/tests/ehtest.cpp` (clang으로 msvc 대상 빌드, `win/tests/build_eh.sh`): int, 클래스, 200단 재귀, `catch (...)`,
+  다시 던지기, catch 안의 try, catch에서 던지기 (같은 함수와 호출한 쪽), 값으로 잡기, 다이아몬드 상속 포인터, STL이 던지는
+  `out_of_range`·`invalid_argument` (우리 MSVCP140 안에서 던짐), `exception_ptr`, 다른 스레드, SEH, 되감는 중의
+  `uncaught_exceptions`, 연속 2000번: 30개 모두 1·4코어에서 통과하고 남은 객체 0. `ehfail.exe`는 못 잡은 예외의 메시지와 종료 코드 3.
+- **llama.cpp b13773** (Visual C++, `__CxxFrameHandler4`): `-fit off` 없이 돎. 시작할 때 메모리에 맞추는 단계가 예외를 던지고 스스로
+  잡은 뒤 ("failed to fit params ... abort" 경고) 67단계와 같은 글을 만든다 (1·4코어).
+- 66·67단계 윈도우 프로그램 (hello, wtest, wcs, Lua, jq, ripgrep, 없는 import, DLL 시험)은 결과가 같음.
+- **속도** (cmp, `/EFI/NODESK` 이미지로 68단계 이미지와 번갈아 6번씩, TPM 없음): 커널이 그대로라 차이는 흔들림뿐이다. 홈 1코어
+  24/24, 홈 4코어 24/24, root 1코어 24/24 항목이 겹친다 (홈 1코어 stat 중앙값 4.04 → 3.42 µs, 홈 4코어 stat 4.08 → 3.72 µs,
+  root 4 MB 닫기 258.5 → 259 MB/s). 계정·홈 암호화 시험 (1·4코어), 등록·앱 시험, 전원 끊기 검사 (5521번 × 2, 1·4코어, 깨짐 0)도 68단계와 같다.
+- 안 되는 것: 하드웨어 예외 (`__try` 안의 잘못된 메모리 접근, 0으로 나누기)는 아직 프로그램에 전달되지 않고 커널이 프로그램을
+  끝냄. 벡터 예외 처리기 (`AddVectoredExceptionHandler`)는 부르지 않음. 에필로그 한가운데에서 되감기 (비동기 예외에만 필요)는
+  없음. Rust 패닉은 같은 C++ 길을 쓰지만 Rust 프로그램으로는 시험하지 못함 (여기 Rust에 msvc 대상이 없음).
+
 ## 다음 단계
 
-1. 윈도우 층 (67단계 다음): 구조적 예외 (SEH)와 스택 되감기 (C++ 예외, Rust 패닉), `CreateProcess`와 파이프,
-   키보드 입력 (stdin), DNS, 우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
+1. 윈도우 층 (69단계 다음): `CreateProcess`와 파이프, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+   우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,
    시스템 파일의 지도와 되돌리기 막기),

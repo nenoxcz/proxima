@@ -78,6 +78,7 @@ typedef struct {
     char errbuf[96];
     char tmbuf[64];
     uint8_t tm[36];
+    void* ehp;                       // stage 69: exceptions (eh.c)
 } tdata_t;
 static DWORD tslot = 0xFFFFFFFF;
 static tdata_t tdata0;
@@ -1950,43 +1951,15 @@ EXPORT __attribute__((noreturn)) void _wassert(const wchar_t* msg, const wchar_t
 EXPORT __attribute__((noreturn)) void _purecall(void) { fputs("pure virtual function call\n", &_iob[2]); abort(); }
 EXPORT void _invalid_parameter_noinfo(void) {}
 EXPORT __attribute__((noreturn)) void _invalid_parameter_noinfo_noreturn(void) { abort(); }
-EXPORT int __uncaught_exception(void) { return 0; }
+
 
 // Structured exceptions are not delivered yet (no fault reaches a program's handlers),
 // so these handlers are never really called; they answer "keep searching".
-EXPORT int __C_specific_handler(void* rec, void* frame, void* ctx, void* disp) { (void)rec; (void)frame; (void)ctx; (void)disp; return 1; }
-EXPORT int __CxxFrameHandler3(void* rec, void* frame, void* ctx, void* disp) { (void)rec; (void)frame; (void)ctx; (void)disp; return 1; }
-EXPORT int __CxxFrameHandler(void* rec, void* frame, void* ctx, void* disp) { (void)rec; (void)frame; (void)ctx; (void)disp; return 1; }
 EXPORT int _XcptFilter(unsigned long code, void* p) { (void)code; (void)p; return 0; }
 EXPORT int __CppXcptFilter(unsigned long code, void* p) { (void)code; (void)p; return 0; }
 // Stage 67: says what was thrown (the type, and what() for a std::exception), from
 // MSVC's throw information: ThrowInfo -> CatchableTypeArray -> CatchableType ->
 // TypeDescriptor, all as offsets from the throwing module's base
-EXPORT __attribute__((noreturn)) void _CxxThrowException(void* obj, void* info) {
-    fputs("\nA C++ exception was thrown, and Proxima does not deliver them yet.\n", &_iob[2]);
-    const pxwin_mod_t* m = info ? PxModuleOf((uint64_t)info) : NULL;
-    if (m) {
-        const uint8_t* base = (const uint8_t*)m->base;
-        const int32_t* ti = (const int32_t*)info;
-        const int32_t* cta = ti[3] ? (const int32_t*)(base + ti[3]) : NULL;
-        int is_std = 0;
-        const char* first = NULL;
-        for (int i = 0; cta && i < cta[0] && i < 32; i++) {
-            const int32_t* ct = (const int32_t*)(base + cta[1 + i]);
-            const char* name = (const char*)(base + ct[1] + 16);
-            if (!first) first = name;
-            if (!strcmp(name, ".?AVexception@std@@")) is_std = 1;
-        }
-        if (first) { fputs("  type: ", &_iob[2]); fputs(first, &_iob[2]); fputs("\n", &_iob[2]); }
-        if (is_std && obj) {
-            typedef const char* (*what_t)(void*);
-            void** vt = *(void***)obj;
-            const char* w = ((what_t)vt[1])(obj);
-            if (w) { fputs("  what: ", &_iob[2]); fputs(w, &_iob[2]); fputs("\n", &_iob[2]); }
-        }
-    }
-    _exit(3);
-}
 
 // command line: Windows rules for quotes and backslashes
 static int split_args(const char* cl, char** out, char* buf) {
@@ -2475,19 +2448,23 @@ EXPORT int __fpclassify(double a) { return __builtin_fpclassify(0x100, 0x500, 0x
 EXPORT double _cabs(struct { double x, y; } c) { return hypot(c.x, c.y); }
 EXPORT double _j0(double x) { double j0(double); return j0(x); }
 
+// ---------------------------------------------------------------- stage 69: exceptions
+#include "eh.c"
+
 // ---------------------------------------------------------------- the DLL's start
 EXPORT BOOL DllMain(void* inst, DWORD reason, void* reserved) {
     (void)inst; (void)reserved;
     if (reason == 2 || reason == 3) {        // a thread starts or ends
         if (reason == 3 && tslot != 0xFFFFFFFF) {
-            void* t = TlsGetValue(tslot);
-            if (t) { TlsSetValue(tslot, 0); free(t); }
+            tdata_t* t = (tdata_t*)TlsGetValue(tslot);
+            if (t) { TlsSetValue(tslot, 0); if (t->ehp) PxHeapFree(t->ehp); PxHeapFree(t); }
         }
         return TRUE;
     }
     if (reason != 1) { if (reason == 0) fflush(0); return TRUE; }
     ctype_init();
     tdata0.rnd = 1;
+    PxSetEhHook((uint64_t)px_catch_ret, (void*)eh_hook, (void*)eh_say);
     tslot = TlsAlloc();
     InitializeCriticalSection(fdlock);
     InitializeCriticalSection(ioblock);

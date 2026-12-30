@@ -302,7 +302,7 @@ $(BUILD)/sb/OVMF_VARS_SB.fd: $(SB_KEY)
 # Stage 66 (Win Hop): the Windows layer. Our NTDLL.DLL, KERNEL32.DLL and
 # MSVCRT.DLL (win/), built as Windows DLLs with clang and lld-link; the kernel
 # (kernel/sched/pe.c) maps them under every .exe it starts.
-WIN_SRC := win/build.sh win/pxw.h abi/pxwin.h win/ntdll.c win/kernel32.c win/msvcrt.c \
+WIN_SRC := win/build.sh win/pxw.h abi/pxwin.h win/ntdll.c win/kernel32.c win/msvcrt.c win/unwind.c win/eh.c win/pxeh.h \
            $(wildcard win/crt/include/*.h) $(wildcard win/crt/musl/*.c) $(wildcard win/crt/musl/math/*.c) $(wildcard win/crt/musl/math/*.h)
 # (MSVCP140.DLL needs clang 20 and the mingw-w64 C headers; without them the image has no C++ library)
 HAVE_MSSTL := $(shell command -v clang++-20 >/dev/null 2>&1 && test -f /usr/x86_64-w64-mingw32/include/wchar.h && echo 1)
