@@ -1,0 +1,20 @@
+# A script for run.sh: times are made up, so a run takes a moment.
+#   wait MS        let MS milliseconds pass
+#   move X Y       the pointer goes to X, Y
+#   down / up      the button
+#   type TEXT      keys (~ is Enter)
+#   shot NAME      save the screen as NAME.ppm
+#   end            stop
+# NOUSERS=1 in the environment: a disk without accounts.
+wait 300
+shot lock
+type a
+wait 600
+shot password
+type secret~
+wait 1200
+shot desktop
+move 640 760
+wait 400
+shot dock
+end

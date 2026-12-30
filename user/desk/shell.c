@@ -4,17 +4,19 @@
 // desktop.jsx, overlays.jsx); where Proxima has no such thing yet (sound,
 // a battery, the AI apps) the design's control is left out or says so.
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "desk.h"
 #include "../proxima.h"
+#include "lock.h"
 
 float text_tnum(int f, float size, float x, float y, col_t c, const char* s, float ls);
 float text_tnum_w(int f, float size, const char* s, float ls);
 float font_line(int f, float size);
 
-prefs_t P = { 0, 0, 0, 0, 0, 0, 100, 0, 540 };
+prefs_t P = { 0, 0, 0, 0, 0, 0, 100, 0, 540, 0, 0, 0 };
 theme_t T;
 int mouse_x = SW / 2, mouse_y = SH / 2;
 
@@ -37,16 +39,43 @@ void theme_apply(void) {
         if (P.tone == 1) { T.glass_bg = RGBA(238, 244, 252, 153); T.dock_bg = RGBA(232, 240, 251, 117); }
         if (P.tone == 2) { T.glass_bg = RGBA(255, 255, 255, 235); T.window_bg = RGBA(252, 252, 253, 250); T.dock_bg = RGBA(255, 255, 255, 204); T.menubar_bg = RGBA(255, 255, 255, 217); }
     }
+    // Teal (stage 70, after CachyOS's desktops): a teal accent on the Nord
+    // palette's greys (Nord, MIT, Arctic Ice Studio): polar night when dark,
+    // snow storm when light
+    if (P.palette == 1) {
+        int a = P.tone == 2 ? 245 : 0;
+        if (P.theme == 0) {
+            T.accent = HEX(0x1fc7a2); T.accent_soft = RGBA(31, 199, 162, 46);
+            T.text = HEX(0xeceff4); T.muted = HEX(0xa9b1c1); T.faint = HEX(0x6f7890);
+            T.surface = HEX(0x2e3440); T.surface2 = HEX(0x3b4252); T.surface3 = HEX(0x434c5e);
+            T.glass_bg = RGBA(46, 52, 64, a ? a : 150); T.glass_strong = RGBA(46, 52, 64, a ? a : 205);
+            T.window_bg = RGBA(41, 46, 57, a ? 250 : 214); T.titlebar = RGBA(59, 66, 82, 160);
+            T.menubar_bg = RGBA(36, 41, 51, a ? 217 : 150); T.dock_bg = RGBA(46, 52, 64, a ? 209 : 112);
+            T.track = RGBA(216, 222, 233, 41);
+        } else {
+            T.accent = HEX(0x13a386); T.accent_soft = RGBA(19, 163, 134, 36);
+            T.text = HEX(0x2e3440); T.muted = HEX(0x5e6779); T.faint = HEX(0x8a93a5);
+            T.surface = HEX(0xeceff4); T.surface2 = HEX(0xe5e9f0); T.surface3 = HEX(0xd8dee9);
+            T.glass_bg = RGBA(236, 239, 244, a ? a : 165); T.glass_strong = RGBA(236, 239, 244, a ? a : 205);
+            T.window_bg = RGBA(236, 239, 244, a ? 250 : 222); T.titlebar = RGBA(229, 233, 240, 185);
+            T.menubar_bg = RGBA(236, 239, 244, a ? 217 : 135); T.menubar_text = HEX(0x2e3440); T.dock_bg = RGBA(236, 239, 244, a ? 204 : 115);
+        }
+    }
 }
 
 // --- Settings, kept on the disk --------------------------------------------------
+#ifdef DESK_HOST   // the build machine's test (host/): next to the shots
+static const char* PREF_PATHS[] = { "desk.cfg", "desk.cfg" };
+#else
 static const char* PREF_PATHS[] = { "/APPS/PROXIMA.DESKTOP/DESK.CFG", "/DESK.CFG" };
+#endif
 void prefs_load(void) {
     for (int i = 0; i < 2; i++) {
         FILE* f = fopen(PREF_PATHS[i], "rb");
         if (!f) continue;
-        prefs_t p;
-        if (fread(&p, 1, sizeof p, f) == sizeof p && p.bright >= 20 && p.bright <= 100) P = p;
+        prefs_t p = P;   // a file from before stage 70 is shorter: the rest stays as it was
+        size_t n = fread(&p, 1, sizeof p, f);
+        if (n >= offsetof(prefs_t, lockclk) && p.bright >= 20 && p.bright <= 100) P = p;
         fclose(f);
         return;
     }
@@ -65,6 +94,33 @@ void prefs_save(void) {
 static rect_t dirty;
 void damage(rect_t r) { dirty = rect_or(dirty, rect_and(r, R(0, 0, SW, SH))); }
 void damage_all(void) { dirty = R(0, 0, SW, SH); }
+
+// --- Motion (stage 70) ------------------------------------------------------------
+// Things that move are worked out once per frame from the time; while any
+// moves, the loop draws about 60 frames a second, and sleeps otherwise.
+static uint64_t t_now, t_prev;
+static int busy;                     // something is moving: another frame soon
+static float clamp01(float t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
+static float ease_out(float t) { t = clamp01(t); float u = 1 - t; return 1 - u * u * u; }
+static float ease_io(float t) { t = clamp01(t); return t < 0.5f ? 4 * t * t * t : 1 - powf(-2 * t + 2, 3) / 2; }
+// a little past the end and back, like a spring
+static float ease_back(float t) { t = clamp01(t); float c = 1.4f, u = t - 1; return 1 + (c + 1) * u * u * u + c * u * u; }
+static int dur(int ms) { return P.motion ? 1 : ms; }
+// v moves toward target, most of the way in about tau ms
+static float approach(float v, float target, float tau) {
+    float dt = (float)(t_now - t_prev);
+    if (P.motion) return target;
+    if (dt > 120) dt = 120;
+    float k = 1 - expf(-dt / tau);
+    v += (target - v) * k;
+    if (fabsf(target - v) < 0.002f) return target;
+    busy = 1;
+    return v;
+}
+static rect_t lerp_rect(rect_t a, rect_t b, float e) {
+    return R((int)lroundf(a.x + (b.x - a.x) * e), (int)lroundf(a.y + (b.y - a.y) * e),
+             (int)lroundf(a.w + (b.w - a.w) * e), (int)lroundf(a.h + (b.h - a.h) * e));
+}
 
 // --- State ----------------------------------------------------------------------
 #define MAXWIN 12
@@ -87,6 +143,7 @@ static int buttons;
 float cpu_hist_pub[40];
 #define cpu_hist cpu_hist_pub
 static char clock_s[16], date_short[32], date_long[48];
+static char lock_s[8];                 // "9:41" for the lock screen
 static int last_min = -1;
 
 typedef struct { int app; char title[48]; char body[96]; uint64_t at; } note_t;
@@ -136,9 +193,120 @@ static void raise_win(win_t* w) {
     damage(R(0, 0, SW, 30));
 }
 
+static win_t* win_by_id(int id);
+
+// --- Windows on the move (stage 70) ---------------------------------------------------
+// A window that opens, closes, goes to the dock or comes back is drawn once
+// into a picture, and the picture moves (and fades) while the real window waits.
+enum { WA_OPEN, WA_CLOSE, WA_MIN, WA_RESTORE, WA_ZOOM };
+typedef struct { int on, kind, id; plutovg_surface_t* snap; rect_t a, b, last; float k; uint64_t t0; int ms, w0, h0; } wan_t;
+static wan_t wan[6];
+static void draw_window(win_t* w, int focused);
+static rect_t dock_icon_of(int app);
+
+static rect_t shrink(rect_t r, float k) { int w = (int)(r.w * k), h = (int)(r.h * k); return R(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h); }
+static rect_t wan_bounds(rect_t r) { return R(r.x - 70, r.y - 50, r.w + 140, r.h + 150); }
+
+static plutovg_surface_t* snap_win(win_t* w) {
+    rect_t r = win_rect(w), keep = clip;
+    clip = rect_and(r, R(0, 0, SW, SH));
+    plutovg_canvas_save(cv);
+    plutovg_canvas_clip_rect(cv, (float)clip.x, (float)clip.y, (float)clip.w, (float)clip.h);
+    blit_surface(wall, 0, 0);
+    draw_window(w, 1);
+    plutovg_canvas_restore(cv);
+    clip = keep;
+    damage(r);
+    return snap_rect(r, 14);
+}
+
+static void wan_start(win_t* w, int kind, rect_t from) {
+    if (P.motion) return;
+    wan_t* a = NULL;
+    for (int i = 0; i < 6; i++) if (wan[i].on && wan[i].id == w->id) a = &wan[i];
+    if (a) { damage(wan_bounds(a->last)); plutovg_surface_destroy(a->snap); a->on = 0; }
+    for (int i = 0; i < 6 && !a; i++) if (!wan[i].on) a = &wan[i];
+    if (!a) return;
+    rect_t r = win_rect(w), ic = dock_icon_of(w->app);
+    a->kind = kind;
+    a->id = w->id;
+    a->t0 = now_ms();
+    a->w0 = r.w; a->h0 = r.h;
+    switch (kind) {
+    case WA_OPEN: a->a = rect_empty(ic) ? shrink(r, 0.9f) : ic; a->b = r; a->ms = 300; break;
+    case WA_RESTORE: a->a = rect_empty(ic) ? shrink(r, 0.9f) : ic; a->b = r; a->ms = 320; break;
+    case WA_MIN: a->a = r; a->b = rect_empty(ic) ? shrink(r, 0.1f) : ic; a->ms = 340; break;
+    case WA_CLOSE: a->a = r; a->b = shrink(r, 0.92f); a->ms = 170; break;
+    default: a->a = from; a->b = r; a->ms = 260; break;
+    }
+    a->snap = snap_win(w);
+    a->last = a->a;
+    a->k = kind == WA_OPEN || kind == WA_RESTORE ? 0.25f : 1;
+    a->on = 1;
+    if (kind != WA_CLOSE && kind != WA_MIN) w->hide = 1;
+    busy = 1;
+}
+
+static void wan_step(void) {
+    for (int i = 0; i < 6; i++) {
+        wan_t* a = &wan[i];
+        if (!a->on) continue;
+        float t = (float)(t_now - a->t0) / a->ms;
+        win_t* w = win_by_id(a->id);
+        damage(wan_bounds(a->last));
+        if (t >= 1 || (a->kind != WA_CLOSE && a->kind != WA_MIN && !w)) {
+            a->on = 0;
+            plutovg_surface_destroy(a->snap);
+            a->snap = NULL;
+            if (w) { w->hide = 0; damage(win_bounds(w)); }
+            continue;
+        }
+        busy = 1;
+        float e = a->kind == WA_MIN ? ease_io(t) : ease_out(t);
+        a->last = lerp_rect(a->a, a->b, e);
+        a->k = a->kind == WA_OPEN || a->kind == WA_RESTORE ? 0.25f + 0.75f * ease_out(t * 1.6f)
+             : a->kind == WA_MIN ? 1 - 0.8f * e : a->kind == WA_CLOSE ? 1 - e : 1;
+        damage(wan_bounds(a->last));
+    }
+}
+
+static void wan_draw(void) {
+    for (int i = 0; i < 6; i++) {
+        wan_t* a = &wan[i];
+        if (!a->on || !a->snap) continue;
+        rect_t c = a->last;
+        if (rect_empty(rect_and(wan_bounds(c), clip))) continue;
+        shadow_fit((float)c.x, (float)c.y, (float)c.w, (float)c.h, a->w0, a->h0, 14, 30, 90, -20, RGBA(0, 0, 0, P.theme ? 102 : 179), a->k);
+        draw_fit(a->snap, (float)c.x, (float)c.y, (float)c.w, (float)c.h, a->k);
+    }
+}
+
+static void win_minimize(win_t* w) {
+    if (w->min) return;
+    wan_start(w, WA_MIN, R(0, 0, 0, 0));
+    w->min = 1;
+    damage_all();
+}
+static void win_zoom(win_t* w) {
+    rect_t from = win_rect(w);
+    w->max = !w->max;
+    wan_start(w, WA_ZOOM, from);
+    damage_all();
+}
+
+static uint64_t dk_bounce[A_COUNT];   // when an app's dock icon started to bounce
+
 void open_app(int app) {
     for (int i = 0; i < nwin; i++)
-        if (wins[i].app == app) { wins[i].min = 0; raise_win(&wins[i]); damage(win_bounds(&wins[i])); overlay = OV_NONE; damage_all(); return; }
+        if (wins[i].app == app) {
+            int was_min = wins[i].min;
+            wins[i].min = 0;
+            raise_win(&wins[i]);
+            overlay = OV_NONE;
+            if (was_min) wan_start(&wins[i], WA_RESTORE, R(0, 0, 0, 0));
+            damage_all();
+            return;
+        }
     if (nwin == MAXWIN) return;
     win_t* w = &wins[nwin];
     memset(w, 0, sizeof *w);
@@ -156,10 +324,13 @@ void open_app(int app) {
     nwin++;
     if (app == A_FINDER) strcpy(w->path, "/");
     overlay = OV_NONE;
+    dk_bounce[app] = P.motion ? 0 : now_ms();
+    wan_start(w, WA_OPEN, R(0, 0, 0, 0));
     damage_all();
 }
 
 static void close_win(int i) {
+    wan_start(&wins[i], WA_CLOSE, R(0, 0, 0, 0));
     app_close(&wins[i]);
     damage(win_bounds(&wins[i]));
     memmove(&wins[i], &wins[i + 1], sizeof wins[0] * (size_t)(nwin - i - 1));
@@ -225,6 +396,7 @@ static int clock_tick(void) {
     if (mi == last_min) return 0;
     last_min = mi;
     snprintf(clock_s, sizeof clock_s, "%d:%02d %s", h % 12 ? h % 12 : 12, mi, h < 12 ? "AM" : "PM");
+    snprintf(lock_s, sizeof lock_s, "%d:%02d", h % 12 ? h % 12 : 12, mi);
     snprintf(date_short, sizeof date_short, "%.3s, %.3s %d", WD[wd], MO[mo], d);
     snprintf(date_long, sizeof date_long, "%s, %s %d", WD[wd], MO[mo], d);
     return 1;
@@ -283,7 +455,7 @@ static void go_place(const char* path) {
 static void menu_act(int a) {
     win_t* f = front();
     int fi = f ? (int)(f - wins) : -1;
-    if (a == 1 && f) { f->min = 1; damage_all(); }
+    if (a == 1 && f) win_minimize(f);
     else if (a == 2 && f) close_win(fi);
     else if (a == 3) open_app(A_SETTINGS);
     else if (a == 4) lock_now();
@@ -297,8 +469,8 @@ static void menu_act(int a) {
     else if (a == 31) go_place("/APPS");
     else if (a == 32) go_place("/HOME");
     else if (a == 33) go_place("/EFI");
-    else if (a == 40 && f) { f->min = 1; damage_all(); }
-    else if (a == 41 && f) { f->max = !f->max; damage_all(); }
+    else if (a == 40 && f) win_minimize(f);
+    else if (a == 41 && f) win_zoom(f);
     else if ((a == 42 || a == 43) && f) {
         int l = dock_rail(), w = (SW - l - 12) / 2;
         f->max = 0; f->x = l + (a - 42) * (w + 6); f->y = 34; f->w = w; f->h = SH - dock_foot();
@@ -426,65 +598,164 @@ static int dock_items(int* out) {
 }
 static int running(int app) { for (int i = 0; i < nwin; i++) if (wins[i].app == app) return 1; return 0; }
 
+// The dock's layout as drawn now. The bottom dock magnifies like macOS's:
+// icons near the pointer grow (most 1.5 times) and push the others aside.
+#define DK_MAX 14
+static float dk_scale[DK_MAX];        // each slot's size now (1 = 50 px)
+static float tip_a;                   // the tip's fade
+static int tip_i = -1;
+static int dk_press = -1;
+static uint64_t dk_press_t;
+static int dock_mag_on(void) { return P.dock == 0; }
+
 static rect_t dock_rect(void) {
     int it[12], n = dock_items(it);
     if (P.dock == 1) return R(0, SH - 62, SW, 62);
-    int len = 10 + n * 50 + (n - 1 + 2) * 8 + 1 + 4 + 50 + 10;
-    if (P.dock == 2) return R(10, 30 + (SH - 30 - len) / 2, 70, len);
-    return R((SW - len) / 2, SH - 10 - 70, len, 70);
+    if (P.dock == 2) {
+        int len = 10 + (n + 1) * 50 + n * 8 + 13 + 10;
+        return R(10, 30 + (SH - 30 - len) / 2, 70, len);
+    }
+    float len = 10 + 10 + (n - 1) * 8 + 21;
+    for (int i = 0; i <= n && i < DK_MAX; i++) len += 50 * (dk_scale[i] > 0 ? dk_scale[i] : 1);
+    int l = (int)lroundf(len);
+    return R((SW - l) / 2, SH - 10 - 70, l, 70);
+}
+// the dock without magnification (the pointer's place is measured on it)
+static float dock_base_cx(int i, int n) {
+    float len = 10 + 10 + (n + 1) * 50 + (n - 1) * 8 + 21, x0 = (SW - len) / 2 + 10;
+    return x0 + i * 58 + (i == n ? 13 : 0) + 25;
 }
 static rect_t dock_slot(int i, int n) {   // i == n: Launchpad
     rect_t d = dock_rect();
-    int step = 58, extra = i == n ? 8 + 1 + 4 + 8 : 0;
     if (P.dock == 1) {
         int len = n * 50 + (n + 1) * 6 + 1 + 4 + 50, x0 = (SW - len) / 2;
         return R(x0 + i * 56 + (i == n ? 6 + 1 + 4 + 6 : 0), d.y + 6, 50, 50);
     }
-    if (P.dock == 2) return R(d.x + 10, d.y + 10 + i * step + extra, 50, 50);
-    return R(d.x + 10 + i * step + extra, d.y + 8, 50, 50);
+    if (P.dock == 2) return R(d.x + 10, d.y + 10 + i * 58 + (i == n ? 13 : 0), 50, 50);
+    float x = d.x + 10;
+    for (int k = 0; k < i && k < DK_MAX; k++) x += 50 * (dk_scale[k] > 0 ? dk_scale[k] : 1) + (k == n - 1 ? 21 : 8);
+    float sz = 50 * (i < DK_MAX && dk_scale[i] > 0 ? dk_scale[i] : 1);
+    return R((int)lroundf(x), (int)lroundf(d.y + 8 + 50 - sz), (int)lroundf(sz), (int)lroundf(sz));
+}
+static rect_t dock_icon_of(int app) {
+    int it[12], n = dock_items(it);
+    for (int i = 0; i < n; i++) if (it[i] == app) return dock_slot(i, n);
+    return R(0, 0, 0, 0);
+}
+static rect_t dock_damage(void) { rect_t d = dock_rect(); return R(d.x - 90, d.y - 80, d.w + 180, d.h + 120); }
+
+// once a frame: the sizes toward the pointer, the bounce, the tip
+static void dock_step(void) {
+    int it[12], n = dock_items(it);
+    rect_t before = dock_damage();
+    int moved = 0;
+    int near = !locked && overlay != OV_LAUNCH && !drag && dock_mag_on() && mouse_y >= SH - 10 - 70 - 40
+               && mouse_x > dock_base_cx(0, n) - 60 && mouse_x < dock_base_cx(n, n) + 60;
+    for (int i = 0; i <= n && i < DK_MAX; i++) {
+        float target = 1;
+        if (P.dock == 0 && near) {
+            float u = fabsf(mouse_x - dock_base_cx(i, n)) / 150.f;
+            if (u < 1) target = 1 + 0.5f * (1 + cosf((float)M_PI * u)) / 2;
+        } else if (P.dock != 0 && hover_dock == i) target = 1.06f;
+        if (dk_scale[i] <= 0) dk_scale[i] = 1;
+        float v = approach(dk_scale[i], target, 45);
+        if (v != dk_scale[i]) moved = 1;
+        dk_scale[i] = v;
+    }
+    for (int k = 0; k < A_COUNT; k++)
+        if (dk_bounce[k]) {
+            if (t_now - dk_bounce[k] > 900) dk_bounce[k] = 0;
+            moved = 1;
+            busy = 1;
+        }
+    if (dk_press >= 0 && t_now - dk_press_t > 180) { dk_press = -1; moved = 1; }
+    else if (dk_press >= 0) busy = 1;
+    float ta = approach(tip_a, hover_dock >= 0 ? 1 : 0, 50);
+    if (ta != tip_a) moved = 1;
+    tip_a = ta;
+    if (hover_dock >= 0) tip_i = hover_dock;
+    if (moved) { damage(before); damage(dock_damage()); }
+}
+
+static void dock_icon(int app_or_pad, float x, float y, float sz) {
+    float rr = sz * (P.icons == 0 ? 0.24f : P.icons == 1 ? 0.14f : 0.5f);
+    if (app_or_pad >= 0) app_icon(app_or_pad, x, y, sz, -1);
+    else {
+        grad_rrect(x, y, sz, sz, rr, HEX(0x8a8f99), HEX(0x5a606a), 160);
+        float g = sz * 0.52f;
+        icon("grid", x + (sz - g) / 2, y + (sz - g) / 2, g, 2, HEX(0xFFFFFF));
+    }
+    // a glass edge: light along the top fading out, a little shade at the bottom
+    plutovg_gradient_stop_t st[4] = { { 0, { 1, 1, 1, 0.38f } }, { 0.45f, { 1, 1, 1, 0 } }, { 0.6f, { 0, 0, 0, 0 } }, { 1, { 0, 0, 0, 0.22f } } };
+    plutovg_canvas_set_linear_gradient(cv, x, y, x, y + sz, PLUTOVG_SPREAD_METHOD_PAD, st, 4, NULL);
+    plutovg_canvas_new_path(cv);
+    plutovg_canvas_round_rect(cv, x + 0.6f, y + 0.6f, sz - 1.2f, sz - 1.2f, rr - 0.6f, rr - 0.6f);
+    plutovg_canvas_set_line_width(cv, 1.2f);
+    plutovg_canvas_stroke(cv);
 }
 
 static void draw_dock(void) {
     rect_t d = dock_rect();
-    if (rect_empty(rect_and(R(d.x - 60, d.y - 60, d.w + 120, d.h + 120), clip))) return;
+    if (rect_empty(rect_and(R(d.x - 90, d.y - 80, d.w + 180, d.h + 120), clip))) return;
     int it[12], n = dock_items(it);
-    float r = P.dock == 1 ? 0 : 22;
+    float r = P.dock == 1 ? 0 : 24;
     shadow(d.x, d.y, d.w, d.h, r, 16, 50, -10, RGBA(0, 0, 0, P.theme ? 71 : 140));
     glass_rrect(d.x, d.y, d.w, d.h, r, T.dock_bg);
+    // Liquid Glass: a sheen over the top half and a bright top edge
+    if (P.tone != 2) {
+        plutovg_canvas_save(cv);
+        plutovg_canvas_new_path(cv);
+        plutovg_canvas_round_rect(cv, d.x, d.y, d.w, d.h, r, r);
+        plutovg_canvas_clip(cv);
+        grad_rrect(d.x, d.y, d.w, d.h * 0.55f, 0, RGBA(255, 255, 255, P.theme ? 70 : 34), RGBA(255, 255, 255, 0), 180);
+        plutovg_canvas_restore(cv);
+    }
     hairline_rrect(d.x, d.y, d.w, d.h, r, T.dock_border);
+    if (P.dock != 1) {
+        clip_push(R(d.x, d.y, d.w, 3));
+        stroke_rrect(d.x + 0.5f, d.y + 1, d.w - 1, d.h - 1.5f, r, 1, RGBA(255, 255, 255, P.theme ? 200 : 64));
+        clip_pop();
+    }
     for (int i = 0; i <= n; i++) {
         rect_t s = dock_slot(i, n);
-        float lift = hover_dock == i ? (P.dock == 2 ? 0 : -8) : 0, lx = hover_dock == i && P.dock == 2 ? 8 : 0;
-        float sz = hover_dock == i ? 53 : 50, off = (sz - 50) / 2;
-        if (i < n) app_icon(it[i], s.x + lx - off, s.y + lift - off, sz, -1);
-        else {
-            float rr = sz * (P.icons == 0 ? 0.24f : P.icons == 1 ? 0.14f : 0.5f);
-            grad_rrect(s.x + lx - off, s.y + lift - off, sz, sz, rr, HEX(0x8a8f99), HEX(0x5a606a), 160);
-            icon("grid", s.x + lx - off + (sz - 26) / 2, s.y + lift - off + (sz - 26) / 2, 26, 2, HEX(0xFFFFFF));
+        float sz = (float)s.w, x = (float)s.x, y = (float)s.y;
+        if (P.dock == 2 && hover_dock == i) x += 6;
+        if (P.dock == 1 && hover_dock == i) y -= 4;
+        if (i < n && dk_bounce[it[i]]) {
+            float t = (t_now - dk_bounce[it[i]]) / 300.f;
+            y -= fabsf(sinf((float)M_PI * t)) * 18 * (1 - t / 3) * (t < 3);
         }
+        // a soft shadow under the icon
+        fill_rrect(x + sz * 0.12f, y + sz * 0.9f, sz * 0.76f, sz * 0.12f, sz * 0.06f, RGBA(0, 0, 0, 40));
+        dock_icon(i < n ? it[i] : -1, x, y, sz);
+        if (dk_press == i) fill_rrect(x, y, sz, sz, sz * (P.icons == 0 ? 0.24f : P.icons == 1 ? 0.14f : 0.5f), RGBA(0, 0, 0, 80));
         if (i < n && running(it[i])) {
-            if (P.dock == 2) fill_circle(s.x - 5, s.y + 25, 2, with_alpha(T.muted, 0.9f));
-            else fill_circle(s.x + 25, s.y + 50 + 3 + 2, 2, with_alpha(T.muted, 0.9f));
+            float cx = P.dock == 2 ? s.x - 5.f : s.x + sz / 2, cy = P.dock == 2 ? s.y + sz / 2 : d.y + d.h - 5.f;
+            fill_circle(cx, cy, 4.5f, with_alpha(T.accent, 0.25f));
+            fill_circle(cx, cy, 2.2f, P.theme ? HEX(0x1d1d1f) : HEX(0xFFFFFF));
         }
         if (i == n - 1) {   // the divider before Launchpad
-            if (P.dock == 2) line_h(s.x + 3, s.y + 50 + 8 + 2, 44, T.hairline);
+            if (P.dock == 2) line_h(s.x + 3, s.y + 50 + 10, 44, T.hairline);
+            else if (P.dock == 0) line_v((int)(x + sz + 10), d.y + 14, 42, T.hairline);
             else line_v(s.x + 50 + 8 + 2, s.y + 3, 44, T.hairline);
         }
     }
-    // the tip over the item under the pointer
-    if (hover_dock >= 0 && hover_dock <= n) {
-        const char* label = hover_dock < n ? APPS[it[hover_dock]].label : "Launchpad";
-        rect_t s = dock_slot(hover_dock, n);
+    // the tip over the item under the pointer (it fades in and out)
+    if (tip_a > 0.02f && tip_i >= 0 && tip_i <= n) {
+        const char* label = tip_i < n ? APPS[it[tip_i]].label : "Launchpad";
+        rect_t s = dock_slot(tip_i, n);
         float w = text_w(F_REG, 12, label) + 20, h = 24;
-        float tx = s.x + 25 - w / 2, ty = s.y - 8 - 12 - h;
+        float tx = s.x + s.w / 2.f - w / 2, ty = s.y - 10 - h - (1 - tip_a) * -6;
         if (P.dock == 2) { tx = s.x + 58 + 12; ty = s.y + 25 - h / 2; }
-        shadow(tx, ty, w, h, 8, 24, 60, -16, RGBA(0, 0, 0, 120));
+        plutovg_canvas_save(cv);
+        plutovg_canvas_set_opacity(cv, tip_a);
+        shadow(tx, ty, w, h, 8, 24, 60, -16, RGBA(0, 0, 0, (int)(120 * tip_a)));
         glass_rrect(tx, ty, w, h, 8, T.glass_strong);
         hairline_rrect(tx, ty, w, h, 8, T.glass_border);
-        text_ls(F_REG, 12, tx + 10, ty + 5, T.text, label, -0.1f);
+        plutovg_canvas_restore(cv);
+        text_ls(F_REG, 12, tx + 10, ty + 5, with_alpha(T.text, tip_a), label, -0.1f);
     }
 }
-static rect_t dock_damage(void) { rect_t d = dock_rect(); return R(d.x - 80, d.y - 70, d.w + 160, d.h + 110); }
 
 // --- Window drawing ------------------------------------------------------------------------------
 static rect_t tl_hit[3];
@@ -505,6 +776,8 @@ static void draw_window(win_t* w, int focused) {
     plutovg_canvas_new_path(cv);
     plutovg_canvas_round_rect(cv, r.x, r.y, r.w, r.h, 14, 14);
     plutovg_canvas_clip(cv);
+    // plain fills keep inside the rounded corners too (the Terminal's dark body)
+    round_clip(r, 14);
     fill_rect(R(r.x, r.y, r.w, tb), with_alpha(T.titlebar, focused ? 1 : 0.85f));
     line_h(r.x, r.y + tb - 1, r.w, with_alpha(T.hairline_soft, 0.6f));
     // the app's body (clipped to the rounded window)
@@ -512,6 +785,7 @@ static void draw_window(win_t* w, int focused) {
     clip_push(body);
     app_draw(w, body, focused);
     clip_pop();
+    round_clip_off();
     plutovg_canvas_restore(cv);
     // inset 0 1px 0: the light top edge
     float a = focused ? 1 : 0.85f;
@@ -599,6 +873,7 @@ static void draw_spotlight(void) {
     }
 }
 
+static float launch_k = 1;   // Launchpad's icons grow in with it
 static void draw_launcher(void) {
     // the whole screen behind: blurred (40px), tinted with the accent
     blit_surface(wall_glass, 0, 0);
@@ -625,7 +900,7 @@ static void draw_launcher(void) {
         int c = i % cols, r = i / cols;
         float ix = gx + c * cw, iy = gy + r * (74 + 11 + 18 + 36);
         int hov = in_rect(R((int)ix, (int)iy, 74, 74), mouse_x, mouse_y);
-        float s = hov ? 80 : 74, o = (s - 74) / 2;
+        float s = (hov ? 80 : 74) * (0.8f + 0.2f * ease_back(launch_k)), o = (s - 74) / 2;
         app_icon(items[i], ix - o, iy - o, s, -1);
         text_c(F_MED, 13.5f, ix + 37, iy + 74 + 11, T.text, APPS[items[i]].label);
     }
@@ -702,17 +977,33 @@ static void draw_control(void) {
     text(F_REG, 12, tx + 14 + 42 + 13, y4 + 36, T.muted, "Proxima has no audio yet");
 }
 
+// Notification Center (stage 70): widgets that float over the desktop, like
+// macOS's, instead of a panel down the whole side with nothing in its lower half
+static float notif_cpu_y(void) { return 30 + 16 + 18 + 56 + 8 + 18 + 18 + 14; }
+static float notif_sys_y(void) { return notif_cpu_y() + 104 + 14; }
+static float notif_list_y(void) { return notif_sys_y() + 112 + 14; }
+static void ntile(float x, float y, float w, float h) {
+    shadow(x, y, w, h, 16, 10, 30, -6, RGBA(0, 0, 0, P.theme ? 40 : 90));
+    glass_rrect(x, y, w, h, 16, T.glass_strong);
+    hairline_rrect(x, y, w, h, 16, T.glass_border);
+}
+static void meter(float x, float y, float w, float k, col_t c) {
+    fill_rrect(x, y, w, 6, 3, T.track);
+    if (k > 0.01f) fill_rrect(x, y, w * (k > 1 ? 1 : k), 6, 3, c);
+}
+static void fmt_bytes(uint64_t b, char* out, int cap) {
+    if (b >= (1ull << 30)) snprintf(out, (size_t)cap, "%.1f GB", b / 1073741824.0);
+    else snprintf(out, (size_t)cap, "%llu MB", (unsigned long long)(b >> 20));
+}
 static void draw_notif(void) {
     rect_t r = R(SW - 340, 30, 340, SH - 30);
-    glass_rrect(r.x, r.y, r.w, r.h, 0, T.glass_bg);
-    line_v(r.x, r.y, r.h, with_alpha(T.glass_border, 0.6f));
     float x = r.x + 14, w = r.w - 28, y = r.y + 16;
-    cc_tile(x, y, w, 18 + 56 + 8 + 18 + 18);
+    ntile(x, y, w, 18 + 56 + 8 + 18 + 18);
     text_tnum(F_DISP, 52, x + w / 2 - text_tnum_w(F_DISP, 52, clock_s, -1.5f) / 2, y + 14, T.text, clock_s, -1.5f);
     text_c(F_REG, 14, x + w / 2, y + 18 + 56 + 8, T.muted, date_long);
-    y += 18 + 56 + 8 + 18 + 18 + 14;
+    y = notif_cpu_y();
     float hw = (w - 12) / 2;
-    cc_tile(x, y, hw, 104);
+    ntile(x, y, hw, 104);
     int yy, mo, d, wd, hh, mi;
     local_time(&yy, &mo, &d, &wd, &hh, &mi);
     char wds[8], ds[8];
@@ -722,7 +1013,7 @@ static void draw_notif(void) {
     text(F_SEMI, 12, x + 16, y + 16, T.muted, wds);
     text(F_SEMI, 34, x + 16, y + 32, T.accent, ds);
     text(F_REG, 12.5f, x + 16, y + 76, T.text, MO[mo]);
-    cc_tile(x + hw + 12, y, hw, 104);
+    ntile(x + hw + 12, y, hw, 104);
     text(F_SEMI, 12, x + hw + 12 + 16, y + 16, T.muted, "CPU");
     icon("cpu", x + hw + 12 + 16, y + 40, 20, 2, HEX(0x34d27b));
     char pct[8];
@@ -732,12 +1023,32 @@ static void draw_notif(void) {
     px_desk_proc_t pl[32];
     snprintf(sub, sizeof sub, "%u cores \xC2\xB7 %d programs", si.online, sys_procs(pl, 32));
     text(F_REG, 12, x + hw + 12 + 16, y + 76, T.muted, sub);
-    y += 104 + 14;
-    text(F_SEMI, 12.5f, x + 6, y + 2, T.muted, nnotes ? "Notifications" : "No notifications");
+    // the system: memory, the network, how long it has run
+    y = notif_sys_y();
+    ntile(x, y, w, 112);
+    char a[24], b2[24], line[64];
+    uint64_t used = si.mem_total > si.mem_free ? si.mem_total - si.mem_free : 0;
+    fmt_bytes(used, a, sizeof a);
+    fmt_bytes(si.mem_total, b2, sizeof b2);
+    text(F_SEMI, 12, x + 16, y + 14, T.muted, "MEMORY");
+    snprintf(line, sizeof line, "%s of %s", a, b2);
+    text_r(F_REG, 12, x + w - 16, y + 14, T.text, line);
+    meter(x + 16, y + 34, w - 32, si.mem_total ? (float)used / si.mem_total : 0, T.accent);
+    text(F_SEMI, 12, x + 16, y + 52, T.muted, "NETWORK");
+    if (si.net_up) snprintf(line, sizeof line, "%u.%u.%u.%u", si.ip >> 24, (si.ip >> 16) & 255, (si.ip >> 8) & 255, si.ip & 255);
+    else snprintf(line, sizeof line, "Not connected");
+    text_r(F_REG, 12, x + w - 16, y + 52, si.net_up ? T.text : T.muted, line);
+    uint64_t up = si.uptime_ms / 1000;
+    text(F_SEMI, 12, x + 16, y + 80, T.muted, "RUNNING FOR");
+    snprintf(line, sizeof line, "%llu:%02llu:%02llu", (unsigned long long)(up / 3600), (unsigned long long)(up / 60 % 60), (unsigned long long)(up % 60));
+    text_tnum(F_REG, 12, x + w - 16 - text_tnum_w(F_REG, 12, line, 0), y + 80, T.text, line, 0);
+    y = notif_list_y();
+    col_t hc = P.wall && P.theme ? T.text : with_alpha(HEX(0xFFFFFF), 0.9f);
+    text(F_SEMI, 12.5f, x + 6, y + 2, hc, nnotes ? "Notifications" : "No notifications");
     if (nnotes) text_r(F_SEMI, 12.5f, x + w - 6, y + 2, T.accent, "Clear");
     y += 30;
     for (int i = 0; i < nnotes && y < SH - 80; i++) {
-        cc_tile(x, y, w, 64);
+        ntile(x, y, w, 64);
         app_icon(notes[i].app, x + 13, y + 14, 36, 10);
         text(F_SEMI, 13.5f, x + 13 + 36 + 12, y + 13, T.text, notes[i].title);
         uint64_t m = (now_ms() - notes[i].at) / 60000;
@@ -771,42 +1082,158 @@ static const char* lock_name(void) {
     return si.names[i][0] ? si.names[i] : "user";
 }
 
+// The lock screen (stage 70): first the big glass clock over the photo, like
+// iOS 26 and 27; a click or a key brings the password up, and the clock
+// shrinks to the top. After 15 s with nothing typed, the clock comes back.
+static float lk_e, lk_target;          // 0: the clock, 1: the password
+static uint64_t lk_active;
+static float par_x, par_y;             // the pointer's pull on the picture, -1..1
+static int par_drawn[4];
+static lock_clock_t lclk;
+static int lock_slow;                  // a full lock frame took too long here: no parallax
+static int lk_made_now;                // this frame made the clock (it is slow once)
+static char lclk_s[16];
+static int lclk_wall = -1, lclk_mode = -1;
+// the curtain: a picture of the last frame that moves away (unlock) or fades (lock)
+static plutovg_surface_t* cur_snap;
+static uint64_t cur_t0;
+static int cur_kind;                   // 1 unlock: up and away, 2 lock: fade
+
+static float lk_top(void) { return P.lockclk ? 92 : 98; }
+static float lk_small(void) { return P.lockclk ? 0.85f : 0.40f; }
+static void lock_clock_fresh(void) {
+    if (lclk.surf && !strcmp(lclk_s, lock_s) && lclk_wall == wall_ver && lclk_mode == P.lockclk) return;
+    lock_clock_free(&lclk);
+    lk_made_now = 1;
+    if (P.lockclk) lclk = lock_clock_make(lock_s, 92, 1.0f, SW / 2.f, lk_top());
+    else lclk = lock_clock_make(lock_s, 232, 1.25f, SW / 2.f, lk_top());
+    snprintf(lclk_s, sizeof lclk_s, "%s", lock_s);
+    lclk_wall = wall_ver;
+    lclk_mode = P.lockclk;
+}
+static void lock_shifts(int* o) {
+    float k = lock_slow ? 0 : 1 - lk_e;
+    o[0] = (int)lroundf(par_x * 5 * k); o[1] = (int)lroundf(par_y * 3 * k);       // the picture
+    o[2] = (int)lroundf(-par_x * 7 * k); o[3] = (int)lroundf(-par_y * 4 * k);     // the clock
+}
+// where the password group sits (it rises in with lk_e)
+static float lk_group_y(void) { return SH - 80 - (76 + 16 + 21 + 16 + 42 + 16 + 4 + 17) + (1 - ease_out(lk_e)) * 40; }
+
 static void draw_lock(void) {
-    blit_surface(wall_lock, 0, 0);
-    fill_rect(R(0, 0, SW, SH), RGBA(0, 0, 0, 71));
+    lock_clock_fresh();
+    int o[4];
+    lock_shifts(o);
+    float e = ease_out(lk_e), sc = 1 - (1 - lk_small()) * e;
+    float cdx = (float)o[2], cdy = (float)o[3];
+    lock_scene((float)o[0], (float)o[1], &lclk, cdx, cdy, sc, 1);
+    if (lk_e > 0.004f) {
+        lock_veil(e, 0.26f * e);
+        lock_clock_draw(&lclk, cdx, cdy, sc, clamp01(e * 2.5f));
+    }
     col_t w = HEX(0xFFFFFF);
-    // top: the lock and PROXIMA OS
-    float tw = 15 + 8 + text_w(F_MED, 15, "PROXIMA OS");
-    float x = (SW - tw) / 2;
-    icon("lock", x, 70 + 2, 15, 2, with_alpha(w, 0.9f));
-    text(F_MED, 15, x + 23, 70, with_alpha(w, 0.9f), "PROXIMA OS");
-    // middle: the clock and the date
-    float cw = text_tnum_w(F_DISP, 96, clock_s, -2);
-    float mid = SH / 2.f - 70;
-    text_tnum(F_DISP, 96, (SW - cw) / 2, mid, w, clock_s, -2);
-    text_c(F_MED, 22, SW / 2.f, mid + 96 + 8, with_alpha(w, 0.92f), date_long);
-    // bottom: who, the password, the hint
-    float by = SH - 80 - (76 + 16 + 21 + 16 + 42 + 16 + 4 + 17);
-    shadow(SW / 2.f - 38, by, 76, 76, 38, 8, 30, 0, RGBA(0, 0, 0, 77));
+    // the top: a small padlock, the date over the clock
+    icon("lock", SW / 2.f - 7, 22, 14, 2, with_alpha(w, 0.85f));
+    float dy = lk_top() - 44 + cdy;
+    text_c(F_SEMI, 21, SW / 2.f + cdx, dy, with_alpha(w, 0.95f), date_long);
+    // the hint, with light running along it (like the old slide to unlock)
+    if (lk_e < 0.98f) {
+        float ha = 1 - clamp01(lk_e * 3);
+        const char* hint = si.users ? "Click or press a key to unlock" : "Click to open";
+        float hw = text_w(F_MED, 14, hint), hx = SW / 2.f - hw / 2, hy = SH - 66;
+        text(F_MED, 14, hx, hy, with_alpha(w, 0.55f * ha), hint);
+        float ph = (float)((t_now % 3600) / 2400.0);
+        if (ph < 1 && !P.motion) {
+            float bx = hx - 70 + ph * (hw + 140);
+            for (int k = 0; k < 3; k++) {
+                float bw = 90 - k * 28;
+                clip_push(R((int)(bx - bw / 2), (int)hy - 4, (int)bw, 26));
+                text(F_MED, 14, hx, hy, with_alpha(w, 0.22f * ha), hint);
+                clip_pop();
+            }
+        }
+    }
+    if (lk_e < 0.02f) return;
+    // the bottom: who, the password, the hint
+    float ga = e;
+    float by = lk_group_y();
+    shadow(SW / 2.f - 38, by, 76, 76, 38, 8, 30, 0, RGBA(0, 0, 0, (int)(77 * ga)));
+    plutovg_canvas_save(cv);
+    plutovg_canvas_set_opacity(cv, ga);
     grad_rrect(SW / 2.f - 38, by, 76, 76, 38, HEX(0x7c5cff), HEX(0x2997ff), 160);
-    icon("user", SW / 2.f - 19, by + 19, 38, 2, w);
-    text_c(F_SEMI, 17, SW / 2.f, by + 76 + 16, w, lock_name());
+    plutovg_canvas_restore(cv);
+    icon("user", SW / 2.f - 19, by + 19, 38, 2, with_alpha(w, ga));
+    text_c(F_SEMI, 17, SW / 2.f, by + 76 + 16, with_alpha(w, ga), lock_name());
     float fy = by + 76 + 16 + 21 + 16, fw = 18 + 180 + 8 + 34 + 4, fx = (SW - fw) / 2 + (lock_bad ? (float)((lock_bad % 2) ? 8 : -8) : 0);
+    plutovg_canvas_save(cv);
+    plutovg_canvas_set_opacity(cv, ga);
     glass_rrect(fx, fy, fw, 42, 21, RGBA(255, 255, 255, 46));
     hairline_rrect(fx, fy, fw, 42, 21, RGBA(255, 255, 255, 77));
+    plutovg_canvas_restore(cv);
     if (pwn) {
-        for (int i = 0; i < pwn && i < 22; i++) fill_circle(fx + 18 + 4 + i * 9, fy + 21, 3.2f, w);
+        for (int i = 0; i < pwn && i < 22; i++) fill_circle(fx + 18 + 4 + i * 9, fy + 21, 3.2f, with_alpha(w, ga));
     } else {
         const char* ph = lock_wait ? "Checking\xE2\x80\xA6" : !si.users ? "No password set" : lock_bad ? "Wrong password" : "Enter Password";
-        text(F_REG, 14, fx + 18, fy + 12, with_alpha(w, 0.7f), ph);
+        text(F_REG, 14, fx + 18, fy + 12, with_alpha(w, 0.7f * ga), ph);
     }
-    fill_circle(fx + fw - 4 - 17, fy + 21, 17, RGBA(255, 255, 255, 64));
-    icon("chevron-r", fx + fw - 4 - 17 - 9, fy + 12, 18, 2, w);
-    text_c(F_REG, 13.5f, SW / 2.f, fy + 42 + 16 + 4, with_alpha(w, 0.7f),
+    fill_circle(fx + fw - 4 - 17, fy + 21, 17, RGBA(255, 255, 255, (int)(64 * ga)));
+    icon("chevron-r", fx + fw - 4 - 17 - 9, fy + 12, 18, 2, with_alpha(w, ga));
+    text_c(F_REG, 13.5f, SW / 2.f, fy + 42 + 16 + 4, with_alpha(w, 0.7f * ga),
            si.users ? "Type your password and press Enter" : "Press Enter or click anywhere to unlock");
 }
 
+static void curtain(int kind) {
+    if (P.motion) return;
+    if (cur_snap) plutovg_surface_destroy(cur_snap);
+    cur_snap = snap_rect(R(0, 0, SW, SH), 0);
+    cur_t0 = now_ms();
+    cur_kind = kind;
+    busy = 1;
+}
+static void draw_curtain(void) {
+    if (!cur_snap) return;
+    float t = (float)(t_now - cur_t0) / (cur_kind == 1 ? 420 : 260);
+    if (cur_kind == 1) {
+        float e = ease_io(t);
+        draw_fit(cur_snap, 0, -SH * e, SW, SH, 1 - e * 0.5f);
+    } else {
+        draw_fit(cur_snap, 0, 0, SW, SH, 1 - ease_out(t));
+    }
+}
+
+static void lock_step(void) {
+    if (cur_snap) {
+        damage_all();
+        busy = 1;
+        if (t_now - cur_t0 > (uint64_t)(cur_kind == 1 ? 420 : 260)) { plutovg_surface_destroy(cur_snap); cur_snap = NULL; }
+    }
+    if (!locked) return;
+    // the password field shakes: a step every 45 ms
+    static uint64_t shake_t;
+    if (lock_bad && lock_bad < 6 && !lock_wait) { if (t_now - shake_t >= 45) { shake_t = t_now; lock_bad++; damage(R(0, SH / 2, SW, SH / 2)); } busy = 1; }
+    if (lk_target > 0 && !pwn && !lock_wait && t_now - lk_active > 15000) lk_target = 0;
+    float e = approach(lk_e, lk_target, 70);
+    if (e != lk_e) { lk_e = e; damage_all(); }
+    float tx = lk_target > 0 ? par_x : (mouse_x - SW / 2.f) / (SW / 2.f), ty = lk_target > 0 ? par_y : (mouse_y - SH / 2.f) / (SH / 2.f);
+    par_x = approach(par_x, tx, 140);
+    par_y = approach(par_y, ty, 140);
+    int o[4];
+    lock_shifts(o);
+    if (memcmp(o, par_drawn, sizeof o)) { memcpy(par_drawn, o, sizeof o); damage_all(); }
+    // the light along the hint: 30 frames a second while it runs
+    static uint64_t last_shine;
+    if (lk_e < 0.5f && !P.motion && t_now % 3600 < 2500) {
+        busy = 1;
+        if (t_now - last_shine >= 33) { last_shine = t_now; damage(R(SW / 2 - 200, SH - 72, 400, 32)); }
+    }
+}
+static void lock_wake(void) {
+    lk_active = now_ms();
+    if (lk_target < 1) { lk_target = 1; busy = 1; }
+}
+
 static void unlock(void) {
+    curtain(1);
+    lk_target = lk_e = 0;
     locked = 0;
     pwn = 0;
     memset(pw, 0, sizeof pw);
@@ -839,6 +1266,8 @@ static void lock_now(void) {
     overlay = OV_NONE;
     menu_open = -1;
     if (si.users && !si.locked) sys_type("logout\n", 7);
+    if (!locked) curtain(2);
+    lk_target = lk_e = 0;
     locked = 1;
     lock_bad = 0;
     damage_all();
@@ -848,37 +1277,75 @@ static void lock_now(void) {
 static uint32_t* scr;             // what the screen shows: the frame and the cursor
 static rect_t cur_r;
 
+// overlays, menus and the toast fade in
+static int ov_prev = -1, menu_prev = -1, toast_prev = -1;
+static uint64_t ov_t0, menu_t0, toast_t0;
+static float ov_k = 1, menu_k = 1, toast_k = 1;
+static rect_t ov_area(int ov) {
+    if (ov == OV_CONTROL) { rect_t r = cc_rect(); return R(r.x - 70, r.y - 40, r.w + 140, r.h + 130); }
+    if (ov == OV_NOTIF) return R(SW - 340, 30, 340, SH - 30);
+    if (ov == OV_SPOT) return R((SW - 580) / 2 - 70, (int)(SH * 0.16f) - 40, 580 + 140, 62 + 17 + 12 * 46 + 130);
+    if (ov == OV_LAUNCH) return R(0, 0, SW, SH);
+    return R(0, 0, 0, 0);
+}
+static void fade_step(void) {
+    if (overlay != ov_prev) { if (overlay != OV_NONE) ov_t0 = t_now; ov_prev = overlay; }
+    if (menu_open != menu_prev) { if (menu_open >= 0) menu_t0 = t_now; menu_prev = menu_open; }
+    if (toast != toast_prev) { if (toast >= 0) toast_t0 = t_now; toast_prev = toast; }
+    ov_k = ease_out((float)(t_now - ov_t0) / dur(overlay == OV_LAUNCH ? 220 : 160));
+    menu_k = ease_out((float)(t_now - menu_t0) / dur(120));
+    toast_k = ease_out((float)(t_now - toast_t0) / dur(240));
+    if (overlay != OV_NONE && ov_k < 1) { busy = 1; damage(ov_area(overlay)); }
+    if (menu_open >= 0 && menu_k < 1) { rect_t r = menu_rect(menu_open); busy = 1; damage(R(r.x - 70, r.y - 40, r.w + 140, r.h + 130)); }
+    if (toast >= 0 && toast_k < 1) { busy = 1; damage(R(SW - 340 - 60, 0, 400, 200)); }
+}
+static void faded(void (*fn)(void), rect_t area, float k) {
+    if (k >= 1) { fn(); return; }
+    uint32_t* kept = keep_rect(area);
+    fn();
+    fade_from(kept, area, k);
+}
+static void draw_launcher_in(void) { launch_k = ov_k; draw_launcher(); }
+
+uint32_t frame_us;            // the last frame's drawing time (System Monitor shows it)
 static void render(rect_t d) {
+    uint64_t t0 = now_ms();
     clip = d;
     plutovg_canvas_save(cv);
     plutovg_canvas_clip_rect(cv, (float)d.x, (float)d.y, (float)d.w, (float)d.h);
-    blit_surface(wall, 0, 0);
     if (locked) {
         draw_lock();
     } else {
+        blit_surface(wall, 0, 0);
         win_t* order[MAXWIN];
         int n = 0;
-        for (int i = 0; i < nwin; i++) if (!wins[i].min) order[n++] = &wins[i];
+        for (int i = 0; i < nwin; i++) if (!wins[i].min && !wins[i].hide) order[n++] = &wins[i];
         for (int i = 1; i < n; i++) for (int j = i; j > 0 && order[j]->z < order[j - 1]->z; j--) { win_t* t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
         win_t* f = front();
         for (int i = 0; i < n; i++) draw_window(order[i], order[i] == f);
-        if (overlay == OV_LAUNCH) draw_launcher();
-        else {
+        if (overlay == OV_LAUNCH) {
+            wan_draw();
+            faded(draw_launcher_in, R(0, 0, SW, SH), ov_k);
+        } else {
             draw_menubar();
             draw_dock();
-            draw_toast();
-            if (overlay == OV_SPOT) draw_spotlight();
-            if (overlay == OV_CONTROL) draw_control();
-            if (overlay == OV_NOTIF) draw_notif();
-            draw_menu();
+            wan_draw();
+            if (toast >= 0) faded(draw_toast, R(SW - 340 - 60, 0, 400, 200), toast_k);
+            if (overlay == OV_SPOT) faded(draw_spotlight, ov_area(OV_SPOT), ov_k);
+            if (overlay == OV_CONTROL) faded(draw_control, ov_area(OV_CONTROL), ov_k);
+            if (overlay == OV_NOTIF) faded(draw_notif, ov_area(OV_NOTIF), ov_k);
+            if (menu_open >= 0) { rect_t r = menu_rect(menu_open); faded(draw_menu, R(r.x - 70, r.y - 40, r.w + 140, r.h + 130), menu_k); }
         }
     }
+    draw_curtain();
     if (P.bright < 100) dim_rect(d, (100 - P.bright) / 180.f);
     plutovg_canvas_restore(cv);
     clip = R(0, 0, SW, SH);
+    frame_us = (uint32_t)((now_ms() - t0) * 1000);
+    if (locked && d.w == SW && d.h == SH && frame_us > 40000 && !lk_made_now) lock_slow = 1;
+    lk_made_now = 0;
 }
 
-// The arrow: white with a dark edge, 12 x 19
 static const char* ARROW[19] = {
     "X", "XX", "X.X", "X..X", "X...X", "X....X", "X.....X", "X......X", "X.......X", "X........X",
     "X.........X", "X......XXXXX", "X...X..X", "X..XX..X", "X.X  X..X", "XX   X..X", "X     X..X", "      X..X", "       XX",
@@ -923,7 +1390,7 @@ static void move_cursor(int nx, int ny) {
 static int win_at(int x, int y) {
     int best = -1;
     for (int i = 0; i < nwin; i++) {
-        if (wins[i].min || !in_rect(win_rect(&wins[i]), x, y)) continue;
+        if (wins[i].min || wins[i].hide || !in_rect(win_rect(&wins[i]), x, y)) continue;
         if (best < 0 || wins[i].z > wins[best].z) best = i;
     }
     return best;
@@ -963,11 +1430,14 @@ static void hover_update(void) {
 
 static void click(int x, int y) {
     if (locked) {
+        lk_active = now_ms();
+        if (lk_target < 1 || lk_e < 0.9f) { if (!si.users && !lock_wait) unlock(); else lock_wake(); return; }
         if (lock_wait) return;
+        float by = lk_group_y();
         // the name: the next account, when there are several
-        if (si.users > 1 && in_rect(R(SW / 2 - 120, SH - 80 - 132 + 76, 240, 30), x, y)) { lock_who = (lock_who + 1) % (si.users < 4 ? (int)si.users : 4); damage_all(); return; }
+        if (si.users > 1 && in_rect(R(SW / 2 - 120, (int)by + 76 + 8, 240, 30), x, y)) { lock_who = (lock_who + 1) % (si.users < 4 ? (int)si.users : 4); damage_all(); return; }
         if (!si.users) { unlock(); return; }
-        float fw = 18 + 180 + 8 + 34 + 4, fx = (SW - fw) / 2, fy = SH - 80 - (76 + 16 + 21 + 16 + 42 + 16 + 4 + 17) + 76 + 16 + 21 + 16;
+        float fw = 18 + 180 + 8 + 34 + 4, fx = (SW - fw) / 2, fy = by + 76 + 16 + 21 + 16;
         if (in_rect(R((int)(fx + fw - 40), (int)fy, 40, 42), x, y)) lock_submit();
         return;
     }
@@ -1016,8 +1486,9 @@ static void click(int x, int y) {
     }
     if (overlay == OV_NOTIF) {
         rect_t r = R(SW - 340, 30, 340, SH - 30);
-        if (!in_rect(r, x, y)) { overlay = OV_NONE; damage_all(); return; }
-        float cy = 30 + 16 + 18 + 56 + 8 + 18 + 18 + 14 + 104 + 14;
+        float bottom = notif_list_y() + 30 + nnotes * 78;
+        if (!in_rect(r, x, y) || y > bottom) { overlay = OV_NONE; damage_all(); return; }
+        float cy = notif_list_y();
         if (y > cy - 4 && y < cy + 20 && x > SW - 100) { nnotes = 0; toast = -1; damage_all(); }
         return;
     }
@@ -1039,6 +1510,7 @@ static void click(int x, int y) {
     if (in_rect(dock_rect(), x, y)) {
         for (int i = 0; i <= n; i++)
             if (in_rect(dock_slot(i, n), x, y)) {
+                dk_press = i; dk_press_t = now_ms(); busy = 1;
                 if (i == n) { overlay = OV_LAUNCH; queryn = 0; query[0] = 0; damage_all(); }
                 else open_app(it[i]);
                 return;
@@ -1056,11 +1528,11 @@ static void click(int x, int y) {
     rect_t r = win_rect(w);
     int tb = P.chrome ? 40 : 42;
     if (ch == 0) { close_win(wi); return; }
-    if (ch == 1) { w->min = 1; damage_all(); return; }
-    if (ch == 2) { w->max = !w->max; damage_all(); return; }
+    if (ch == 1) { win_minimize(w); return; }
+    if (ch == 2) { win_zoom(w); return; }
     if (y < r.y + tb) {
         static uint64_t last_tb; static int last_id;
-        if (last_id == id && now_ms() - last_tb < 400) { w->max = !w->max; damage_all(); last_tb = 0; return; }
+        if (last_id == id && now_ms() - last_tb < 400) { win_zoom(w); last_tb = 0; return; }
         last_tb = now_ms(); last_id = id;
         if (!w->max) { drag = 1; drag_win = id; drag_dx = x - w->x; drag_dy = y - w->y; }
         return;
@@ -1068,6 +1540,7 @@ static void click(int x, int y) {
     if (!w->max && x >= r.x + r.w - 16 && y >= r.y + r.h - 16) { drag = 2; drag_win = id; drag_w0 = w->w; drag_h0 = w->h; drag_mx = x; drag_my = y; return; }
     if (app_click(w, win_body(w), x, y, 1)) damage(win_body(w));
 }
+
 
 static win_t* win_by_id(int id) { for (int i = 0; i < nwin; i++) if (wins[i].id == id) return &wins[i]; return NULL; }
 
@@ -1103,11 +1576,17 @@ static void pointer_move(int x, int y) {
 
 static void key(char c) {
     if (locked) {
+        lk_active = now_ms();
+        if (lk_target < 1) {
+            lock_wake();
+            if (c == '\n' && !si.users) { unlock(); return; }
+            if (c == '\n' || c == '\b') return;
+        }
         if (lock_wait) return;
         if (c == '\n') lock_submit();
         else if (c == '\b') { if (pwn) pw[--pwn] = 0; }
         else if ((unsigned char)c >= 32 && pwn < 63) { pw[pwn++] = c; lock_bad = 0; }
-        damage(R(0, SH / 2, SW, SH / 2));
+        damage_all();
         return;
     }
     if (overlay == OV_SPOT || overlay == OV_LAUNCH) {
@@ -1161,7 +1640,19 @@ int main(void) {
     damage_all();
     uint64_t next_tick = now_ms();
     int prev_net = si.net_up, prev_asking = 0;
+    t_now = t_prev = now_ms();
+    busy = 0;
     for (;;) {
+        // after a quiet spell the first frame counts as one 60th of a second,
+        // so a move starts from where it was; slow frames (an emulator) skip ahead
+        uint64_t tn = now_ms();
+        t_prev = busy ? t_now : tn - 16;
+        t_now = tn;
+        busy = 0;
+        dock_step();
+        wan_step();
+        lock_step();
+        fade_step();
         if (!rect_empty(dirty)) {
             rect_t d = dirty;
             dirty = R(0, 0, 0, 0);
@@ -1171,6 +1662,7 @@ int main(void) {
         uint64_t t = now_ms();
         uint32_t wait = next_tick > t ? (uint32_t)(next_tick - t) : 0;
         if (drag || slider_drag) wait = wait > 16 ? 16 : wait;
+        if (busy) { uint32_t spent = (uint32_t)(t - t_now); wait = spent >= 15 ? 1 : wait > 15 - spent ? 15 - spent : wait; }
         int w = sys_wait(wait ? wait : 1);
         if (w == -9) break;
         if (w > 0 && (w & DESK_W_KEYS)) {
@@ -1243,9 +1735,9 @@ int main(void) {
                 if (!si.locked) unlock();
                 else { lock_bad = 1; damage_all(); }
             }
-            if (!locked && si.users && si.locked && !lock_wait) { locked = 1; damage_all(); }
+            if (!locked && si.users && si.locked && !lock_wait) { curtain(2); lk_target = lk_e = 0; locked = 1; damage_all(); }
         }
-        if (lock_bad && lock_bad < 6 && !lock_wait) { lock_bad++; damage(R(0, SH / 2, SW, SH / 2)); }
+
     }
     return 0;
 }

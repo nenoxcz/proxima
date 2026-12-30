@@ -393,6 +393,9 @@ static void monitor_draw(win_t* w, rect_t b) {
     text(F_SEMI, 12, cx[1], ty + 11, T.muted, "PID");
     text(F_SEMI, 12, cx[2], ty + 11, T.muted, "Core");
     text_r(F_SEMI, 12, cx[3], ty + 11, T.muted, "CPU");
+    char fr[48];
+    snprintf(fr, sizeof fr, "Desktop frame %u ms", frame_us / 1000);
+    text_r(F_REG, 11.5f, b.x + pad + tw, ty - 20, T.faint, fr);
     line_h((int)(b.x + pad), (int)ty + 36, (int)tw, with_alpha(T.hairline_soft, 0.6f));
     for (int i = 0; i < nprocs && i < 14; i++) {
         float ry = ty + 37 + i * 37;
@@ -419,9 +422,9 @@ static void monitor_tick(void) {
 
 // --- Settings ----------------------------------------------------------------------------------
 static const char* CATS[6][2] = { { "user", "Account" }, { "sun", "Appearance" }, { "wifi", "Network" }, { "bell", "Notifications" }, { "cpu", "Compute" }, { "lock", "Privacy" } };
-static rect_t set_hits[24];
-static int set_hit_act[24], nset_hits;
-static void hit(rect_t r, int act) { if (nset_hits < 24) { set_hits[nset_hits] = r; set_hit_act[nset_hits++] = act; } }
+static rect_t set_hits[40];
+static int set_hit_act[40], nset_hits;
+static void hit(rect_t r, int act) { if (nset_hits < 40) { set_hits[nset_hits] = r; set_hit_act[nset_hits++] = act; } }
 
 static float set_row(float x, float y, float w, const char* label, const char* desc) {
     line_h((int)x, (int)y, (int)w, with_alpha(T.hairline_soft, 0.6f));
@@ -465,6 +468,20 @@ static void settings_draw(win_t* w, rect_t b) {
         y = ny;
         ny = set_row(x, y, cw, "Password", "Change it in Terminal: passwd");
         y = ny;
+        {
+            const char* clk[2] = { "Large", "Compact" };
+            float total = 4;
+            for (int i = 0; i < 2; i++) total += text_w(F_MED, 13, clk[i]) + 24 + (i ? 2 : 0);
+            ny = set_row(x, y, cw, "Lock screen clock", "The big glass clock, or a small one at the top.");
+            rect_t hs[2];
+            seg(rx - total, y + 12, clk, 2, P.lockclk, hs);
+            hit(hs[0], 80); hit(hs[1], 81);
+            y = ny;
+            ny = set_row(x, y, cw, "Reduce motion", "Windows, the dock and the lock screen stop moving about.");
+            toggle(rx - 40, y + 14, P.motion);
+            hit(R((int)rx - 40, (int)y + 14, 40, 24), 82);
+            y = ny;
+        }
         line_h((int)x, (int)y, (int)cw, with_alpha(T.hairline_soft, 0.6f));
         text(F_MED, 14.5f, x, y + 14, T.text, "Lock screen");
         text(F_REG, 12.5f, x, y + 34, T.muted, si.users ? "Logs the console out; your password opens it again." : "Shows the lock screen.");
@@ -490,18 +507,24 @@ static void settings_draw(win_t* w, rect_t b) {
             hit(R((int)tx, (int)y, (int)tw, 112), 10 + i);
         }
         y += 112 + 26;
-        float ny = set_row(x, y, cw, "Accent color", "A single blue carries every action.");
-        fill_circle(rx - 11, y + 26, 11, T.accent);
-        stroke_circle(rx - 11, y + 26, 10, 2, T.surface);
-        stroke_circle(rx - 11, y + 26, 12, 1.5f, T.accent);
+        float ny = set_row(x, y, cw, "Accent color", "The design's blue, or teal on Nord greys.");
+        {
+            const char* pal[2] = { "Blue", "Teal" };
+            float total = 4;
+            for (int i = 0; i < 2; i++) total += text_w(F_MED, 13, pal[i]) + 24 + (i ? 2 : 0);
+            rect_t hs[2];
+            seg(rx - total, y + 12, pal, 2, P.palette, hs);
+            hit(hs[0], 84); hit(hs[1], 85);
+            fill_circle(rx - total - 22, y + 26, 9, T.accent);
+        }
         y = ny;
         ny = set_row(x, y, cw, "Reduce transparency", "Use solid surfaces instead of glass.");
         toggle(rx - 40, y + 14, P.tone == 2);
         hit(R((int)rx - 40, (int)y + 14, 40, 24), 12);
         y = ny;
-        ny = set_row(x, y, cw, "Wallpaper", "The picture from the design, or its gradient.");
+        ny = set_row(x, y, cw, "Wallpaper", "Your photo, or the design's gradient.");
         rect_t bh;
-        const char* lab = P.wall ? "Use car" : "Use gradient";
+        const char* lab = P.wall ? "Use photo" : "Use gradient";
         button_soft(rx - text_w(F_MED, 13, lab) - 32, y + 14, lab, &bh);
         hit(bh, 13);
         y = ny;
@@ -604,6 +627,9 @@ static int settings_click(win_t* w, int x, int y, int down) {
         else if (a == 60) P.tz -= 30;
         else if (a == 61) P.tz += 30;
         else if (a == 70) P.focus = !P.focus;
+        else if (a == 80 || a == 81) P.lockclk = a - 80;
+        else if (a == 82) P.motion = !P.motion;
+        else if (a == 84 || a == 85) { P.palette = a - 84; theme_apply(); }
         if (P.tz < -720) P.tz = -720;
         if (P.tz > 840) P.tz = 840;
         prefs_save();

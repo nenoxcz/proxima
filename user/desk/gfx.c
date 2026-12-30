@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "desk.h"
+#include "lock.h"
 
 uint32_t* fb;
 plutovg_surface_t* fb_surf;
@@ -73,13 +74,41 @@ static inline uint32_t over(uint32_t d, uint32_t sr, uint32_t sg, uint32_t sb, u
     return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
+// A rounded clip for the plain fills (a window's corners): rows near the top
+// and the bottom of rc lose what is outside its corners, edge pixels blended
+static rect_t rc;
+static float rc_r;
+static int rc_on;
+void round_clip(rect_t r, float radius) { rc = r; rc_r = radius; rc_on = radius > 0; }
+void round_clip_off(void) { rc_on = 0; }
+// the cover of pixel x on row y by the rounded box (0..256), for the corner rows
+static inline int rc_cover(int x, int y) {
+    float r = rc_r, cx, cy;
+    if (y < rc.y + r) cy = rc.y + r; else if (y >= rc.y + rc.h - r) cy = rc.y + rc.h - r; else return 256;
+    if (x < rc.x + r) cx = rc.x + r; else if (x >= rc.x + rc.w - r) cx = rc.x + rc.w - r; else return 256;
+    float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d = sqrtf(dx * dx + dy * dy);
+    float v = r - d + 0.5f;
+    return v <= 0 ? 0 : v >= 1 ? 256 : (int)(v * 256);
+}
+
 void fill_rect(rect_t r, col_t c) {
     r = rect_and(r, clip);
+    if (rc_on) r = rect_and(r, rc);
     if (rect_empty(r)) return;
     uint32_t a = c >> 24, cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
     if (!a) return;
+    int ir = rc_on ? (int)ceilf(rc_r) : 0;
     for (int y = r.y; y < r.y + r.h; y++) {
         uint32_t* p = fb + (size_t)y * SW + r.x;
+        if (ir && (y < rc.y + ir || y >= rc.y + rc.h - ir)) {
+            for (int x = 0; x < r.w; x++) {
+                int k = rc_cover(r.x + x, y);
+                if (!k) continue;
+                uint32_t aa = a * (uint32_t)k >> 8;
+                if (aa) p[x] = over(p[x], cr, cg, cb, aa);
+            }
+            continue;
+        }
         if (a == 255) { for (int x = 0; x < r.w; x++) p[x] = 0xFF000000u | (c & 0xFFFFFF); continue; }
         for (int x = 0; x < r.w; x++) p[x] = over(p[x], cr, cg, cb, a);
     }
@@ -327,6 +356,7 @@ void spark(rect_t r, const float* v, int n, col_t c) {
 plutovg_surface_t* wall;
 plutovg_surface_t* wall_glass;
 plutovg_surface_t* wall_lock;
+int wall_ver;
 extern const unsigned char wall_jpg[];
 extern const unsigned int wall_jpg_len;
 
@@ -443,4 +473,102 @@ void wall_build(void) {
     float blur = P.tone == 0 ? 34 : P.tone == 1 ? 26 : 8, sat = P.tone == 0 ? 1.3f : P.tone == 1 ? 2.0f : 1.1f;
     wall_glass = blurred(wall, blur, sat);
     wall_lock = blurred(wall, 18, 1.0f);
+    lock_wall_build();
+    wall_ver++;
+}
+
+// A shadow for a box on its way somewhere (a window opening): the shadow of
+// the box's final size, stretched to where it is now, at alpha k
+void shadow_fit(float fx, float fy, float fw, float fh, int w0, int h0, float r, float dy, float blur, float spread, col_t c, float k) {
+    if (fw < 4 || fh < 4 || k <= 0.01f) return;
+    shad_t* s = shadow_mask(w0, h0, (int)r, (int)blur, (int)spread);
+    float sx = fw / w0, sy = fh / h0;
+    float ox = fx - s->ext * sx, oy = fy + dy * sy - s->ext * sy;
+    rect_t all = rect_and(R((int)ox, (int)oy, (int)((w0 + 2 * s->ext) * sx) + 1, (int)((h0 + 2 * s->ext) * sy) + 1), clip);
+    if (rect_empty(all)) return;
+    uint32_t ca = (uint32_t)((c >> 24) * k), cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
+    rect_t in = R((int)fx + 6, (int)fy + 6, (int)fw - 12, (int)fh - 12);
+    for (int yy = all.y; yy < all.y + all.h; yy++) {
+        float my = (yy - oy) / sy / 4.0f - 0.5f;
+        int my0 = (int)floorf(my);
+        float fyy = my - my0;
+        if (my0 < 0) { my0 = 0; fyy = 0; }
+        if (my0 >= s->mh - 1) { my0 = s->mh - 2; fyy = 1; }
+        const uint8_t* r0 = s->m + (size_t)my0 * s->mw;
+        const uint8_t* r1 = r0 + s->mw;
+        uint32_t* p = fb + (size_t)yy * SW;
+        int iny = yy >= in.y && yy < in.y + in.h;
+        for (int xx = all.x; xx < all.x + all.w; xx++) {
+            if (iny && xx >= in.x && xx < in.x + in.w) { xx = in.x + in.w - 1; continue; }
+            float mx = (xx - ox) / sx / 4.0f - 0.5f;
+            int mx0 = (int)floorf(mx);
+            float fxx = mx - mx0;
+            if (mx0 < 0) { mx0 = 0; fxx = 0; }
+            if (mx0 >= s->mw - 1) { mx0 = s->mw - 2; fxx = 1; }
+            float v = (r0[mx0] * (1 - fxx) + r0[mx0 + 1] * fxx) * (1 - fyy) + (r1[mx0] * (1 - fxx) + r1[mx0 + 1] * fxx) * fyy;
+            uint32_t a = (uint32_t)(v * ca / 255.0f + 0.5f);
+            if (a) p[xx] = over(p[xx], cr, cg, cb, a);
+        }
+    }
+}
+
+// A copy of a box of the frame, its corners rounded off (alpha), for moving
+// it about: a window that opens, closes or goes to the dock
+plutovg_surface_t* snap_rect(rect_t r, float radius) {
+    plutovg_surface_t* s = plutovg_surface_create(r.w, r.h);
+    uint32_t* d = (uint32_t*)plutovg_surface_get_data(s);
+    int st = plutovg_surface_get_stride(s) / 4;
+    rect_t keep = rc;
+    float kr = rc_r;
+    int kon = rc_on;
+    round_clip(r, radius);
+    for (int y = 0; y < r.h; y++)
+        for (int x = 0; x < r.w; x++) {
+            int X = r.x + x, Y = r.y + y;
+            uint32_t p = X >= 0 && Y >= 0 && X < SW && Y < SH ? fb[(size_t)Y * SW + X] : 0xFF000000u;
+            int k = rc_cover(X, Y);
+            if (k >= 256) { d[(size_t)y * st + x] = p; continue; }
+            uint32_t a = (uint32_t)k * 255 >> 8;
+            d[(size_t)y * st + x] = (a << 24) | ((((p >> 16) & 255) * a / 255) << 16) | ((((p >> 8) & 255) * a / 255) << 8) | ((p & 255) * a / 255);
+        }
+    rc = keep; rc_r = kr; rc_on = kon;
+    return s;
+}
+
+// a picture (premultiplied) put in a box, faded by k
+void draw_fit(plutovg_surface_t* s, float x, float y, float w, float h, float k) {
+    int sw = plutovg_surface_get_width(s), sh = plutovg_surface_get_height(s);
+    plutovg_matrix_t m;
+    plutovg_matrix_init_translate(&m, x, y);
+    plutovg_matrix_scale(&m, w / sw, h / sh);
+    plutovg_canvas_set_texture(cv, s, PLUTOVG_TEXTURE_TYPE_PLAIN, k, &m);
+    plutovg_canvas_new_path(cv);
+    plutovg_canvas_rect(cv, x, y, w, h);
+    plutovg_canvas_fill(cv);
+}
+
+// Fading something in: keep what is under it, draw it, then mix the two
+uint32_t* keep_rect(rect_t r) {
+    r = rect_and(r, clip);
+    if (rect_empty(r)) return NULL;
+    uint32_t* k = malloc((size_t)r.w * r.h * 4);
+    if (!k) return NULL;
+    for (int y = 0; y < r.h; y++) memcpy(k + (size_t)y * r.w, fb + (size_t)(r.y + y) * SW + r.x, (size_t)r.w * 4);
+    return k;
+}
+void fade_from(uint32_t* kept, rect_t r, float t) {
+    r = rect_and(r, clip);
+    if (!kept || rect_empty(r)) { free(kept); return; }
+    uint32_t a = (uint32_t)(t < 0 ? 0 : t > 1 ? 256 : t * 256), ia = 256 - a;
+    for (int y = 0; y < r.h; y++) {
+        uint32_t* d = fb + (size_t)(r.y + y) * SW + r.x;
+        const uint32_t* s = kept + (size_t)y * r.w;
+        for (int x = 0; x < r.w; x++) {
+            uint32_t p = d[x], q = s[x];
+            if (p == q) continue;
+            d[x] = 0xFF000000u | (((((p >> 16) & 255) * a + ((q >> 16) & 255) * ia) >> 8) << 16)
+                 | (((((p >> 8) & 255) * a + ((q >> 8) & 255) * ia) >> 8) << 8) | (((p & 255) * a + (q & 255) * ia) >> 8);
+        }
+    }
+    free(kept);
 }

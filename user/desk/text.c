@@ -11,7 +11,7 @@
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "stb_truetype.h"
 
-extern const unsigned char font_reg[], font_med[], font_semi[], font_bold[], font_disp[], font_mono[];
+extern const unsigned char font_reg[], font_med[], font_semi[], font_bold[], font_disp[], font_mono[], font_clock[];
 static stbtt_fontinfo fi[F_COUNT];
 static float asc[F_COUNT], desc_[F_COUNT];   // in em
 
@@ -26,7 +26,7 @@ static glyph_t* gc;
 static uint8_t gamma_lut[256];
 
 void text_init(void) {
-    const unsigned char* d[F_COUNT] = { font_reg, font_med, font_semi, font_bold, font_disp, font_mono };
+    const unsigned char* d[F_COUNT] = { font_reg, font_med, font_semi, font_bold, font_disp, font_mono, font_clock };
     for (int i = 0; i < F_COUNT; i++) {
         stbtt_InitFont(&fi[i], d[i], stbtt_GetFontOffsetForIndex(d[i], 0));
         int a, ds, g;
@@ -173,3 +173,47 @@ int text_wrap(int f, float size, const char* s, float maxw, char lines[][128], i
     if (cur[0] && nl < maxl) strcpy(lines[nl++], cur);
     return nl;
 }
+
+// The lock screen's clock: big, stretched, drawn once a minute into a mask
+static float mask_run(int f, float size, float sy, const char* s, uint8_t* m, int w, int h, float x, float y) {
+    float sc = stbtt_ScaleForMappingEmToPixels(&fi[f], size), scy = sc * sy;
+    float base = y + asc[f] * size * sy, pen = x;
+    int prev = 0, z = stbtt_FindGlyphIndex(&fi[f], '0'), zadv, zl;
+    stbtt_GetGlyphHMetrics(&fi[f], z, &zadv, &zl);
+    while (*s) {
+        uint32_t cp = utf8(&s);
+        int gi = stbtt_FindGlyphIndex(&fi[f], (int)cp);
+        if (prev && gi) pen += stbtt_GetGlyphKernAdvance(&fi[f], prev, gi) * sc;
+        int adv, lsb;
+        stbtt_GetGlyphHMetrics(&fi[f], gi, &adv, &lsb);
+        float a = adv * sc, off = 0;
+        if (cp >= '0' && cp <= '9') { off = (zadv * sc - a) / 2; a = zadv * sc; }
+        if (m) {
+            int x0, y0, x1, y1;
+            float px = pen + off;
+            stbtt_GetGlyphBitmapBoxSubpixel(&fi[f], gi, sc, scy, px - floorf(px), 0, &x0, &y0, &x1, &y1);
+            int gw = x1 - x0, gh = y1 - y0;
+            if (gw > 0 && gh > 0) {
+                uint8_t* g = malloc((size_t)gw * gh);
+                stbtt_MakeGlyphBitmapSubpixel(&fi[f], g, gw, gh, gw, sc, scy, px - floorf(px), 0, gi);
+                int ox = (int)floorf(px) + x0, oy = (int)floorf(base + 0.5f) + y0;
+                for (int yy = 0; yy < gh; yy++) {
+                    int ty = oy + yy;
+                    if (ty < 0 || ty >= h) continue;
+                    for (int xx = 0; xx < gw; xx++) {
+                        int tx = ox + xx;
+                        if (tx < 0 || tx >= w) continue;
+                        int v = m[(size_t)ty * w + tx] + g[(size_t)yy * gw + xx];
+                        m[(size_t)ty * w + tx] = (uint8_t)(v > 255 ? 255 : v);
+                    }
+                }
+                free(g);
+            }
+        }
+        pen += a;
+        prev = gi;
+    }
+    return pen - x;
+}
+float text_mask(int f, float size, float sy, const char* s, uint8_t* m, int w, int h, float x, float y) { return mask_run(f, size, sy, s, m, w, h, x, y); }
+float text_mask_w(int f, float size, const char* s) { return mask_run(f, size, 1, s, NULL, 0, 0, 0, 0); }

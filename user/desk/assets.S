@@ -2,7 +2,7 @@
 // the wallpaper, inside the desktop program
     .section .rodata
     .balign 16
-    .global font_reg, font_med, font_semi, font_bold, font_disp, font_mono, wall_jpg, wall_jpg_len
+    .global font_reg, font_med, font_semi, font_bold, font_disp, font_mono, font_clock, wall_jpg, wall_jpg_len
 font_reg:  .incbin "third_party/fonts/Inter-Regular.ttf"
     .balign 16
 font_med:  .incbin "third_party/fonts/Inter-Medium.ttf"
@@ -14,6 +14,8 @@ font_bold: .incbin "third_party/fonts/Inter-Bold.ttf"
 font_disp: .incbin "third_party/fonts/InterDisplay-SemiBold.ttf"
     .balign 16
 font_mono: .incbin "third_party/fonts/JetBrainsMono-Regular.ttf"
+    .balign 16
+font_clock: .incbin "third_party/fonts/InterDisplay-Bold.ttf"
     .balign 16
 // The design's wallpaper, when user/desk/wallpaper.jpg is there (it is not
 // in the repository); without it the desktop draws the design's gradient

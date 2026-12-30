@@ -55,15 +55,23 @@ void line_h(int x, int y, int w, col_t c);
 void line_v(int x, int y, int h, col_t c);
 void dim_rect(rect_t r, float a);
 void spark(rect_t r, const float* v, int n, col_t c);
+void round_clip(rect_t r, float radius);   // fill_rect keeps inside the rounded box
+void round_clip_off(void);
+void shadow_fit(float x, float y, float w, float h, int w0, int h0, float r, float dy, float blur, float spread, col_t c, float k);
+plutovg_surface_t* snap_rect(rect_t r, float radius);
+void draw_fit(plutovg_surface_t* s, float x, float y, float w, float h, float k);
+uint32_t* keep_rect(rect_t r);                 // a copy of the frame there (inside the clip)
+void fade_from(uint32_t* kept, rect_t r, float t);   // mix the frame back toward the copy (t = 1: new)
 
 // the wallpaper, plain and blurred (glass, lock screen)
 extern plutovg_surface_t* wall;
 extern plutovg_surface_t* wall_glass;
 extern plutovg_surface_t* wall_lock;
+extern int wall_ver;                  // changes when the wallpaper is made again
 void wall_build(void);
 
 // --- text.c ------------------------------------------------------------------
-enum { F_REG, F_MED, F_SEMI, F_BOLD, F_DISP, F_MONO, F_COUNT };
+enum { F_REG, F_MED, F_SEMI, F_BOLD, F_DISP, F_MONO, F_CLOCK, F_COUNT };
 void text_init(void);
 float text(int font, float size, float x, float y, col_t c, const char* s);         // y: top of the line box
 float text_ls(int font, float size, float x, float y, col_t c, const char* s, float ls);
@@ -73,6 +81,10 @@ float text_c(int font, float size, float cx, float y, col_t c, const char* s);  
 float text_r(int font, float size, float rx, float y, col_t c, const char* s);      // right edge at rx
 int text_fit(int font, float size, const char* s, float maxw, char* out, int cap);  // cut with "…"
 int text_wrap(int font, float size, const char* s, float maxw, char lines[][128], int maxl);
+// s as an alpha mask (w x h, 0..255), stretched tall by sy, digits as wide
+// as "0"; the pen starts at x and the line box's top is y. Returns the width.
+float text_mask(int font, float size, float sy, const char* s, uint8_t* m, int w, int h, float x, float y);
+float text_mask_w(int font, float size, const char* s);
 
 // --- icons.c -----------------------------------------------------------------
 void icon(const char* name, float x, float y, float size, float stroke, col_t c);    // x, y: top left
@@ -123,6 +135,9 @@ typedef struct {
     int bright;       // 20..100
     int focus;        // notifications quiet
     int tz;           // minutes east of UTC
+    int lockclk;      // 0 the big clock, 1 compact (stage 70)
+    int motion;       // 0 animations, 1 reduce motion
+    int palette;      // 0 the design's blue, 1 teal on Nord greys (after CachyOS's look)
 } prefs_t;
 extern prefs_t P;
 void prefs_load(void);
@@ -137,6 +152,7 @@ typedef struct {
 extern theme_t T;
 void theme_apply(void);
 
+extern uint32_t frame_us;             // the last frame's drawing time
 void damage(rect_t r);               // redraw this part
 void damage_all(void);
 void open_app(int app);
@@ -155,6 +171,7 @@ typedef struct win {
     int lookn;
     plutovg_surface_t* lookimg;
     int taps; uint64_t tapt[5];
+    int hide;                        // being moved about by an animation
 } win_t;
 rect_t win_body(win_t* w);
 void app_draw(win_t* w, rect_t body, int focused);
