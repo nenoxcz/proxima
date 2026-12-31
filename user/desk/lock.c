@@ -109,14 +109,54 @@ static void fblur(float* m, int w, int h, int r) {
 
 static inline float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
 
+// --- the clock's faces (stage 71): the user picks one in Settings ---------------------------
+// Each is drawn at its own size so the digits come out about as tall; track is
+// the letter spacing (em), lift how far the glass is lifted toward white (at
+// the top, at the bottom: the thin serifs need a milky glass to be seen), date
+// the date's size in the same face (0: the date stays in Inter).
+extern const unsigned char font_disp[], font_clock[];
+extern const unsigned char face_interdisplay_medium[], face_interdisplay_light[], face_interdisplay_black[],
+    face_robotoflex_tallbold[], face_robotoflex_narrow[], face_robotoflex_talllight[], face_oswald_semibold[],
+    face_outfit_semibold[], face_proximadidone_bold[], face_instrumentserif_regular[], face_gloock_regular[],
+    face_bigshoulders_bold[], face_unbounded_medium[], face_syne_bold[];
+const lock_face_t LOCK_FACES[] = {
+    { "Inter Display",        font_disp,                    275, 0,      .36f, .24f, 0 },
+    { "Roboto Flex",          face_robotoflex_tallbold,     263, 0,      .36f, .24f, 0 },
+    { "Roboto Flex Narrow",   face_robotoflex_narrow,       263, 0,      .36f, .24f, 0 },
+    { "Roboto Flex Light",    face_robotoflex_talllight,    263, 0,      .36f, .24f, 0 },
+    { "Oswald",               face_oswald_semibold,         247, 0,      .36f, .24f, 0 },
+    { "Outfit",               face_outfit_semibold,         285, 0,      .36f, .24f, 0 },
+    { "Inter Display Medium", face_interdisplay_medium,     248, -0.01f, .36f, .24f, 0 },
+    { "Inter Display Bold",   font_clock,                   248, -0.035f, .36f, .24f, 0 },
+    { "Inter Display Light",  face_interdisplay_light,      260, -0.01f, .36f, .24f, 0 },
+    { "Inter Display Black",  face_interdisplay_black,      240, -0.04f, .36f, .24f, 0 },
+    { "Didone",               face_proximadidone_bold,      250, 0,      .80f, .70f, 24 },
+    { "Instrument Serif",     face_instrumentserif_regular, 260, 0,      .80f, .70f, 27 },
+    { "Gloock",               face_gloock_regular,          234, 0,      .36f, .24f, 23 },
+    { "Big Shoulders",        face_bigshoulders_bold,       230, 0.01f,  .36f, .24f, 0 },
+    { "Unbounded",            face_unbounded_medium,        220, -0.02f, .36f, .24f, 0 },
+    { "Syne",                 face_syne_bold,               270, 0,      .36f, .24f, 22 },
+};
+const int LOCK_NFACES = (int)(sizeof LOCK_FACES / sizeof LOCK_FACES[0]);
+static int face_now = -1;
+const lock_face_t* lock_face(void) {
+    int i = P.lockface >= 0 && P.lockface < LOCK_NFACES ? P.lockface : 0;
+    if (i != face_now) { text_clock_face(LOCK_FACES[i].ttf); face_now = i; }
+    return &LOCK_FACES[i];
+}
+
 lock_clock_t lock_clock_make(const char* s, float size, float sy, float cx, float top) {
     lock_clock_t c = { 0 };
+    const lock_face_t* fc = lock_face();
+    text_mask_track = fc->track;   // for the two calls below only
     const int pad = 40;
     float tw = text_mask_w(F_CLOCK, size, s);
-    int w = (int)tw + 2 * pad, h = (int)(size * sy * 1.0f) + 2 * pad;
+    int w = (int)tw + 2 * pad, h = (int)(size * sy * 1.5f) + 2 * pad;
     uint8_t* a8 = calloc((size_t)w * h, 1);
-    // the line box's top: the digits' top sits near the box top for Inter
-    text_mask(F_CLOCK, size, sy, s, a8, w, h, pad, pad - size * sy * 0.16f);
+    // the baseline a little over one em down: digits of any face fit above it
+    float base = pad + size * sy * 1.15f;
+    text_mask(F_CLOCK, size, sy, s, a8, w, h, pad, base - font_asc(F_CLOCK) * size * sy);
+    text_mask_track = 0;
     // trim the rows that hold nothing
     int ymin = h, ymax = -1;
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (a8[(size_t)y * w + x]) { if (y < ymin) ymin = y; ymax = y; break; }
@@ -130,42 +170,55 @@ lock_clock_t lock_clock_make(const char* s, float size, float sy, float cx, floa
     c.digits_top = (ymin - y0);
     c.digits_h = ymax - ymin + 1;
     float* A = malloc(sizeof(float) * (size_t)w * h);
-    float* B = malloc(sizeof(float) * (size_t)w * h);
-    float* S = malloc(sizeof(float) * (size_t)w * h);
-    for (int i = 0; i < w * h; i++) A[i] = B[i] = S[i] = a8[i] / 255.f;
+    float* B = malloc(sizeof(float) * (size_t)w * h);   // a narrow blur: the rim
+    float* N = malloc(sizeof(float) * (size_t)w * h);   // a wide blur: how the glass bends
+    float* S = malloc(sizeof(float) * (size_t)w * h);   // the shadow
+    for (int i = 0; i < w * h; i++) A[i] = B[i] = N[i] = S[i] = a8[i] / 255.f;
     free(a8);
-    fblur(B, w, h, 6);
-    fblur(S, w, h, 8);
+    int br = (int)(size * 0.008f + 0.5f);
+    if (br < 1) br = 1;
+    fblur(B, w, h, br);
+    fblur(N, w, h, (int)(size * 0.025f + 1));
+    fblur(S, w, h, (int)(size * 0.04f + 1));
+    float bend = size * 0.6f;
     c.surf = plutovg_surface_create(w, h);
     uint32_t* o = (uint32_t*)plutovg_surface_get_data(c.surf);
     int ost = plutovg_surface_get_stride(c.surf) / 4;
     const uint32_t* bw = (const uint32_t*)plutovg_surface_get_data(wall_lock);
     double cover = 0, area = 0;
+    int sdy = (int)(size * 0.02f) + 1;
+    float dh = c.digits_h > 0 ? (float)c.digits_h : 1;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             size_t i = (size_t)y * w + x;
             float a = A[i];
-            float sh = y >= 6 ? S[i - (size_t)6 * w] * 0.22f : 0;
+            float sh = y >= sdy ? S[i - (size_t)sdy * w] * 0.13f : 0;
             if (a <= 0.002f) {
                 uint32_t al = (uint32_t)(sh * (1 - a) * 255 + 0.5f);
                 o[(size_t)y * ost + x] = al << 24;
                 continue;
             }
-            float gx = (B[(size_t)y * w + (x + 1 < w ? x + 1 : x)] - B[(size_t)y * w + (x > 0 ? x - 1 : x)]) * 0.5f;
-            float gy = ((y + 1 < h ? B[i + w] : B[i]) - (y > 0 ? B[i - w] : B[i])) * 0.5f;
-            // the glass bends what is behind it, most at the edges
-            int sx = (int)clampf(c.x + x - gx * 520, 0, SW - 1), syy = (int)clampf(c.y + y - gy * 520, 0, SH - 1);
+            // the glass bends what is behind it, most near its edges
+            int xl = x > 0 ? x - 1 : x, xr = x + 1 < w ? x + 1 : x;
+            float nx = (N[(size_t)y * w + xr] - N[(size_t)y * w + xl]) * 0.5f;
+            float ny = ((y + 1 < h ? N[i + w] : N[i]) - (y > 0 ? N[i - w] : N[i])) * 0.5f;
+            int sx = (int)clampf(c.x + x - nx * bend, 0, SW - 1), syy = (int)clampf(c.y + y - ny * bend, 0, SH - 1);
             uint32_t p = bw[(size_t)syy * SW + sx];
             float r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
             float L = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-            r = L + (r - L) * 1.35f; g = L + (g - L) * 1.35f; b = L + (b - L) * 1.35f;
-            r = r * 1.06f + 18; g = g * 1.06f + 18; b = b * 1.06f + 18;
-            // light from the top left on the rounded edge, and a bright rim
+            r = L + (r - L) * 1.2f; g = L + (g - L) * 1.2f; b = L + (b - L) * 1.2f;
+            // a clear body, a little lighter at the top: the picture lifted toward white
+            float lift = fc->lift_t - (fc->lift_t - fc->lift_b) * clampf((y - c.digits_top) / dh, 0, 1);
+            r += (255 - r) * lift; g += (255 - g) * lift; b += (255 - b) * lift;
+            // a thin rim: bright where the edge faces the light (top left), fainter opposite
+            float gx = (B[(size_t)y * w + xr] - B[(size_t)y * w + xl]) * 0.5f;
+            float gy = ((y + 1 < h ? B[i + w] : B[i]) - (y > 0 ? B[i - w] : B[i])) * 0.5f;
             float nl = sqrtf(gx * gx + gy * gy) + 1e-6f;
-            float spec = clampf((-gx * -0.6f + -gy * -0.8f) / nl, 0, 1) * clampf(nl * 14, 0, 1);
-            spec = spec * sqrtf(spec) * 0.75f * 255;
-            float edge = clampf(1 - B[i] * 1.6f, 0, 1) * a * 0.5f * 255;
-            r = clampf(r + spec + edge, 0, 255); g = clampf(g + spec + edge, 0, 255); b = clampf(b + spec + edge, 0, 255);
+            float face = (gx * 0.6f + gy * 0.8f) / nl;
+            float rim = clampf((0.9f - B[i]) * 2.5f, 0, 1) * a;
+            float lit = face > 0 ? 0.75f * face * face : 0.35f * face * face;
+            float add = rim * (0.18f + lit) * 255;
+            r = clampf(r + add, 0, 255); g = clampf(g + add, 0, 255); b = clampf(b + add, 0, 255);
             float al = a + sh * (1 - a);
             o[(size_t)y * ost + x] = ((uint32_t)(al * 255 + 0.5f) << 24) | ((uint32_t)(r * a + 0.5f) << 16) | ((uint32_t)(g * a + 0.5f) << 8) | (uint32_t)(b * a + 0.5f);
             area += a;
@@ -173,7 +226,7 @@ lock_clock_t lock_clock_make(const char* s, float size, float sy, float cx, floa
             if (dmask && X >= 0 && X < SW && Y >= 0 && Y < SH) cover += a * dmask[(size_t)Y * SW + X] / 255.0;
         }
     c.cover = area > 0 ? (float)(cover / area) : 0;
-    free(A); free(B); free(S);
+    free(A); free(B); free(N); free(S);
     return c;
 }
 

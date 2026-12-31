@@ -173,7 +173,7 @@ $(BUILD)/user/desk/%.o: user/desk/%.c user/desk/desk.h user/desk/lock.h abi/pxde
 $(BUILD)/plutovg/%.o: third_party/plutovg/source/%.c $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(LIBC_CFLAGS) $(DESK_INC) -w -c $< -o $@
-$(BUILD)/user/desk/assets.o: user/desk/assets.S $(wildcard third_party/fonts/*.ttf) $(wildcard user/desk/wallpaper.jpg)
+$(BUILD)/user/desk/assets.o: user/desk/assets.S $(wildcard third_party/fonts/*.ttf) $(wildcard third_party/fonts/clock/*.ttf) $(wildcard user/desk/wallpaper.jpg)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) --target=x86_64-unknown-none-elf -fPIE $(if $(wildcard user/desk/wallpaper.jpg),-DHAVE_WALL) -c $< -o $@
 desktop.elf: $(DESK_OBJS) $(ISA_NOTE) $(STRING_AVX2)

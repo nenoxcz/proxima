@@ -81,10 +81,15 @@ float text_c(int font, float size, float cx, float y, col_t c, const char* s);  
 float text_r(int font, float size, float rx, float y, col_t c, const char* s);      // right edge at rx
 int text_fit(int font, float size, const char* s, float maxw, char* out, int cap);  // cut with "…"
 int text_wrap(int font, float size, const char* s, float maxw, char lines[][128], int maxl);
-// s as an alpha mask (w x h, 0..255), stretched tall by sy, digits as wide
-// as "0"; the pen starts at x and the line box's top is y. Returns the width.
+// s as an alpha mask (w x h, 0..255), stretched tall by sy; the pen starts
+// at x and the line box's top is y. Returns the width.
 float text_mask(int font, float size, float sy, const char* s, uint8_t* m, int w, int h, float x, float y);
 float text_mask_w(int font, float size, const char* s);
+float font_asc(int font);                     // the ascent, in em
+extern float text_mask_track;                 // text_mask's extra letter spacing, in em
+void text_clock_face(const unsigned char* ttf);   // F_CLOCK in this font from now on
+uint8_t* text_face_mask(const unsigned char* ttf, float size, const char* s, int* w, int* h);
+void mask_draw(const uint8_t* m, int w, int h, int x, int y, col_t c);
 
 // --- icons.c -----------------------------------------------------------------
 void icon(const char* name, float x, float y, float size, float stroke, col_t c);    // x, y: top left
@@ -138,6 +143,9 @@ typedef struct {
     int lockclk;      // 0 the big clock, 1 compact (stage 70)
     int motion;       // 0 animations, 1 reduce motion
     int palette;      // 0 the design's blue, 1 teal on Nord greys (after CachyOS's look)
+    int lockface;     // the lock clock's face, LOCK_FACES[] (stage 71)
+    int lockrow;      // 1: the live row under the lock clock
+    int island;       // 0 always there, 1 only while something is live, 2 off
 } prefs_t;
 extern prefs_t P;
 void prefs_load(void);

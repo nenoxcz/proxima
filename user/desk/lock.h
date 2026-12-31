@@ -9,6 +9,14 @@ typedef struct {
     float cover;               // how much of it the subject hides (0..1)
 } lock_clock_t;
 extern int lock_has_depth;
+typedef struct {
+    const char* name;
+    const unsigned char* ttf;
+    float size, track, lift_t, lift_b, date;
+} lock_face_t;
+extern const lock_face_t LOCK_FACES[];
+extern const int LOCK_NFACES;
+const lock_face_t* lock_face(void);   // P.lockface's, and F_CLOCK set to it
 void lock_wall_build(void);
 lock_clock_t lock_clock_make(const char* s, float size, float sy, float cx, float top);
 void lock_clock_free(lock_clock_t* c);

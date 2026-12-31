@@ -175,19 +175,18 @@ int text_wrap(int f, float size, const char* s, float maxw, char lines[][128], i
 }
 
 // The lock screen's clock: big, stretched, drawn once a minute into a mask
+float text_mask_track;   // extra space between letters, in em (the lock clock's spacing)
 static float mask_run(int f, float size, float sy, const char* s, uint8_t* m, int w, int h, float x, float y) {
     float sc = stbtt_ScaleForMappingEmToPixels(&fi[f], size), scy = sc * sy;
     float base = y + asc[f] * size * sy, pen = x;
-    int prev = 0, z = stbtt_FindGlyphIndex(&fi[f], '0'), zadv, zl;
-    stbtt_GetGlyphHMetrics(&fi[f], z, &zadv, &zl);
+    int prev = 0;
     while (*s) {
         uint32_t cp = utf8(&s);
         int gi = stbtt_FindGlyphIndex(&fi[f], (int)cp);
         if (prev && gi) pen += stbtt_GetGlyphKernAdvance(&fi[f], prev, gi) * sc;
         int adv, lsb;
         stbtt_GetGlyphHMetrics(&fi[f], gi, &adv, &lsb);
-        float a = adv * sc, off = 0;
-        if (cp >= '0' && cp <= '9') { off = (zadv * sc - a) / 2; a = zadv * sc; }
+        float a = adv * sc, off = 0;   // the face's own widths: a "1" is narrow, as on a phone
         if (m) {
             int x0, y0, x1, y1;
             float px = pen + off;
@@ -211,9 +210,89 @@ static float mask_run(int f, float size, float sy, const char* s, uint8_t* m, in
             }
         }
         pen += a;
+        if (*s) pen += text_mask_track * size;
         prev = gi;
     }
     return pen - x;
 }
 float text_mask(int f, float size, float sy, const char* s, uint8_t* m, int w, int h, float x, float y) { return mask_run(f, size, sy, s, m, w, h, x, y); }
 float text_mask_w(int f, float size, const char* s) { return mask_run(f, size, 1, s, NULL, 0, 0, 0, 0); }
+float font_asc(int f) { return asc[f]; }
+
+// the lock screen clock's face: F_CLOCK draws in this font from now on
+void text_clock_face(const unsigned char* d) {
+    stbtt_InitFont(&fi[F_CLOCK], d, stbtt_GetFontOffsetForIndex(d, 0));
+    int a, ds, g;
+    stbtt_GetFontVMetrics(&fi[F_CLOCK], &a, &ds, &g);
+    float em = stbtt_ScaleForMappingEmToPixels(&fi[F_CLOCK], 1.0f);
+    asc[F_CLOCK] = a * em;
+    desc_[F_CLOCK] = -ds * em;
+    // the glyphs kept for the old face go
+    for (int i = 0; i < GCACHE; i++)
+        if (gc[i].key && ((gc[i].key - 1) >> 56) == F_CLOCK) { free(gc[i].bm); memset(&gc[i], 0, sizeof gc[i]); }
+}
+
+// s in another font, as an alpha mask just the size of its ink (a preview);
+// free() it. NULL when nothing is drawn.
+uint8_t* text_face_mask(const unsigned char* d, float size, const char* s, int* w, int* h) {
+    stbtt_fontinfo f;
+    if (!stbtt_InitFont(&f, d, stbtt_GetFontOffsetForIndex(d, 0))) return NULL;
+    float sc = stbtt_ScaleForMappingEmToPixels(&f, size);
+    int a, ds, g;
+    stbtt_GetFontVMetrics(&f, &a, &ds, &g);
+    int W = (int)(size * 4) + 8, H = (int)(size * 1.6f) + 8;
+    uint8_t* m = calloc((size_t)W * H, 1);
+    float pen = 4, base = 4 + a * sc;
+    int prev = 0;
+    while (*s) {
+        int gi = stbtt_FindGlyphIndex(&f, (unsigned char)*s++);
+        if (prev && gi) pen += stbtt_GetGlyphKernAdvance(&f, prev, gi) * sc;
+        int adv, lsb, x0, y0, x1, y1;
+        stbtt_GetGlyphHMetrics(&f, gi, &adv, &lsb);
+        stbtt_GetGlyphBitmapBoxSubpixel(&f, gi, sc, sc, pen - floorf(pen), 0, &x0, &y0, &x1, &y1);
+        int gw = x1 - x0, gh = y1 - y0, ox = (int)floorf(pen) + x0, oy = (int)floorf(base + 0.5f) + y0;
+        if (gw > 0 && gh > 0 && ox >= 0 && oy >= 0 && ox + gw <= W && oy + gh <= H) {
+            uint8_t* gb = malloc((size_t)gw * gh);
+            stbtt_MakeGlyphBitmapSubpixel(&f, gb, gw, gh, gw, sc, sc, pen - floorf(pen), 0, gi);
+            for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
+                int v = m[(size_t)(oy + y) * W + ox + x] + gb[(size_t)y * gw + x];
+                m[(size_t)(oy + y) * W + ox + x] = (uint8_t)(v > 255 ? 255 : v);
+            }
+            free(gb);
+        }
+        pen += adv * sc;
+        prev = gi;
+    }
+    // trim to the ink
+    int x0 = W, x1 = -1, y0 = H, y1 = -1;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (m[(size_t)y * W + x]) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        y1 = y;
+    }
+    if (x1 < 0) { free(m); return NULL; }
+    *w = x1 - x0 + 1; *h = y1 - y0 + 1;
+    uint8_t* o = malloc((size_t)*w * *h);
+    for (int y = 0; y < *h; y++) memcpy(o + (size_t)y * *w, m + (size_t)(y0 + y) * W + x0, (size_t)*w);
+    free(m);
+    return o;
+}
+
+// an alpha mask (from text_face_mask) drawn in c with its top left at x, y
+void mask_draw(const uint8_t* m, int w, int h, int x, int y, col_t c) {
+    rect_t r = rect_and(R(x, y, w, h), clip);
+    if (rect_empty(r)) return;
+    uint32_t ca = c >> 24, cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
+    for (int yy = r.y; yy < r.y + r.h; yy++) {
+        const uint8_t* s = m + (size_t)(yy - y) * w + (r.x - x);
+        uint32_t* p = fb + (size_t)yy * SW + r.x;
+        for (int xx = 0; xx < r.w; xx++) {
+            uint32_t a = s[xx] * ca / 255;
+            if (!a) continue;
+            uint32_t d = p[xx], ia = 255 - a;
+            p[xx] = 0xFF000000u | (((cr * a + ((d >> 16) & 255) * ia) / 255) << 16)
+                  | (((cg * a + ((d >> 8) & 255) * ia) / 255) << 8) | ((cb * a + (d & 255) * ia) / 255);
+        }
+    }
+}

@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "desk.h"
+#include "lock.h"
 
 float text_tnum(int f, float size, float x, float y, col_t c, const char* s, float ls);
 float text_tnum_w(int f, float size, const char* s, float ls);
@@ -421,10 +422,20 @@ static void monitor_tick(void) {
 }
 
 // --- Settings ----------------------------------------------------------------------------------
-static const char* CATS[6][2] = { { "user", "Account" }, { "sun", "Appearance" }, { "wifi", "Network" }, { "bell", "Notifications" }, { "cpu", "Compute" }, { "lock", "Privacy" } };
-static rect_t set_hits[40];
-static int set_hit_act[40], nset_hits;
-static void hit(rect_t r, int act) { if (nset_hits < 40) { set_hits[nset_hits] = r; set_hit_act[nset_hits++] = act; } }
+static const char* CATS[7][2] = { { "user", "Account" }, { "clock", "Lock Screen" }, { "sun", "Appearance" }, { "wifi", "Network" }, { "bell", "Notifications" }, { "cpu", "Compute" }, { "lock", "Privacy" } };
+#define NCATS 7
+static rect_t set_hits[64];
+static int set_hit_act[64], nset_hits;
+static void hit(rect_t r, int act) { if (nset_hits < 64) { set_hits[nset_hits] = r; set_hit_act[nset_hits++] = act; } }
+
+// the faces' previews ("9:41" in each), made the first time the page is shown
+static uint8_t* fprev[32];
+static int fprev_w[32], fprev_h[32];
+static void face_preview_draw(int i, float cx, float y, col_t c) {
+    if (i < 0 || i >= 32) return;
+    if (!fprev[i]) fprev[i] = text_face_mask(LOCK_FACES[i].ttf, LOCK_FACES[i].size * 0.12f, "9:41", &fprev_w[i], &fprev_h[i]);
+    if (fprev[i]) mask_draw(fprev[i], fprev_w[i], fprev_h[i], (int)(cx - fprev_w[i] / 2.f), (int)y + (30 - fprev_h[i]) / 2 + 2, c);
+}
 
 static float set_row(float x, float y, float w, const char* label, const char* desc) {
     line_h((int)x, (int)y, (int)w, with_alpha(T.hairline_soft, 0.6f));
@@ -445,7 +456,7 @@ static void settings_draw(win_t* w, rect_t b) {
     text(F_SEMI, 14, sx + 8 + 38 + 11, sy + 10, T.text, si.session[0] ? si.session : si.users ? "Not logged in" : "root");
     text(F_REG, 11.5f, sx + 8 + 38 + 11, sy + 29, T.muted, si.users ? "Console account" : "No accounts yet");
     float cy = sy + 8 + 38 + 14;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < NCATS; i++) {
         int on = w->sel == i;
         if (on) fill_rrect(sx, cy, 176, 33, 8, T.accent);
         icon(CATS[i][0], sx + 9, cy + 8.5f, 16, 2, on ? HEX(0xFFFFFF) : T.text);
@@ -469,14 +480,6 @@ static void settings_draw(win_t* w, rect_t b) {
         ny = set_row(x, y, cw, "Password", "Change it in Terminal: passwd");
         y = ny;
         {
-            const char* clk[2] = { "Large", "Compact" };
-            float total = 4;
-            for (int i = 0; i < 2; i++) total += text_w(F_MED, 13, clk[i]) + 24 + (i ? 2 : 0);
-            ny = set_row(x, y, cw, "Lock screen clock", "The big glass clock, or a small one at the top.");
-            rect_t hs[2];
-            seg(rx - total, y + 12, clk, 2, P.lockclk, hs);
-            hit(hs[0], 80); hit(hs[1], 81);
-            y = ny;
             ny = set_row(x, y, cw, "Reduce motion", "Windows, the dock and the lock screen stop moving about.");
             toggle(rx - 40, y + 14, P.motion);
             hit(R((int)rx - 40, (int)y + 14, 40, 24), 82);
@@ -490,7 +493,50 @@ static void settings_draw(win_t* w, rect_t b) {
         hit(bh, 1);
         break;
     }
-    case 1: {
+    case 1: {   // Lock Screen (stage 71): the clock, its face, the live row, the island
+        {
+            const char* clk[2] = { "Large", "Compact" };
+            float total = 4;
+            for (int i = 0; i < 2; i++) total += text_w(F_MED, 13, clk[i]) + 24 + (i ? 2 : 0);
+            float ny = set_row(x, y, cw, "Clock size", "The big glass clock, or a small one at the top.");
+            rect_t hs[2];
+            seg(rx - total, y + 12, clk, 2, P.lockclk, hs);
+            hit(hs[0], 80); hit(hs[1], 81);
+            y = ny;
+        }
+        line_h((int)x, (int)y, (int)cw, with_alpha(T.hairline_soft, 0.6f));
+        text(F_MED, 14.5f, x, y + 12, T.text, "Clock face");
+        y += 12 + 20 + 4;
+        {
+            int cols = 4;
+            float gap = 6, tw = (cw - gap * (cols - 1)) / cols, th = 54;
+            for (int i = 0; i < LOCK_NFACES; i++) {
+                float tx = x + (i % cols) * (tw + gap), ty = y + (i / cols) * (th + gap);
+                int on = P.lockface == i;
+                fill_rrect(tx, ty, tw, th, 10, on ? T.accent_soft : T.surface);
+                if (on) stroke_rrect(tx + 1, ty + 1, tw - 2, th - 2, 9, 2, T.accent);
+                face_preview_draw(i, tx + tw / 2, ty + 3, T.text);
+                text_c(F_REG, 10.5f, tx + tw / 2, ty + th - 16, on ? T.text : T.muted, LOCK_FACES[i].name);
+                hit(R((int)tx, (int)ty, (int)tw, (int)th), 200 + i);
+            }
+            y += ((LOCK_NFACES + cols - 1) / cols) * (th + gap) + 4;
+        }
+        {
+            float ny = set_row(x, y, cw, "Live row", "The network, memory, programs and the timer under the clock.");
+            toggle(rx - 40, y + 14, P.lockrow);
+            hit(R((int)rx - 40, (int)y + 14, 40, 24), 86);
+            y = ny;
+            const char* io[3] = { "Always", "While live", "Off" };
+            float total = 4;
+            for (int i = 0; i < 3; i++) total += text_w(F_MED, 13, io[i]) + 24 + (i ? 2 : 0);
+            set_row(x, y, cw, "Island", "What is going on, at the top of the screen.");
+            rect_t hs[3];
+            seg(rx - total, y + 12, io, 3, P.island, hs);
+            for (int i = 0; i < 3; i++) hit(hs[i], 87 + i);
+        }
+        break;
+    }
+    case 2: {
         text(F_SEMI, 13, x, y, T.muted, "Theme");
         y += 16 + 10;
         float tw = (cw - 14) / 2;
@@ -555,7 +601,7 @@ static void settings_draw(win_t* w, rect_t b) {
         y = ny;
         break;
     }
-    case 2: {
+    case 3: {
         if (si.net_up) snprintf(v, sizeof v, "%u.%u.%u.%u", si.ip >> 24, (si.ip >> 16) & 255, (si.ip >> 8) & 255, si.ip & 255);
         else snprintf(v, sizeof v, "None");
         float ny = set_row(x, y, cw, "Address", "Given by the network's DHCP server.");
@@ -569,14 +615,14 @@ static void settings_draw(win_t* w, rect_t b) {
         set_value(rx, y, "Ask first");
         break;
     }
-    case 3: {
+    case 4: {
         float ny = set_row(x, y, cw, "Show notifications", "Banners at the top right. Focus in Control Center turns them off.");
         toggle(rx - 40, y + 14, !P.focus);
         hit(R((int)rx - 40, (int)y + 14, 40, 24), 70);
         y = ny;
         break;
     }
-    case 4: {
+    case 5: {
         snprintf(v, sizeof v, "%u of %u online", si.online, si.cpus);
         float ny = set_row(x, y, cw, "Cores", "Hail Mary spreads programs over them.");
         set_value(rx, y, v);
@@ -595,7 +641,7 @@ static void settings_draw(win_t* w, rect_t b) {
         set_value(rx, y, v);
         break;
     }
-    case 5: {
+    case 6: {
         float ny = set_row(x, y, cw, "App permissions", "Kept answers to apps' questions: consent in Terminal.");
         set_value(rx, y, "Ask first");
         y = ny;
@@ -615,7 +661,8 @@ static int settings_click(win_t* w, int x, int y, int down) {
     for (int i = 0; i < nset_hits; i++) {
         if (!in_rect(set_hits[i], x, y)) continue;
         int a = set_hit_act[i];
-        if (a >= 100) w->sel = a - 100;
+        if (a >= 200 && a < 200 + LOCK_NFACES) P.lockface = a - 200;
+        else if (a >= 100 && a < 100 + NCATS) w->sel = a - 100;
         else if (a == 1) lock_from_settings();
         else if (a == 10 || a == 11) { P.theme = a - 10; theme_apply(); if (P.wall) wall_build(); }
         else if (a == 12) { P.tone = P.tone == 2 ? 0 : 2; theme_apply(); wall_build(); }
@@ -630,6 +677,8 @@ static int settings_click(win_t* w, int x, int y, int down) {
         else if (a == 80 || a == 81) P.lockclk = a - 80;
         else if (a == 82) P.motion = !P.motion;
         else if (a == 84 || a == 85) { P.palette = a - 84; theme_apply(); }
+        else if (a == 86) P.lockrow = !P.lockrow;
+        else if (a >= 87 && a <= 89) P.island = a - 87;
         if (P.tz < -720) P.tz = -720;
         if (P.tz > 840) P.tz = 840;
         prefs_save();

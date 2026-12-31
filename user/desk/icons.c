@@ -53,6 +53,8 @@ static const ico_t ICONS[] = {
     { "check", "p:M5 12.5l4.5 4.5L19 7" },
     { "wand", "p:M5 19l9-9|p:M14 6l1.5-1.5M18 10l1.5-.5M16.5 13.5l1 1.5M12 4l.5 1.5|c:15.5,8.5,1.4" },
     { "disk", "r:4,4,16,16,3|c:12,12,4|C:12,12,1" },
+    { "clock", "c:12,12,8.5|p:M12 7.5V12l3 2" },
+    { "timer", "c:12,13.5,7.5|p:M12 13.5V10|p:M10 3h4|p:M18.5 6.5l1.5-1.5" },
     { "network", "c:12,12,8.5|p:M3.5 12h17M12 3.5c2.5 2.4 2.5 14.6 0 17M12 3.5c-2.5 2.4-2.5 14.6 0 17" },
     // app glyphs (white, stroke 1.9)
     { "folder", "f:M3 7.5a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" },
@@ -140,7 +142,7 @@ const appmeta_t APPS[A_COUNT] = {
     { "models", "Model Manager", HEX(0x5b7cff), HEX(0x3b3fd0), "layers", 620, 540 },
     { "monitor", "System Monitor", HEX(0x34d27b), HEX(0x11a36b), "pulse", 720, 540 },
     { "terminal", "Terminal", HEX(0x3a3a42), HEX(0x16161a), "terminal", 640, 420 },
-    { "settings", "Settings", HEX(0x9aa0aa), HEX(0x5a6068), "gear", 720, 540 },
+    { "settings", "Settings", HEX(0x9aa0aa), HEX(0x5a6068), "gear", 720, 612 },
     { "ascii", "ascii.js", HEX(0x2b2b31), HEX(0x0a0a0c), "chars", 540, 722 },
 };
 
