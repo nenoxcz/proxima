@@ -170,6 +170,8 @@ static int nnotes;
 static int toast = -1;
 static uint64_t toast_until;
 
+static int isl_notice(int app, const char* title, const char* body);
+static rect_t isl_damage_rect(void);
 void notify(int app, const char* title, const char* body) {
     memmove(&notes[1], &notes[0], sizeof notes[0] * 11);
     notes[0].app = app;
@@ -177,7 +179,7 @@ void notify(int app, const char* title, const char* body) {
     snprintf(notes[0].body, sizeof notes[0].body, "%s", body);
     notes[0].at = now_ms();
     if (nnotes < 12) nnotes++;
-    if (!P.focus && !locked) { toast = 0; toast_until = now_ms() + 4200; damage(R(SW - 340, 36, 340, 90)); }
+    if (!P.focus && !locked && !isl_notice(app, title, body)) { toast = 0; toast_until = now_ms() + 4200; damage(R(SW - 340, 36, 340, 90)); }
 }
 
 // --- Windows -------------------------------------------------------------------------
@@ -1001,12 +1003,19 @@ static int app_results(int* out, int limited) {
     };
     char q[64];
     for(int i=0;i<=queryn;i++) q[i]=(query[i]>='A' && query[i]<='Z')?query[i]+32:query[i];
+    // Names with a word that starts with the query come first ("lock" finds
+    // Lock Screen before Clock), then the other matches.
+    for(int pass=0;pass<2;pass++)
     for(unsigned i=0;i<sizeof apps/sizeof *apps;i++) {
         int k=apps[i];
         char l[64]; snprintf(l,sizeof l,"%s",APPS[k].label);
         for(char* p=l;*p;p++) if(*p>='A' && *p<='Z') *p+=32;
-        if(!queryn || strstr(l,q) || (aliases[k] && queryn>=3 && strstr(aliases[k],q))) out[n++]=k;
-        if(limited && n>=(queryn?10:6)) break;
+        const char* at=queryn?strstr(l,q):l;
+        int word=at && (at==l || at[-1]==' ');
+        int hit=!queryn || at || (aliases[k] && queryn>=3 && strstr(aliases[k],q));
+        if(!hit || (pass==0)!=(word!=0)) continue;
+        if(limited && n>=(queryn?10:6)) return n;
+        out[n++]=k;
     }
     return n;
 }
@@ -1407,6 +1416,11 @@ static float lk_group_y(void) { return SH - 80 - (76 + 16 + 21 + 16 + 42 + 16 + 
 
 static void live_row_draw(float cy, float a);
 static float live_row_y(void);
+static void lock_island(void);
+static void lock_player_draw(float a);
+static int lock_player_click(int x, int y);
+static int lock_has_island(void);
+static rect_t lkp_rect(void);
 static void draw_lock(void) {
     lock_clock_fresh();
     int o[4];
@@ -1422,8 +1436,13 @@ static void draw_lock(void) {
         lock_clock_draw(ck, cdx, cdy, sc, clamp01(e * 2.5f));
     }
     col_t w = HEX(0xFFFFFF);
-    // the top: a small padlock, the date over the clock
-    icon("lock", SW / 2.f - 7, 22, 14, 2, with_alpha(w, 0.85f));
+    // the top: the island when something is live (stage 76), a small padlock, the date over the clock
+    if (lock_has_island()) {
+        lock_island();
+        icon("lock", SW / 2.f - 7, 36, 14, 2, with_alpha(w, 0.85f));
+    } else {
+        icon("lock", SW / 2.f - 7, 22, 14, 2, with_alpha(w, 0.85f));
+    }
     float dy = lk_top() - 44 + cdy;
     {
         const lock_face_t* fc = lock_face();   // the date in the clock's face when it is a serif
@@ -1431,6 +1450,7 @@ static void draw_lock(void) {
         else text_c(F_SEMI, 21, SW / 2.f + cdx, dy, with_alpha(w, 0.95f), date_long);
     }
     if (P.lockrow) live_row_draw(live_row_y() + cdy, 1 - clamp01(lk_e * 3));
+    lock_player_draw(1 - clamp01(lk_e * 3));
     // the hint, with light running along it (like the old slide to unlock)
     if (lk_e < 0.98f) {
         float ha = 1 - clamp01(lk_e * 3);
@@ -1613,9 +1633,9 @@ uint32_t frame_us;            // the last frame's drawing time (System Monitor s
 // once and costs nothing; it opens while the pointer is on it or on a click,
 // and a click on a row opens that row's app. The lock screen shows the same
 // things in a row under the clock.
-enum { LV_TIMER, LV_ASK, LV_PROG, LV_NET, LV_MUSIC };
-typedef struct { int kind, app; char title[32], sub[72], val[24]; float prog; } live_t;
-#define NLIVE 4
+enum { LV_TIMER, LV_ASK, LV_PROG, LV_NET, LV_MUSIC, LV_DONE, LV_NOTE };
+typedef struct { int kind, app; char title[48], sub[96], val[24]; float prog; } live_t;
+#define NLIVE 6
 static live_t lv[NLIVE];
 static int nlv, lv_progs;               // rows; programs of the user's running
 static char lv_sig[512];                // what the rows said last time
@@ -1623,10 +1643,17 @@ static uint64_t tm_end, tm_len, tm_done;   // the timer: when it ends, how long,
 static float isl_k, isl_kt;             // open: now, where it is going
 static uint64_t net_pk, net_t;          // packets so far, when read
 static unsigned net_rate;               // packets a second
-static struct { int pid; uint64_t seen; } pseen[16];
+static struct { int pid; uint64_t seen; char name[16]; } pseen[16];
+// stage 76: a program of the user's that ended (shown ten seconds with how long it ran),
+// a notice (five seconds), and the music's level, a tenth of a second at a time
+static struct { char name[16]; uint64_t ran, at; } done_ev;
+static struct { int app; char title[48], body[96]; uint64_t at; } note_ev;
+static float lvl_hist[6];
+static uint64_t lvl_t;
 static int npseen;
-static rect_t isl_hit[NLIVE + 4];       // the rows, then the timer's buttons
-static int isl_hit_act[NLIVE + 4], nisl_hit;
+#define NHIT (NLIVE + 12)
+static rect_t isl_hit[NHIT];            // the rows, then the timer's and the player's buttons
+static int isl_hit_act[NHIT], nisl_hit;
 static const int TM_MIN[4] = { 1, 5, 15, 25 };
 
 // the kernel's own programs and the desktop: not news
@@ -1644,14 +1671,44 @@ static void fmt_dur(uint64_t ms, char* out, int cap) {
 static int live_poll(void) {
     uint64_t t = now_ms();
     nlv = 0;
-    if (player_playing()) {
+    if (note_ev.at && t - note_ev.at < 5000) {
+        live_t* l = &lv[nlv++];
+        memset(l, 0, sizeof *l);
+        l->kind = LV_NOTE; l->app = note_ev.app;
+        snprintf(l->title, sizeof l->title, "%s", note_ev.title);
+        snprintf(l->sub, sizeof l->sub, "%s", note_ev.body);
+    }
+    if (player_active()) {
         live_t* l=&lv[nlv++];
         memset(l,0,sizeof *l);
         l->kind=LV_MUSIC; l->app=A_MUSIC;
-        strcpy(l->title,"Music"); strcpy(l->val,"Playing");
-        text_fit(F_REG,12,player_title(),180,l->sub,sizeof l->sub);
+        // "Artist - Title" (the usual file name) as the title and the artist under it
+        const char* name = player_title();
+        const char* dash = strstr(name, " - ");
+        if (dash) {
+            snprintf(l->title, sizeof l->title, "%s", dash + 3);
+            snprintf(l->sub, sizeof l->sub, "%.*s", (int)(dash - name), name);
+        } else {
+            snprintf(l->title, sizeof l->title, "%s", name);
+            snprintf(l->sub, sizeof l->sub, "Music");
+        }
+        char* dot = strrchr(l->title, '.');
+        if (dot && (!strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".wav"))) *dot = 0;
+        unsigned at = player_seconds(), len = player_length();
+        snprintf(l->val, sizeof l->val, "%s", player_playing() ? "" : "Paused");
+        l->prog = len ? (float)at / (float)len : 0;
     }
-    if (tm_end) {
+    if (done_ev.at && t - done_ev.at < 10000 && nlv < NLIVE) {
+        live_t* l = &lv[nlv++];
+        memset(l, 0, sizeof *l);
+        l->kind = LV_DONE; l->app = A_TERMINAL;
+        snprintf(l->title, sizeof l->title, "%s finished", done_ev.name);
+        char d[24];
+        fmt_dur(done_ev.ran, d, sizeof d);
+        snprintf(l->sub, sizeof l->sub, "It ran for %s", d);
+        snprintf(l->val, sizeof l->val, "%s", d);
+    }
+    if (tm_end && nlv < NLIVE) {
         live_t* l = &lv[nlv++];
         memset(l, 0, sizeof *l);
         l->kind = LV_TIMER; l->app = A_CLOCK;
@@ -1669,7 +1726,7 @@ static int live_poll(void) {
             l->prog = 1 - (float)(tm_end - t) / (float)tm_len;
         }
     }
-    if (si.asking) {
+    if (si.asking && nlv < NLIVE) {
         live_t* l = &lv[nlv++];
         memset(l, 0, sizeof *l);
         l->kind = LV_ASK; l->app = A_TERMINAL;
@@ -1689,7 +1746,7 @@ static int live_poll(void) {
         if (!dup) nmine++;
         int k = -1;
         for (int j = 0; j < npseen; j++) if (pseen[j].pid == pl[i].pid) k = j;
-        if (k < 0 && npseen < 16) { k = npseen++; pseen[k].pid = pl[i].pid; pseen[k].seen = t; }
+        if (k < 0 && npseen < 16) { k = npseen++; pseen[k].pid = pl[i].pid; pseen[k].seen = t; snprintf(pseen[k].name, sizeof pseen[k].name, "%s", pl[i].name); }
         if (k >= 0 && nkeep < 16) keep[nkeep++] = k;
         if (best < 0 || pl[i].usage > pl[best].usage) best = i;
     }
@@ -1697,7 +1754,19 @@ static int live_poll(void) {
     for (int j = 0; j < npseen; j++) {
         int alive = 0;
         for (int q = 0; q < nkeep; q++) if (keep[q] == j) alive = 1;
-        if (!alive) { pseen[j] = pseen[--npseen]; j--; }
+        if (!alive) {
+            // the last of a program's threads to go, after two seconds or more: it finished
+            int more = 0;
+            for (int q = 0; q < nkeep; q++) if (!strcmp(pseen[keep[q]].name, pseen[j].name) && keep[q] != j) more = 1;
+            if (!more && t - pseen[j].seen >= 2000 && !(done_ev.at && t - done_ev.at < 1500 && !strcmp(done_ev.name, pseen[j].name))) {
+                snprintf(done_ev.name, sizeof done_ev.name, "%s", pseen[j].name);
+                done_ev.ran = t - pseen[j].seen;
+                done_ev.at = t;
+            }
+            // keep[] holds indexes: the one moved down into j is renumbered
+            for (int q = 0; q < nkeep; q++) if (keep[q] == npseen - 1) keep[q] = j;
+            pseen[j] = pseen[--npseen]; j--;
+        }
     }
     lv_progs = nmine;
     if (best >= 0 && nlv < NLIVE) {
@@ -1737,23 +1806,54 @@ static int live_poll(void) {
     return 1;
 }
 
-static const char* live_icon(int k) { return k==LV_MUSIC?"music": k == LV_TIMER ? "timer" : k == LV_ASK ? "lock" : k == LV_PROG ? "terminal" : "network"; }
-static col_t live_col(int k) { return k==LV_MUSIC?HEX(0xff4166): k == LV_TIMER ? HEX(0xff9f0a) : k == LV_ASK ? HEX(0xffd60a) : k == LV_PROG ? HEX(0x34d27b) : HEX(0x2997ff); }
+static const char* live_icon(int k) { return k==LV_MUSIC?"music": k == LV_TIMER ? "timer" : k == LV_ASK ? "lock" : k == LV_PROG ? "terminal" : k == LV_DONE ? "check" : k == LV_NOTE ? "bell" : "network"; }
+static col_t live_col(int k) { return k==LV_MUSIC?HEX(0xff4166): k == LV_TIMER ? HEX(0xff9f0a) : k == LV_ASK ? HEX(0xffd60a) : k == LV_PROG || k == LV_DONE ? HEX(0x34d27b) : k == LV_NOTE ? HEX(0xbf8cff) : HEX(0x2997ff); }
+// the music's level as bars: the last few tenths of a second, newest on the right
+static void lvl_bars(float x, float cy, float h, col_t c) {
+    for (int i = 0; i < 4; i++) {
+        float v = lvl_hist[2 + i];
+        float bh = 3 + (h - 3) * clamp01(v * 1.6f);
+        fill_rrect(x + i * 5, cy - bh / 2, 3, bh, 1.5f, c);
+    }
+}
+static int isl_notice(int app, const char* title, const char* body) {
+    if (P.island == 2) return 0;
+    note_ev.app = app;
+    snprintf(note_ev.title, sizeof note_ev.title, "%s", title);
+    snprintf(note_ev.body, sizeof note_ev.body, "%s", body);
+    note_ev.at = now_ms();
+    live_poll();
+    damage(isl_damage_rect());
+    return 1;
+}
 
 static int isl_shown(void) { return P.island == 0 || (P.island == 1 && nlv > 0); }
+static float isl_val_w(const live_t* l) { return l->kind == LV_MUSIC && !*l->val ? 18 : text_tnum_w(F_SEMI, 12.5f, l->val, 0); }
 static float isl_closed_w(void) {
     if (!nlv) return 126;
-    float w = 14 + 16 + 8 + text_w(F_SEMI, 12.5f, lv[0].title) + 16 + text_tnum_w(F_SEMI, 12.5f, lv[0].val, 0) + 14;
-    if (nlv > 1) w += 22;
+    float w = 14 + 18 + 8 + text_w(F_SEMI, 12.5f, lv[0].title) + 16 + isl_val_w(&lv[0]) + 14;
+    if (nlv > 2) w += 22;
     return w < 160 ? 160 : w > 380 ? 380 : w;
 }
-static float isl_open_h(void) { return 12 + (nlv ? nlv : 1) * 54 + 44 + 8; }
+// the second activity: a ball of its own beside the island
+static rect_t isl_ball(float k) {
+    float w = isl_closed_w();
+    return R((int)(SW / 2 + w / 2 + 6), 3, 24, 24);
+}
+static int isl_row_h(const live_t* l) { return l->kind == LV_MUSIC ? 92 : 54; }
+static float isl_open_h(void) {
+    float h = 12;
+    if (!nlv) h += 54;
+    for (int i = 0; i < nlv; i++) h += isl_row_h(&lv[i]);
+    return h + 44 + 8;
+}
 static rect_t isl_rect(float k) {
     float e = ease_out(k);
     float w = isl_closed_w() + (400 - isl_closed_w()) * e, h = 24 + (isl_open_h() - 24) * e;
     return R((int)(SW / 2 - w / 2), 3, (int)w, (int)h);
 }
 static rect_t isl_damage(void) { return R(SW / 2 - 260, 0, 520, (int)isl_open_h() + 70); }
+static rect_t isl_damage_rect(void) { return isl_damage(); }
 
 static void draw_island(void) {
     if (!isl_shown()) { nisl_hit = 0; return; }
@@ -1765,25 +1865,55 @@ static void draw_island(void) {
     fill_rrect((float)r.x, (float)r.y, (float)r.w, (float)r.h, rad, HEX(0x000000));
     col_t wt = HEX(0xFFFFFF), mt = HEX(0x9a9aa2);
     // the timer rang: a soft ring of light for a few seconds
-    if (tm_done && t_now - tm_done < 8000 && !P.motion) {
-        float ph = 0.5f + 0.5f * sinf((float)(t_now - tm_done) / 160.f);
+    if (tm_done) {
+        int pulse = t_now - tm_done < 60000 && !P.motion;
+        float ph = pulse ? 0.5f + 0.5f * sinf((float)(t_now - tm_done) / 160.f) : 0.6f;
         stroke_rrect((float)r.x + 1, (float)r.y + 1, (float)r.w - 2, (float)r.h - 2, rad - 1, 2, with_alpha(HEX(0xff9f0a), 0.35f + 0.5f * ph));
-        busy = 1;
+        if (pulse) busy = 1;
     }
     float ca = clamp01(1 - e * 2.5f), oa = clamp01(e * 2 - 1);
     if (ca > 0.01f && nlv) {
         live_t* l = &lv[0];
         float x = r.x + 14;
-        icon(live_icon(l->kind), x, r.y + 4, 16, 2, with_alpha(live_col(l->kind), ca));
-        text(F_SEMI, 12.5f, x + 16 + 8, r.y + 5, with_alpha(wt, ca), l->title);
-        float vw = text_tnum_w(F_SEMI, 12.5f, l->val, 0);
-        float vx = r.x + r.w - 14 - vw - (nlv > 1 ? 22 : 0);
-        text_tnum(F_SEMI, 12.5f, vx, r.y + 5, with_alpha(live_col(l->kind), ca), l->val, 0);
-        if (nlv > 1) {
+        if (l->kind == LV_MUSIC) {
+            plutovg_canvas_save(cv);
+            plutovg_canvas_set_opacity(cv, ca);
+            player_art((int)x, r.y + 3, 18, 5);
+            plutovg_canvas_restore(cv);
+        } else {
+            icon(live_icon(l->kind), x + 1, r.y + 4, 16, 2, with_alpha(live_col(l->kind), ca));
+        }
+        float vw = isl_val_w(l);
+        float vx = r.x + r.w - 14 - vw - (nlv > 2 ? 22 : 0);
+        clip_push(R((int)x + 26, r.y, (int)(vx - x - 26 - 8), 24));
+        text(F_SEMI, 12.5f, x + 18 + 8, r.y + 5, with_alpha(wt, ca), l->title);
+        clip_pop();
+        if (l->kind == LV_MUSIC && !*l->val) lvl_bars(vx, r.y + 12, 14, with_alpha(live_col(l->kind), ca));
+        else text_tnum(F_SEMI, 12.5f, vx, r.y + 5, with_alpha(live_col(l->kind), ca), l->val, 0);
+        if (nlv > 2) {
             char m[8];
-            snprintf(m, sizeof m, "+%d", nlv - 1);
+            snprintf(m, sizeof m, "+%d", nlv - 2);
             text(F_SEMI, 11, r.x + r.w - 14 - 16, r.y + 6, with_alpha(mt, ca), m);
         }
+    }
+    // the second activity, as a ball of its own (it merges into the island as that opens)
+    if (ca > 0.01f && nlv > 1) {
+        rect_t b = isl_ball(isl_k);
+        live_t* l = &lv[1];
+        fill_circle(b.x + 12.f, b.y + 12.f, 12, with_alpha(HEX(0x000000), ca));
+        if (l->kind == LV_MUSIC) {
+            plutovg_canvas_save(cv);
+            plutovg_canvas_set_opacity(cv, ca);
+            player_art(b.x + 3, b.y + 3, 18, 9);
+            plutovg_canvas_restore(cv);
+        } else if (l->kind == LV_TIMER || l->kind == LV_PROG) {
+            stroke_circle(b.x + 12.f, b.y + 12.f, 9, 2, with_alpha(wt, 0.18f * ca));
+            if (l->prog > 0.001f) stroke_arc(b.x + 12.f, b.y + 12.f, 9, -1.5708f, -1.5708f + 6.2832f * clamp01(l->prog), 2, with_alpha(live_col(l->kind), ca));
+            icon(live_icon(l->kind), b.x + 7, b.y + 7, 10, 2, with_alpha(live_col(l->kind), ca));
+        } else {
+            icon(live_icon(l->kind), b.x + 5, b.y + 5, 14, 2, with_alpha(live_col(l->kind), ca));
+        }
+        if (nisl_hit < NHIT) { isl_hit[nisl_hit] = b; isl_hit_act[nisl_hit++] = 400; }
     }
     if (oa > 0.01f) {
         clip_push(r);
@@ -1795,6 +1925,40 @@ static void draw_island(void) {
         for (int i = 0; i < nlv; i++) {
             live_t* l = &lv[i];
             float x = r.x + 14, rw = r.w - 28;
+            if (l->kind == LV_MUSIC) {
+                // the player: cover, song and artist, the level, where it is, and its buttons
+                plutovg_canvas_save(cv);
+                plutovg_canvas_set_opacity(cv, oa);
+                player_art((int)x, (int)y + 2, 48, 10);
+                plutovg_canvas_restore(cv);
+                clip_push(R((int)x + 60, (int)y, (int)(rw - 60 - 30), 50));
+                text(F_SEMI, 13.5f, x + 60, y + 6, with_alpha(wt, oa), l->title);
+                text(F_REG, 11.5f, x + 60, y + 25, with_alpha(mt, oa), l->sub);
+                clip_pop();
+                if (player_playing()) lvl_bars(x + rw - 18, y + 16, 18, with_alpha(live_col(l->kind), oa));
+                else text_r(F_MED, 11.5f, x + rw, y + 10, with_alpha(mt, oa), "Paused");
+                unsigned at = player_seconds(), len = player_length();
+                char a[16], b2[16];
+                snprintf(a, sizeof a, "%u:%02u", at / 60, at % 60);
+                snprintf(b2, sizeof b2, "-%u:%02u", (len > at ? len - at : 0) / 60, (len > at ? len - at : 0) % 60);
+                float py = y + 60;
+                text_tnum(F_MED, 10.5f, x, py - 6, with_alpha(mt, oa), a, 0);
+                float bw2 = text_tnum_w(F_MED, 10.5f, b2, 0);
+                text_tnum(F_MED, 10.5f, x + rw - bw2, py - 6, with_alpha(mt, oa), b2, 0);
+                float bx0 = x + 36, bw0 = rw - 72 - bw2 + 24;
+                fill_rrect(bx0, py, bw0, 4, 2, with_alpha(wt, 0.16f * oa));
+                fill_rrect(bx0, py, bw0 * clamp01(l->prog), 4, 2, with_alpha(wt, 0.9f * oa));
+                // back, play or pause, next
+                const char* ic3[3] = { "prev", player_playing() ? "pause" : "play", "next" };
+                for (int k2 = 0; k2 < 3; k2++) {
+                    float cx = SW / 2.f + (k2 - 1) * 46.f, cy = py + 16;
+                    icon(ic3[k2], cx - 9, cy - 4, 18, 2, with_alpha(wt, oa));
+                    if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)cx - 18, (int)cy - 10, 36, 30); isl_hit_act[nisl_hit++] = 300 + k2; }
+                }
+                if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)x, (int)y, (int)rw, 52); isl_hit_act[nisl_hit++] = i; }
+                y += isl_row_h(l);
+                continue;
+            }
             fill_circle(x + 17, y + 21, 17, with_alpha(live_col(l->kind), 0.20f * oa));
             icon(live_icon(l->kind), x + 17 - 9, y + 12, 18, 2, with_alpha(live_col(l->kind), oa));
             float vw = text_tnum_w(F_SEMI, 15, l->val, 0);
@@ -1807,7 +1971,7 @@ static void draw_island(void) {
                 fill_rrect(x + 44, y + 42, rw - 44, 3, 1.5f, with_alpha(wt, 0.14f * oa));
                 fill_rrect(x + 44, y + 42, (rw - 44) * clamp01(l->prog), 3, 1.5f, with_alpha(live_col(l->kind), oa));
             }
-            if (nisl_hit < NLIVE + 4) { isl_hit[nisl_hit] = R((int)x, (int)y, (int)rw, 50); isl_hit_act[nisl_hit++] = i; }
+            if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)x, (int)y, (int)rw, 50); isl_hit_act[nisl_hit++] = i; }
             y += 54;
         }
         // the timer's buttons
@@ -1818,7 +1982,7 @@ static void draw_island(void) {
             float bw = text_w(F_MED, 12.5f, lb) + 28;
             fill_rrect(SW / 2.f - bw / 2, y, bw, 26, 13, with_alpha(wt, 0.12f * oa));
             text_c(F_MED, 12.5f, SW / 2.f, y + 6, with_alpha(wt, oa), lb);
-            if (nisl_hit < NLIVE + 4) { isl_hit[nisl_hit] = R((int)(SW / 2.f - bw / 2), (int)y, (int)bw, 26); isl_hit_act[nisl_hit++] = 100; }
+            if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)(SW / 2.f - bw / 2), (int)y, (int)bw, 26); isl_hit_act[nisl_hit++] = 100; }
         } else {
             float bx = r.x + 14;
             icon("timer", bx, y + 5, 16, 2, with_alpha(mt, oa));
@@ -1830,7 +1994,7 @@ static void draw_island(void) {
                 float tx = gx + i * (bw + 6);
                 fill_rrect(tx, y, bw, 26, 13, with_alpha(wt, 0.12f * oa));
                 text_c(F_MED, 12.5f, tx + bw / 2, y + 6, with_alpha(wt, oa), m);
-                if (nisl_hit < NLIVE + 4) { isl_hit[nisl_hit] = R((int)tx, (int)y, (int)bw, 26); isl_hit_act[nisl_hit++] = 200 + i; }
+                if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)tx, (int)y, (int)bw, 26); isl_hit_act[nisl_hit++] = 200 + i; }
             }
         }
         clip_pop();
@@ -1839,11 +2003,25 @@ static void draw_island(void) {
 static void isl_step(void) {
     float k = approach(isl_k, isl_kt, 70);
     if (k != isl_k) { isl_k = k; damage(isl_damage()); }
+    if (player_playing() && (isl_shown() || locked) && !P.motion) {
+        if (t_now - lvl_t >= 100) {
+            lvl_t = t_now;
+            memmove(lvl_hist, lvl_hist + 1, sizeof lvl_hist - sizeof lvl_hist[0]);
+            lvl_hist[5] = player_level();
+            if (locked) { damage(R(SW / 2 - 260, 0, 520, 32)); damage(lkp_rect()); }
+            else damage(R(SW / 2 - 260, 0, 520, isl_k > 0.05f ? (int)isl_open_h() + 10 : 32));
+        }
+        busy = 1;
+    }
 }
 // 1: the click was the island's
 static int isl_click(int x, int y) {
     if (!isl_shown() || locked) return 0;
     rect_t r = isl_rect(isl_k);
+    if (isl_k < 0.1f && nlv > 1 && in_rect(isl_ball(isl_k), x, y)) {
+        if (lv[1].app >= 0) open_app(lv[1].app);
+        return 1;
+    }
     if (!in_rect(r, x, y)) {
         if (isl_kt > 0) { isl_kt = 0; damage(isl_damage()); }
         return 0;
@@ -1853,6 +2031,9 @@ static int isl_click(int x, int y) {
         if (!in_rect(isl_hit[i], x, y)) continue;
         int a = isl_hit_act[i];
         if (a == 100) timer_program(0, 0);
+        else if (a == 300 || a == 302) { player_step(a == 300 ? -1 : 1); live_poll(); damage(isl_damage()); }
+        else if (a == 301) { player_toggle(); live_poll(); damage(isl_damage()); }
+        else if (a == 400) continue;
         else if (a >= 200 && a < 204) clock_start_timer(TM_MIN[a - 200] * 60u);
         else if (a >= 0 && a < nlv) {
             if (lv[a].kind == LV_TIMER && tm_done) timer_program(0, 0);
@@ -1915,6 +2096,71 @@ static void live_row_draw(float cy, float a) {
     }
 }
 static float live_row_y(void) { return lk_top() + lclk.digits_h + 26; }
+
+// --- The lock screen's island and player (stage 76) --------------------------------------
+// The island stays at the top, closed, as it is on the desktop. While music plays, a glass
+// card low on the screen shows the song, where it is, and back, play or pause and next,
+// which work without unlocking (as on a phone); it gives way to the password.
+static int lock_has_island(void) { return P.island != 2 && nlv > 0; }
+static void lock_island(void) {
+    float k = isl_k, kt = isl_kt;
+    isl_k = isl_kt = 0;
+    draw_island();
+    isl_k = k; isl_kt = kt;
+    nisl_hit = 0;
+}
+static rect_t lkp_rect(void) { return R(SW / 2 - 190, SH - 66 - 28 - 96, 380, 96); }
+static rect_t lkp_hit[3];
+static int lkp_shown;
+static void lock_player_draw(float a) {
+    lkp_shown = 0;
+    if (a <= 0.01f || !player_active()) return;
+    rect_t c = lkp_rect();
+    col_t w = HEX(0xFFFFFF), m = RGBA(255, 255, 255, 170);
+    plutovg_canvas_save(cv);
+    plutovg_canvas_set_opacity(cv, a);
+    glass_rrect((float)c.x, (float)c.y, (float)c.w, (float)c.h, 22, RGBA(0, 0, 0, 70));
+    hairline_rrect((float)c.x, (float)c.y, (float)c.w, (float)c.h, 22, RGBA(255, 255, 255, 60));
+    player_art(c.x + 14, c.y + 14, 50, 10);
+    plutovg_canvas_restore(cv);
+    live_t* l = NULL;
+    for (int i = 0; i < nlv; i++) if (lv[i].kind == LV_MUSIC) l = &lv[i];
+    if (!l) return;
+    float tx = c.x + 76, tw = c.w - 76 - 16 - 30;
+    clip_push(R((int)tx, c.y + 10, (int)tw, 44));
+    text(F_SEMI, 14, tx, c.y + 16, with_alpha(w, a), l->title);
+    text(F_REG, 12, tx, c.y + 35, with_alpha(m, a), l->sub);
+    clip_pop();
+    if (player_playing()) lvl_bars(c.x + c.w - 16 - 18, c.y + 28, 18, with_alpha(HEX(0xff4166), a));
+    unsigned at = player_seconds(), len = player_length();
+    char s1[16], s2[16];
+    snprintf(s1, sizeof s1, "%u:%02u", at / 60, at % 60);
+    snprintf(s2, sizeof s2, "-%u:%02u", (len > at ? len - at : 0) / 60, (len > at ? len - at : 0) % 60);
+    float py = c.y + 72, bx = tx + 34, bw = c.w - 76 - 16 - 68;
+    text_tnum(F_MED, 10.5f, tx, py - 6, with_alpha(m, a), s1, 0);
+    text_tnum(F_MED, 10.5f, c.x + c.w - 16 - text_tnum_w(F_MED, 10.5f, s2, 0), py - 6, with_alpha(m, a), s2, 0);
+    fill_rrect(bx, py, bw, 4, 2, with_alpha(w, 0.2f * a));
+    fill_rrect(bx, py, bw * clamp01(l->prog), 4, 2, with_alpha(w, 0.9f * a));
+    // the buttons sit on the card's right, above the bar
+    const char* ic3[3] = { "prev", player_playing() ? "pause" : "play", "next" };
+    for (int k = 0; k < 3; k++) {
+        float cx = c.x + c.w / 2.f + 30 + (k - 1) * 40.f, cy = c.y + 50;
+        icon(ic3[k], cx - 8, cy - 8, 16, 2, with_alpha(w, a));
+        lkp_hit[k] = R((int)cx - 17, (int)cy - 14, 34, 28);
+    }
+    lkp_shown = 1;
+}
+static int lock_player_click(int x, int y) {
+    if (!lkp_shown || !in_rect(lkp_rect(), x, y)) return 0;
+    for (int k = 0; k < 3; k++) if (in_rect(lkp_hit[k], x, y)) {
+        if (k == 1) player_toggle(); else player_step(k == 0 ? -1 : 1);
+        live_poll();
+        damage(lkp_rect());
+        damage(R(SW / 2 - 260, 0, 520, 40));
+        return 1;
+    }
+    return 1;   // the card itself: nothing to do, and the password stays down
+}
 
 static void render(rect_t d) {
     uint64_t t0 = now_ms();
@@ -2076,6 +2322,7 @@ static void network_settings(void) {
 static void click(int x, int y) {
     if (locked) {
         lk_active = now_ms();
+        if (lk_e < 0.3f && lock_player_click(x, y)) return;
         if (lk_target < 1 || lk_e < 0.9f) { if (!si.users && !lock_wait) unlock(); else lock_wake(); return; }
         if (lock_wait) return;
         float by = lk_group_y();

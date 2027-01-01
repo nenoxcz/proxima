@@ -45,6 +45,7 @@ void fill_rrect(float x, float y, float w, float h, float r, col_t c);
 void stroke_rrect(float x, float y, float w, float h, float r, float lw, col_t c);
 void fill_circle(float cx, float cy, float r, col_t c);
 void stroke_circle(float cx, float cy, float r, float lw, col_t c);
+void stroke_arc(float cx, float cy, float r, float a0, float a1, float lw, col_t c);
 void grad_rrect(float x, float y, float w, float h, float r, col_t c0, col_t c1, float deg);
 void glass_rrect(float x, float y, float w, float h, float r, col_t tint);   // blurred wallpaper + tint
 void hairline_rrect(float x, float y, float w, float h, float r, col_t c);    // a 0.5 px border
@@ -264,6 +265,12 @@ void player_toggle(void);
 int player_available(void);
 int player_playing(void);
 const char* player_title(void);
+int player_active(void);
+unsigned player_seconds(void);
+unsigned player_length(void);
+float player_level(void);
+void player_step(int step);
+void player_art(int x, int y, int size, float r);
 void player_volume(int v);
 void video_enter(int favorites);
 int video_pump(rect_t b,int visible);

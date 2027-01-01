@@ -176,6 +176,15 @@ void stroke_circle(float cx, float cy, float r, float lw, col_t c) {
     plutovg_canvas_stroke(cv);
 }
 
+// stage 76: part of a circle, from angle a0 to a1 (radians, clockwise from the right)
+void stroke_arc(float cx, float cy, float r, float a0, float a1, float lw, col_t c) {
+    plutovg_canvas_new_path(cv);
+    plutovg_canvas_arc(cv, cx, cy, r, a0, a1, 0);
+    set_col(c);
+    plutovg_canvas_set_line_width(cv, lw);
+    plutovg_canvas_stroke(cv);
+}
+
 static plutovg_color_t pc(col_t c) {
     plutovg_color_t o = { ((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, (c >> 24) / 255.f };
     return o;

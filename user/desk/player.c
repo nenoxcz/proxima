@@ -1215,3 +1215,14 @@ int player_key(char key) {
     }
     return 1;
 }
+
+// --- For the island and the lock screen (stage 76) ------------------------------------------
+// What is playing, read from the same published state the window draws from.
+int player_active(void) { return (display.state==PLAYING || display.state==PAUSED) && *display.title; }
+unsigned player_seconds(void) { return (unsigned)(display.position/RATE); }
+unsigned player_length(void) { return (unsigned)(display.total/RATE); }
+// the loudest sample just played, 0..1 (it falls away between chunks)
+float player_level(void) { return display.state==PLAYING ? display.peak/32768.f : 0; }
+void player_step(int step) { adjacent(step); }
+// the cover as the window shows it (the sleeve when the song has none)
+void player_art(int x,int y,int size,float r) { art_at(x,y,size,r); }
