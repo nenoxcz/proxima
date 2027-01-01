@@ -2,6 +2,15 @@
 // the wallpaper, inside the desktop program
     .section .rodata
     .balign 16
+    .global font_kr, font_kr_medium, font_kr_semi, font_kr_bold
+font_kr: .incbin "third_party/fonts/ProximaKR-Regular.ttf"
+    .balign 16
+font_kr_medium: .incbin "third_party/fonts/ProximaKR-Medium.ttf"
+    .balign 16
+font_kr_semi: .incbin "third_party/fonts/ProximaKR-SemiBold.ttf"
+    .balign 16
+font_kr_bold: .incbin "third_party/fonts/ProximaKR-Bold.ttf"
+    .balign 16
     .global font_reg, font_med, font_semi, font_bold, font_disp, font_mono, font_clock, wall_jpg, wall_jpg_len
 font_reg:  .incbin "third_party/fonts/Inter-Regular.ttf"
     .balign 16

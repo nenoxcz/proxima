@@ -1,7 +1,7 @@
 // apps.c - the app windows' bodies (apps.jsx). Terminal is the kernel's
 // console; File Explorer shows the disk; System Monitor, Settings and the
 // Control Center read the kernel's numbers. The AI apps of the design
-// (LOGOS, Studio, Model Manager, Project Launcher) and the Browser are not
+// (LOGOS, Studio, Model Manager, Project Launcher) are not
 // in Proxima yet: their windows say so instead of showing sample data.
 #include <dirent.h>
 #include <math.h>
@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include "desk.h"
 #include "lock.h"
 
@@ -146,7 +147,8 @@ static void finder_load(win_t* w) {
 static const char* kind_of(const fent_t* f) {
     if (f->dir) return "folder";
     const char* e = strrchr(f->n, '.');
-    if (e && (!strcasecmp(e, ".png") || !strcasecmp(e, ".jpg") || !strcasecmp(e, ".jpeg"))) return "image";
+    if (e && (!strcasecmp(e,".mp3") || !strcasecmp(e,".wav"))) return "music";
+    if (e && (!strcasecmp(e, ".png") || !strcasecmp(e, ".jpg") || !strcasecmp(e, ".jpeg") || !strcasecmp(e, ".webp"))) return "image";
     return "doc";
 }
 
@@ -155,6 +157,7 @@ static const place_t PLACES[] = {
     { "Favorites", NULL, NULL, NULL }, { NULL, "disk", "Disk", "/" }, { NULL, "folder-sm", "Apps", "/APPS" },
     { NULL, "user", "Homes", "/HOME" }, { "Locations", NULL, NULL, NULL }, { NULL, "cpu", "System", "/SYSTEM" },
     { NULL, "folder-sm", "Boot (EFI)", "/EFI" },
+    { NULL, "pictures", "Camera", "/CAMERA" }, { NULL, "pictures", "Wallpapers", "/WALLS" },
 };
 #define NPLACES ((int)(sizeof PLACES / sizeof PLACES[0]))
 
@@ -268,21 +271,13 @@ static void finder_draw(win_t* w, rect_t b) {
 static void finder_open_file(win_t* w, fent_t* f) {
     char p[512];
     snprintf(p, sizeof p, "%s%s%s", w->path, strcmp(w->path, "/") ? "/" : "", f->n);
+    if (!strcmp(kind_of(f),"music")) { open_app(A_MUSIC); player_file(p); return; }
+    if (!strcmp(kind_of(f),"image")) { open_app(A_PHOTOS); photos_open(p); return; }
     w->look = 1;
     if (w->lookimg) { plutovg_surface_destroy(w->lookimg); w->lookimg = NULL; }
     w->lookbuf[0] = 0;
     char sz[24];
     fmt_size(f->size, sz, sizeof sz);
-    if (!strcmp(kind_of(f), "image") && f->size < 8 * 1024 * 1024) {
-        FILE* fp = fopen(p, "rb");
-        if (fp) {
-            unsigned char* d = malloc((size_t)f->size);
-            if (d && fread(d, 1, (size_t)f->size, fp) == f->size) w->lookimg = plutovg_surface_load_from_image_data(d, (int)f->size);
-            free(d);
-            fclose(fp);
-        }
-        if (w->lookimg) return;
-    }
     FILE* fp = fopen(p, "rb");
     int n = 0, text_like = 1;
     if (fp) {
@@ -345,6 +340,279 @@ static int finder_click(win_t* w, rect_t b, int x, int y, int down) {
         return 1;
     }
     w->pick[0] = 0;
+    return 1;
+}
+
+// The Settings image picker browses the same disk as File Explorer.
+static int wall_rows(rect_t b) { int n = (b.h - 140) / 30; return n < 1 ? 1 : n; }
+static int wall_visible(const fent_t* f) { return f->dir || !strcmp(kind_of(f), "image"); }
+static int wall_count(void) {
+    int n = 0;
+    for (int i = 0; i < nents; i++) if (wall_visible(&ents[i])) n++;
+    return n;
+}
+static fent_t* wall_entry(int index) {
+    for (int i = 0; i < nents; i++) if (wall_visible(&ents[i]) && index-- == 0) return &ents[i];
+    return NULL;
+}
+static int wall_join(win_t* w, const char* name, char* out, size_t cap) {
+    int n = snprintf(out, cap, "%s%s%s", w->path, strcmp(w->path, "/") ? "/" : "", name);
+    return n >= 0 && (size_t)n < cap;
+}
+static void wall_picker_clear(win_t* w) {
+    if (w->lookimg) plutovg_surface_destroy(w->lookimg);
+    w->lookimg = NULL; w->pick[0] = 0; w->look = 0;
+}
+// Only the bundled collection is cached. Loading one tile per pass keeps
+// the pointer and the rest of the desktop live while reading from AHCI.
+static const char* const gallery_files[] = {
+    "/WALLS/PROX01.JPG", "/WALLS/PROX02.JPG", "/WALLS/PROX03.JPG", "/WALLS/PROX04.JPG",
+    "/WALLS/PROX05.JPG", "/WALLS/PROX06.JPG", "/WALLS/PROX07.JPG", "/WALLS/PROX08.JPG",
+    "/WALLS/PROX09.JPG", "/WALLS/PROX10.JPG", "/WALLS/AURORA.PNG", "/WALLS/DUNES.PNG",
+    "/WALLS/NATIVE.JPG", "/WALLS/PEAKS.JPG",
+    "/CAMERA/20250809_200127.jpg", "/CAMERA/20250809_201851.jpg",
+    "/CAMERA/20250809_201855.jpg", "/CAMERA/20250811_205733.jpg",
+    "/CAMERA/20250811_205929.jpg", "/CAMERA/20250811_210444.jpg"
+};
+enum { GALLERY_N = sizeof gallery_files / sizeof *gallery_files, CAMERA = GALLERY_N-6, GRID_N = CAMERA-2 };
+static plutovg_surface_t* thumbs[GALLERY_N];
+static float crop[GALLERY_N];
+static int loaded, camera_ready, camera_started, camera_shown, camera_present;
+const char* gallery_path(int i) {
+    return (unsigned)i < GALLERY_N ? gallery_files[i] : NULL;
+}
+
+static rect_t gallery_tile(rect_t b,int i) {
+    if (i >= CAMERA) {
+        int dw=(b.w-28)/3, dh=(b.h-114)/2;
+        int width=dw-14, height=dh-30;
+        if (width*5 > height*8) width=height*8/5;
+        else height=width*5/8;
+        return R(b.x+14+dw*((i-CAMERA)%3)+(dw-width)/2,
+                 b.y+58+dh*((i-CAMERA)/3)+(dh-height-22)/2,width,height);
+    }
+    if (i >= GRID_N) {
+        int width = b.w >= 620 ? 114 : 48;
+        return R(b.x+b.w-110-(CAMERA-i)*(width+8),b.y+10,width,34);
+    }
+    int dw=(b.w-28)/4, dh=(b.h-114)/3;
+    int width=dw-14, height=dh-30;
+    if (width*5 > height*8) width=height*8/5;
+    else height=width*5/8;
+    return R(b.x+14+dw*(i%4)+(dw-width)/2,b.y+58+dh*(i/4)+(dh-height-22)/2,width,height);
+}
+static void draw_cover(plutovg_canvas_t* canvas, plutovg_surface_t* s,rect_t r,float radius,float anchor) {
+    int w=plutovg_surface_get_width(s),h=plutovg_surface_get_height(s);
+    float k=(float)r.w/w > (float)r.h/h ? (float)r.w/w : (float)r.h/h;
+    plutovg_matrix_t m;
+    plutovg_matrix_init_translate(&m,r.x+(r.w-w*k)/2,r.y+(r.h-h*k)*anchor);
+    plutovg_matrix_scale(&m,k,k);
+    plutovg_canvas_set_texture(canvas,s,PLUTOVG_TEXTURE_TYPE_PLAIN,1,&m);
+    plutovg_canvas_new_path(canvas);
+    plutovg_canvas_round_rect(canvas,r.x,r.y,r.w,r.h,radius,radius);
+    plutovg_canvas_fill(canvas);
+}
+static void gallery_load(int i) {
+    plutovg_surface_t* pic=wall_image_decode(gallery_path(i),1);
+    if (pic) {
+        crop[i]=lock_crop(pic);
+        int pw=plutovg_surface_get_width(pic),ph=plutovg_surface_get_height(pic);
+        int tw=i>=CAMERA ? 268 : i>=GRID_N ? 40 : 200,th=tw*ph/pw;
+        if (th>360) { th=360; tw=th*pw/ph; }
+        thumbs[i]=plutovg_surface_create(tw,th);
+        if (thumbs[i]) {
+            wall_resample(thumbs[i],R(0,0,tw,th),pic,.5f);
+        }
+        plutovg_surface_destroy(pic);
+    }
+}
+// Large baseline JPEGs still need an entropy pass. Do it once off the UI
+// thread, publishing each completed tile in filename order.
+static void* camera_previews(void* unused) {
+    (void)unused;
+    for (int i=CAMERA;i<GALLERY_N;i++) {
+        gallery_load(i);
+        __atomic_store_n(&camera_ready,i-CAMERA+1,__ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+int gallery_step(win_t* w) {
+    if (w->camera) {
+        if (!camera_started) {
+            pthread_t t;
+            camera_started=1;
+            if (pthread_create(&t,NULL,camera_previews,NULL)) camera_previews(NULL);
+            else pthread_detach(t);
+        }
+        int ready=__atomic_load_n(&camera_ready,__ATOMIC_ACQUIRE);
+        while (camera_shown<ready) damage(gallery_tile(win_body(w),CAMERA+camera_shown++));
+        return ready<GALLERY_N-CAMERA;
+    }
+    if (loaded>=CAMERA) return 0;
+    int i=(loaded++ + GRID_N)%CAMERA;
+    gallery_load(i);
+    damage(gallery_tile(win_body(w),i));
+    return loaded<CAMERA;
+}
+static void gallery_draw(win_t* w,rect_t b) {
+    fill_rect(b,T.surface);
+    if (b.w>480) text_ls(F_SEMI,21,b.x+20,b.y+15,T.text,w->camera?"london579130":"Wallpapers",-.4f);
+    rect_t h;
+    if (camera_present) button_soft(b.x+(b.w>480?190:12),b.y+13,w->camera?"Library":"Camera",&h);
+    if (!w->camera) for (int i=GRID_N;i<CAMERA;i++) {
+        rect_t tile=gallery_tile(b,i);
+        int selected=w->scroll==i;
+        fill_rrect(tile.x,tile.y,tile.w,tile.h,12,selected?T.accent_soft:T.surface2);
+        if (selected) stroke_rrect(tile.x,tile.y,tile.w,tile.h,12,1.5f,T.accent);
+        if (thumbs[i]) draw_cover(cv,thumbs[i],R(tile.x+5,tile.y+5,38,24),7,crop[i]);
+        if (tile.w>48) text(F_MED,13,tile.x+51,tile.y+9,selected?T.accent:T.text,i==GRID_N?"Original":"Peaks");
+    }
+    button_soft(b.x+b.w-105,b.y+13,"Browse...", &h);
+    for (int i=w->camera?CAMERA:0;i<(w->camera?GALLERY_N:GRID_N);i++) {
+        rect_t r=gallery_tile(b,i);
+        int on=w->scroll==i;
+        if (r.h<12) continue;
+        if (on) stroke_rrect(r.x-3,r.y-3,r.w+6,r.h+6,12,2.5f,T.accent);
+        fill_rrect(r.x,r.y,r.w,r.h,9,T.surface2);
+        if (i>=CAMERA && i-CAMERA>=camera_shown) {
+            text_c(F_REG,12,r.x+r.w/2,r.y+r.h/2-6,T.muted,"Loading...");
+        } else if (thumbs[i]) {
+            draw_cover(cv,thumbs[i],r,9,crop[i]);
+            if (w->look) {
+                fill_rrect(r.x,r.y,r.w,r.h,9,RGBA(0,0,0,145));
+                float pw=plutovg_surface_get_width(thumbs[i]),ph=plutovg_surface_get_height(thumbs[i]);
+                float k=r.w/pw < r.h/ph ? r.w/pw : r.h/ph;
+                draw_scaled(thumbs[i],r.x+(r.w-pw*k)/2,r.y+(r.h-ph*k)/2,pw*k,ph*k,2);
+            }
+        }
+        char title[28];
+        if (i>=CAMERA) snprintf(title,sizeof title,"%s",gallery_path(i)+8);
+        else if (i<10) snprintf(title,sizeof title,"Proxima %02d",i+1);
+        else strcpy(title,i==10 ? "Aurora" : "Dunes");
+        if (r.w>=74) {
+            char label[40]; text_fit(F_MED,12,title,r.w,label,sizeof label);
+            text_c(F_MED,12,r.x+r.w/2,r.y+r.h+6,on?T.accent:T.text,label);
+        }
+    }
+    int fy=b.y+b.h-43;
+    line_h(b.x+18,fy-14,b.w-36,T.hairline_soft);
+    for(int i=0;i<2;i++) {
+        int x=b.x+18+54*i;
+        fill_rrect(x,fy,50,28,8,w->look==i?T.accent:T.surface2);
+        text_c(F_MED,13,x+25,fy+6,w->look==i?HEX(0xffffff):T.text,i?"Fit":"Auto");
+    }
+    if (w->pick[0] && b.w>=480) text(F_MED,12,b.x+139,fy+6,T.muted,"Cannot open image");
+    else if (b.w>=590) text(F_REG,12,b.x+139,fy+6,T.muted,"Lock screen adjusts automatically");
+    button_soft(b.x+b.w-150,fy,"Cancel",&h);
+    button_primary(b.x+b.w-78,fy,28,"Apply",NULL,&h,1);
+}
+static int gallery_click(win_t* w,rect_t b,int x,int y) {
+    if (camera_present && in_rect(R(b.x+(b.w>480?190:12),b.y+10,85,36),x,y)) {
+        w->camera=!w->camera;
+        int active = P.gallery-1;
+        w->scroll=w->camera?GALLERY_DEFAULT-1:GRID_N;
+        if (active>=0 && active<GALLERY_N && (active>=CAMERA)==w->camera) w->scroll=active;
+        w->pick[0]=0; w->look=w->scroll==active && P.wall_fit; return 1;
+    }
+    if (in_rect(R(b.x+b.w-108,b.y+9,100,37),x,y)) {
+        wall_picker_clear(w); w->sub=1; w->scroll=0; strcpy(w->path,"/"); return 1;
+    }
+    int fy=b.y+b.h-43;
+    if (y>=fy && y<fy+32) {
+        if (x>=b.x+b.w-82) {
+            plutovg_surface_t* pic=wall_image_load(gallery_path(w->scroll));
+            if (!pic) { strcpy(w->pick,"error"); return 1; }
+            P.wall=0; P.gallery=w->scroll+1; P.wall_fit=w->look;
+            wall_apply(pic);
+            plutovg_surface_destroy(pic);
+            prefs_save();
+            w->sub=0; wall_picker_clear(w); damage_all();
+        } else if (x>=b.x+b.w-154) { w->sub=0; wall_picker_clear(w); }
+        else if (x>=b.x+18 && x<b.x+122) w->look=x>=b.x+70;
+        return 1;
+    }
+    for (int i=w->camera?CAMERA:0;i<(w->camera?GALLERY_N:CAMERA);i++) {
+        rect_t r=gallery_tile(b,i);
+        if (in_rect(R(r.x,r.y,r.w,r.h+(i>=GRID_N && i<CAMERA ? 0 : 20)),x,y)) {
+            w->pick[0]=0; w->scroll=i; w->look=0;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+static void wall_picker_draw(win_t* w, rect_t b) {
+    finder_load(w);
+    fill_rect(b, T.surface);
+    text_ls(F_SEMI, 22, b.x + 18, b.y + 14, T.text, "Choose wallpaper", -0.4f);
+    rect_t up;
+    button_soft(b.x + 18, b.y + 45, "Up", &up);
+    char path[256]; text_fit(F_REG, 13, w->path, b.w - 90, path, sizeof path);
+    text(F_REG, 13, b.x + 75, b.y + 51, T.muted, path);
+    int split = b.x + b.w * 3 / 5, rows = wall_rows(b), count = wall_count();
+    if (w->scroll < 0 || w->scroll * rows >= count) w->scroll = 0;
+    int top = b.y + 82;
+    for (int r = 0; r < rows; r++) {
+        fent_t* f = wall_entry(w->scroll * rows + r);
+        if (!f) break;
+        int y = top + r * 30, on = !strcmp(w->pick, f->n);
+        if (on) fill_rrect(b.x + 12, y, split - b.x - 18, 28, 6, T.accent_soft);
+        icon(f->dir ? "folder-sm" : "image", b.x + 20, y + 6, 16, 2, f->dir ? T.accent : T.muted);
+        char label[96]; text_fit(F_REG, 13, f->n, split - b.x - 56, label, sizeof label);
+        text(F_REG, 13, b.x + 44, y + 5, T.text, label);
+    }
+    if (!count) text(F_REG, 13, b.x + 20, top + 8, T.muted, "No folders or images here");
+    line_v(split, top, b.h - 140, T.hairline);
+    if (w->lookimg && split + 20 < b.x + b.w - 12) {
+        int pw = plutovg_surface_get_width(w->lookimg), ph = plutovg_surface_get_height(w->lookimg);
+        float aw = b.x + b.w - split - 28, ah = b.h - 154;
+        float k = aw / pw < ah / ph ? aw / pw : ah / ph;
+        draw_scaled(w->lookimg, split + 14 + (aw - pw * k) / 2, top + (ah - ph * k) / 2, pw * k, ph * k, 8);
+    } else text(F_REG, 12.5f, split + 14, top + 8, T.muted, "Select an image");
+    int fy = b.y + b.h - 42;
+    rect_t h;
+    button_soft(b.x + 18, fy, "Prev", &h);
+    button_soft(b.x + 78, fy, "Next", &h);
+    button_soft(b.x + b.w - 150, fy, "Cancel", &h);
+    button_primary(b.x + b.w - 78, fy, 28, "Apply", NULL, &h, w->lookimg ? 1 : 0.45f);
+    if (w->look) text(F_REG, 11, b.x + 18, fy - 18, T.muted, "Cannot read or save image (maximum 24 MB).");
+}
+static int wall_picker_click(win_t* w, rect_t b, int x, int y) {
+    finder_load(w);
+    int fy = b.y + b.h - 42, rows = wall_rows(b);
+    if (y >= fy && y < fy + 32) {
+        if (x >= b.x + b.w - 82) {
+            if (w->lookimg) {
+                char path[512];
+                if (wall_join(w, w->pick, path, sizeof path) && wall_select(path, w->lookimg)) {
+                    prefs_save(); wall_picker_clear(w); w->sub = 0; damage_all();
+                } else w->look = 1;
+            }
+        } else if (x >= b.x + b.w - 154) { wall_picker_clear(w); w->sub = 0; }
+        else if (x >= b.x + 76 && x < b.x + 140) { if ((w->scroll + 1) * rows < wall_count()) w->scroll++; }
+        else if (x < b.x + 76 && w->scroll > 0) w->scroll--;
+        return 1;
+    }
+    if (in_rect(R(b.x + 14, b.y + 40, 58, 34), x, y)) {
+        char* p = strrchr(w->path, '/');
+        if (p == w->path) w->path[1] = 0; else if (p) *p = 0;
+        wall_picker_clear(w); w->scroll = 0; return 1;
+    }
+    if (x < b.x + b.w * 3 / 5 && y >= b.y + 82 && y < b.y + 82 + rows * 30) {
+        fent_t* f = wall_entry(w->scroll * rows + (y - b.y - 82) / 30);
+        if (!f) return 1;
+        char path[512];
+        if (!wall_join(w, f->n, path, sizeof path)) { w->look = 1; return 1; }
+        wall_picker_clear(w);
+        if (f->dir) {
+            if (strlen(path) >= sizeof w->path) { w->look = 1; return 1; }
+            strcpy(w->path, path); w->scroll = 0;
+        } else {
+            snprintf(w->pick, sizeof w->pick, "%s", f->n);
+            w->lookimg = wall_image_load(path);
+            if (!w->lookimg) w->look = 1;
+        }
+    }
     return 1;
 }
 
@@ -422,8 +690,13 @@ static void monitor_tick(void) {
 }
 
 // --- Settings ----------------------------------------------------------------------------------
-static const char* CATS[7][2] = { { "user", "Account" }, { "clock", "Lock Screen" }, { "sun", "Appearance" }, { "wifi", "Network" }, { "bell", "Notifications" }, { "cpu", "Compute" }, { "lock", "Privacy" } };
-#define NCATS 7
+static const char* CATS[][2] = {
+    { "user", "Account" }, { "clock", "Lock Screen" }, { "sun", "Appearance" },
+    { "wifi", "Network" }, { "bell", "Notifications" }, { "cpu", "Compute" },
+    { "lock", "Privacy" }, { NULL, "Text & Fonts" }
+};
+enum { NCATS = sizeof CATS / sizeof CATS[0], FONT_FACE = 90, FONT_SIZE = 92,
+       FONT_CONTRAST = 95, FONT_RESET = 96 };
 static rect_t set_hits[64];
 static int set_hit_act[64], nset_hits;
 static void hit(rect_t r, int act) { if (nset_hits < 64) { set_hits[nset_hits] = r; set_hit_act[nset_hits++] = act; } }
@@ -437,6 +710,12 @@ static void face_preview_draw(int i, float cx, float y, col_t c) {
     if (fprev[i]) mask_draw(fprev[i], fprev_w[i], fprev_h[i], (int)(cx - fprev_w[i] / 2.f), (int)y + (30 - fprev_h[i]) / 2 + 2, c);
 }
 
+px_desk_net_t route_info;
+static void format_ip(char* buf, size_t cap, uint32_t ip) {
+    if (si.net_up && ip) snprintf(buf, cap, "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+    else snprintf(buf, cap, "Unavailable");
+}
+
 static float set_row(float x, float y, float w, const char* label, const char* desc) {
     line_h((int)x, (int)y, (int)w, with_alpha(T.hairline_soft, 0.6f));
     text(F_MED, 14.5f, x, y + 14, T.text, label);
@@ -445,7 +724,87 @@ static float set_row(float x, float y, float w, const char* label, const char* d
 }
 static void set_value(float rx, float y, const char* v) { text_r(F_REG, 13, rx, y + 22, T.muted, v); }
 
+static void font_settings(rect_t panel) {
+    int x = panel.x, y = panel.y, w = panel.w, right = x + w;
+    int room = panel.h - 367;
+    if (room < 0) room = 0;
+    if (room > 130) room = 130;
+    int gap = 14 + room / 13, line = 23 + room / 40;
+    int inset = w < 400 ? 15 : 20;
+    int size = P.read_size == 1 ? 18 : P.read_size == 2 ? 14 : 16;
+    rect_t reset;
+    const char* defaults = "Restore defaults";
+    button_soft(right - text_w(F_MED, 13, defaults) - 32, y - 49, defaults, &reset);
+    hit(reset, FONT_RESET);
+
+    // Render the sample through the same live text path as Notes and the desktop.
+    int h = 104 + room / 3;
+    int heading = 23 + room / 20;
+    grad_rrect(x, y, w, h, 15, mix(T.surface, T.accent, P.theme ? .11f : .18f), T.surface, 132);
+    hairline_rrect(x, y, w, h, 15, T.hairline);
+    int top = y + 12 + room / 16;
+    text(F_SEMI, 12.5f, x + inset, top, T.muted, "Friday, January 1");
+    text_r(F_MED, 12, right - inset, top, T.muted, "Live preview");
+    int title_y = y + (h - heading) / 2 - 5;
+    text_ls(F_BOLD, heading, x + inset, title_y, T.text, "오늘의 기록", -.65f);
+    text_r(F_SEMI, heading, right - inset, title_y, T.text, "9:41");
+    text(F_REG, size, x + inset, y + h - 35 - room / 16, T.text, "한강 산책  ·  A walk by the river");
+
+    y += h + gap;
+    text(F_SEMI, 14, x, y, T.text, "System font");
+    y += line;
+    h = 54 + room / 9;
+    for (int i = 0; i < 2; i++) {
+        int left = x + i * ((w + 10) / 2);
+        int width = i ? right - left : (w - 10) / 2;
+        int on = P.ui_face == i;
+        fill_rrect(left, y, width, h, 11, on ? T.accent_soft : T.surface);
+        stroke_rrect(left + 1, y + 1, width - 2, h - 2, 10, on ? 1.8f : 1, on ? T.accent : T.hairline);
+        text(F_SEMI, 14, left + 13, y + h / 2 - 19, T.text, i ? "Noto Sans KR" : "Inter");
+        text(F_REG, 11.5f, left + 13, y + h / 2 + 3, T.muted,
+             i ? "Hangul and Latin" : "Noto Sans KR for Hangul");
+        int cx = left + width - 19, cy = y + h / 2 - 10;
+        if (on) {
+            fill_circle(cx, cy, 8, T.accent);
+            icon("check", cx - 6, cy - 6, 12, 2.8f, HEX(0xffffff));
+        } else stroke_circle(cx, cy, 7, 1.2f, T.faint);
+        hit(R(left, y, width, h), FONT_FACE + i);
+    }
+
+    y += h + gap;
+    text(F_SEMI, 14, x, y, T.text, "Notes text size");
+    char value[16];
+    snprintf(value, sizeof value, "%d px", size);
+    text_r(F_MED, 13, right, y, T.muted, value);
+    y += line;
+    h = 34 + room / 16;
+    fill_rrect(x, y, w, h, 10, T.surface2);
+    static const char* const labels[] = { "Compact", "Standard", "Large" };
+    static const int order[] = { 2, 0, 1 }; // keep the default at zero on disk
+    for (int i = 0; i < 3; i++) {
+        int left = x + w * i / 3, width = x + w * (i + 1) / 3 - left;
+        int on = P.read_size == order[i];
+        if (on) {
+            fill_rrect(left + 3, y + 3, width - 6, h - 6, 8, P.theme ? T.surface : T.surface3);
+            hairline_rrect(left + 3, y + 3, width - 6, h - 6, 8, T.hairline);
+        }
+        text_c(on ? F_SEMI : F_MED, 13, left + width / 2, y + h / 2 - 8,
+               on ? T.text : T.muted, labels[i]);
+        hit(R(left, y, width, h), FONT_SIZE + order[i]);
+    }
+
+    y += h + gap;
+    line_h(x, y, w, T.hairline_soft);
+    int mid = y + 32 + room / 13;
+    text(F_MED, 14.5f, x, mid - 19, T.text, "High contrast");
+    text(F_REG, 12.5f, x, mid + 3, T.muted, "Make labels and body text easier to read.");
+    toggle(right - 40, mid - 12, P.high_contrast);
+    hit(R(x, y + 1, w, 2 * (mid - y) - 1), FONT_CONTRAST);
+}
+
 static void settings_draw(win_t* w, rect_t b) {
+    if (w->sub == 2) { gallery_draw(w,b); return; }
+    if (w->sub == 1) { wall_picker_draw(w, b); return; }
     nset_hits = 0;
     fill_rect(R(b.x, b.y, 200, b.h), T.titlebar);
     line_v(b.x + 200, b.y, b.h, with_alpha(T.hairline_soft, 0.6f));
@@ -459,7 +818,9 @@ static void settings_draw(win_t* w, rect_t b) {
     for (int i = 0; i < NCATS; i++) {
         int on = w->sel == i;
         if (on) fill_rrect(sx, cy, 176, 33, 8, T.accent);
-        icon(CATS[i][0], sx + 9, cy + 8.5f, 16, 2, on ? HEX(0xFFFFFF) : T.text);
+        col_t ink = on ? HEX(0xFFFFFF) : T.text;
+        if (CATS[i][0]) icon(CATS[i][0], sx + 9, cy + 8.5f, 16, 2, ink);
+        else text_c(F_SEMI, 13, sx + 17, cy + 8, ink, "Aa");
         text(F_REG, 13.5f, sx + 9 + 26, cy + 8, on ? HEX(0xFFFFFF) : T.text, CATS[i][1]);
         hit(R((int)sx, (int)cy, 176, 33), 100 + i);
         cy += 35;
@@ -568,11 +929,10 @@ static void settings_draw(win_t* w, rect_t b) {
         toggle(rx - 40, y + 14, P.tone == 2);
         hit(R((int)rx - 40, (int)y + 14, 40, 24), 12);
         y = ny;
-        ny = set_row(x, y, cw, "Wallpaper", "Your photo, or the design's gradient.");
+        ny = set_row(x, y, cw, "Wallpaper", "Choose an image or use the gradient.");
         rect_t bh;
-        const char* lab = P.wall ? "Use photo" : "Use gradient";
-        button_soft(rx - text_w(F_MED, 13, lab) - 32, y + 14, lab, &bh);
-        hit(bh, 13);
+        button_soft(rx - text_w(F_MED, 13, "Gradient") - 32, y + 14, "Gradient", &bh); hit(bh, 14);
+        button_soft(rx - text_w(F_MED, 13, "Gradient") - 32 - text_w(F_MED, 13, "Choose image") - 40, y + 14, "Choose image", &bh); hit(bh, 13);
         y = ny;
         const char* tones[3] = { "Frost", "Tint", "Solid" };
         const char* docks[3] = { "Dock", "Bar", "Rail" };
@@ -602,17 +962,29 @@ static void settings_draw(win_t* w, rect_t b) {
         break;
     }
     case 3: {
-        if (si.net_up) snprintf(v, sizeof v, "%u.%u.%u.%u", si.ip >> 24, (si.ip >> 16) & 255, (si.ip >> 8) & 255, si.ip & 255);
-        else snprintf(v, sizeof v, "None");
-        float ny = set_row(x, y, cw, "Address", "Given by the network's DHCP server.");
+        float ny = set_row(x, y, cw, "Ethernet", "Shared via the host's Wi-Fi or Ethernet.");
+        set_value(rx, y, si.net_up ? "Connected" : "Waiting for DHCP");
+        y = ny;
+        format_ip(v, sizeof v, si.ip);
+        ny = set_row(x, y, cw, "IPv4 address", "Assigned by DHCP");
+        set_value(rx, y, v);
+        y = ny;
+        format_ip(v, sizeof v, route_info.gateway);
+        ny = set_row(x, y, cw, "Gateway", "Default route");
+        set_value(rx, y, v);
+        y = ny;
+        format_ip(v, sizeof v, route_info.dns);
+        ny = set_row(x, y, cw, "DNS", "Name server");
         set_value(rx, y, v);
         y = ny;
         snprintf(v, sizeof v, "%llu in, %llu out", (unsigned long long)si.rx, (unsigned long long)si.tx);
         ny = set_row(x, y, cw, "Packets", "Since this start.");
         set_value(rx, y, v);
         y = ny;
-        ny = set_row(x, y, cw, "Apps and the network", "An app asks before its first connection.");
-        set_value(rx, y, "Ask first");
+        rect_t go;
+        set_row(x, y, cw, "Google Chrome", "Uses a separate session on this PC.");
+        button_soft(rx - text_w(F_MED, 13, "Open Browser") - 32, y + 14, "Open Browser", &go);
+        hit(go, 71);
         break;
     }
     case 4: {
@@ -652,6 +1024,7 @@ static void settings_draw(win_t* w, rect_t b) {
         set_value(rx, y, "F12");
         break;
     }
+    case 7: font_settings(R((int)x, (int)y, (int)cw, b.y + b.h - (int)y)); break;
     }
 }
 
@@ -666,7 +1039,18 @@ static int settings_click(win_t* w, int x, int y, int down) {
         else if (a == 1) lock_from_settings();
         else if (a == 10 || a == 11) { P.theme = a - 10; theme_apply(); if (P.wall) wall_build(); }
         else if (a == 12) { P.tone = P.tone == 2 ? 0 : 2; theme_apply(); wall_build(); }
-        else if (a == 13) { P.wall = !P.wall; wall_build(); }
+        else if (a == 13) {
+            wall_picker_clear(w);
+            struct stat st;
+            if (!stat(gallery_path(0),&st)) {
+                w->sub=2; w->scroll=P.gallery>0 && P.gallery<=GALLERY_N ? P.gallery-1 : GRID_N;
+                camera_present=!stat(gallery_path(CAMERA),&st);
+                w->camera=w->scroll>=CAMERA && camera_present;
+                if (!w->camera && w->scroll>=CAMERA) w->scroll=GRID_N;
+                w->look=P.wall_fit==1;
+            } else { w->sub=1; w->scroll=0; strcpy(w->path,"/"); }
+        }
+        else if (a == 14) { P.wall = 1; wall_build(); }
         else if (a >= 20 && a < 23) { P.tone = a - 20; theme_apply(); wall_build(); }
         else if (a >= 30 && a < 33) P.dock = a - 30;
         else if (a >= 40 && a < 42) P.chrome = a - 40;
@@ -674,11 +1058,19 @@ static int settings_click(win_t* w, int x, int y, int down) {
         else if (a == 60) P.tz -= 30;
         else if (a == 61) P.tz += 30;
         else if (a == 70) P.focus = !P.focus;
+        else if (a == 71) { open_app(A_BROWSER); return 1; }
         else if (a == 80 || a == 81) P.lockclk = a - 80;
         else if (a == 82) P.motion = !P.motion;
         else if (a == 84 || a == 85) { P.palette = a - 84; theme_apply(); }
         else if (a == 86) P.lockrow = !P.lockrow;
         else if (a >= 87 && a <= 89) P.island = a - 87;
+        else if (a >= FONT_FACE && a <= FONT_RESET) {
+            if (a < FONT_SIZE) P.ui_face = a - FONT_FACE;
+            else if (a < FONT_CONTRAST) P.read_size = a - FONT_SIZE;
+            else if (a == FONT_CONTRAST) P.high_contrast = !P.high_contrast;
+            else P.ui_face = P.read_size = P.high_contrast = 0;
+            theme_apply();
+        }
         if (P.tz < -720) P.tz = -720;
         if (P.tz > 840) P.tz = 840;
         prefs_save();
@@ -688,22 +1080,6 @@ static int settings_click(win_t* w, int x, int y, int down) {
     return 0;
 }
 
-// --- What Proxima does not have yet ---------------------------------------------------------------
-static void browser_draw(rect_t b) {
-    fill_rect(R(b.x, b.y, b.w, 46), T.titlebar);
-    line_h(b.x, b.y + 45, b.w, with_alpha(T.hairline_soft, 0.6f));
-    icon("chevron-l", b.x + 12 + 7, b.y + 15, 16, 2, with_alpha(T.muted, 0.35f));
-    icon("chevron-r", b.x + 12 + 38 + 7, b.y + 15, 16, 2, with_alpha(T.muted, 0.35f));
-    icon("reload", b.x + 12 + 76 + 7, b.y + 15.5f, 15, 2, with_alpha(T.muted, 0.35f));
-    float ax = b.x + 12 + 114 + 8, aw = b.w - (114 + 8) - 12 - 38 - 8 - 12;
-    fill_rrect(ax, b.y + 8, aw, 30, 15, T.surface2);
-    icon("lock", ax + 14, b.y + 16.5f, 13, 2, T.faint);
-    text(F_REG, 13, ax + 14 + 21, b.y + 15, T.muted, "No web engine yet");
-    icon("plus", b.x + b.w - 12 - 30 + 7, b.y + 15, 16, 2, with_alpha(T.muted, 0.35f));
-    rect_t r = R(b.x, b.y + 46, b.w, b.h - 46);
-    fill_rect(r, T.surface);
-    blank_state(r, "The Browser isn't in Proxima yet", "Proxima has TCP and its own network stack; a web engine comes in a later stage.");
-}
 
 static void empty_app(rect_t b, int app) {
     fill_rect(b, T.surface);
@@ -728,6 +1104,12 @@ void app_draw(win_t* w, rect_t body, int focused) {
     case A_MONITOR: monitor_draw(w, body); break;
     case A_SETTINGS: settings_draw(w, body); break;
     case A_BROWSER: browser_draw(body); break;
+    case A_MUSIC: player_draw(body); break;
+    case A_NOTES: notes_draw(body); break;
+    case A_CALENDAR: planner_draw(body); break;
+    case A_CALC: calc_draw(body); break;
+    case A_PHOTOS: photos_draw(body); break;
+    case A_CLOCK: clock_draw(body); break;
     default: empty_app(body, w->app); break;
     }
 }
@@ -735,23 +1117,90 @@ void app_draw(win_t* w, rect_t body, int focused) {
 int app_click(win_t* w, rect_t body, int x, int y, int down) {
     switch (w->app) {
     case A_FINDER: return finder_click(w, body, x, y, down);
-    case A_SETTINGS: return settings_click(w, x, y, down);
+    case A_BROWSER: return down && browser_click(body, x, y);
+    case A_MUSIC: return down && player_click(body,x,y);
+    case A_NOTES: return down && notes_click(body,x,y);
+    case A_CALENDAR: return down && planner_click(body,x,y);
+    case A_CALC: return down && calc_click(body,x,y);
+    case A_PHOTOS: return down && photos_click(body,x,y);
+    case A_CLOCK: return down && clock_click(body,x,y);
+    case A_SETTINGS:
+        if (w->sub == 2) return down && gallery_click(w,body,x,y);
+        if (w->sub == 1) return down && wall_picker_click(w,body,x,y);
+        return settings_click(w,x,y,down);
     default: return 0;
     }
 }
 
 int app_key(win_t* w, char c) {
+    if(w->app==A_FINDER) {
+        unsigned k=(unsigned char)c;
+        rect_t b=win_body(w);
+        if(w->look) {
+            if(c==27 || c==' ' || c=='\b') return finder_click(w,b,b.x,b.y,1);
+            return 0;
+        }
+        if(c=='\b') return finder_click(w,b,b.x+208,b.y+26,1);
+        if(c==27) {w->pick[0]=0;return 1;}
+        finder_load(w);
+        if(!nents)return 0;
+        int cols=finder_cols(R(0,0,b.w-189,b.h)),rows=(b.h-58)/130;
+        if(rows<1)rows=1;
+        int i=0;
+        while(i<nents && strcmp(ents[i].n,w->pick))i++;
+        int picked=i<nents;
+        if(k==PXK_HOME)i=0;
+        else if(k==PXK_END)i=nents-1;
+        else if(k==PXK_LEFT || k==PXK_RIGHT || k==PXK_UP || k==PXK_DOWN || k==PXK_PAGE_UP || k==PXK_PAGE_DOWN)
+            i=picked?i+(k==PXK_LEFT?-1:k==PXK_RIGHT?1:k==PXK_UP?-cols:k==PXK_DOWN?cols:k==PXK_PAGE_UP?-rows*cols:rows*cols):0;
+        else if((c=='\n' || c==' ') && picked) {
+            fent_t* f=&ents[i];
+            if(!f->dir) finder_open_file(w,f);
+            else {
+                size_t len=strlen(w->path);
+                if(len+strlen(f->n)+2<=sizeof w->path) {
+                    snprintf(w->path+len,sizeof w->path-len,"%s%s",len==1?"":"/",f->n);
+                    w->pick[0]=0;w->scroll=0;
+                }
+            }
+            return 1;
+        } else return 0;
+        if(i<0)i=0;
+        if(i>=nents)i=nents-1;
+        if(i/cols<w->scroll)w->scroll=i/cols;
+        if(i/cols>=w->scroll+rows)w->scroll=i/cols-rows+1;
+        snprintf(w->pick,sizeof w->pick,"%s",ents[i].n);
+        return 1;
+    }
     if (w->app == A_TERMINAL) return terminal_key(w, c);
+    if (w->app == A_BROWSER) return browser_key(c);
+    if (w->app == A_MUSIC) return player_key(c);
+    if (w->app == A_NOTES) return notes_key(c);
+    if (w->app == A_CALENDAR) return planner_key(c);
+    if (w->app == A_CALC) return calc_key(c);
+    if (w->app == A_PHOTOS) return photos_key(c);
+    if (w->app == A_CLOCK) return clock_key(c);
     return 0;
 }
 
 void app_tick(win_t* w, rect_t body) {
-    if (w->app == A_MONITOR || w->app == A_SETTINGS) damage(body);
+    if (w->app == A_MONITOR || w->app == A_SETTINGS || w->app == A_CLOCK) damage(body);
+    if (w->app == A_CALENDAR) {
+        static int last_day=-1;
+        int year,mo,d,wd,h,m;
+        local_time(&year,&mo,&d,&wd,&h,&m);
+        if(d!=last_day) { damage(body); last_day=d; }
+    }
 }
 
 void app_ticks_all(void) { monitor_tick(); }
 
 void app_close(win_t* w) {
+    if (w->app == A_BROWSER) browser_close();
+    if (w->app == A_MUSIC) player_close();
+    if (w->app == A_NOTES) notes_close();
+    if (w->app == A_CALENDAR) planner_close();
+    if (w->app == A_PHOTOS) photos_close();
     if (w->lookimg) { plutovg_surface_destroy(w->lookimg); w->lookimg = NULL; }
     if (w->app == A_FINDER) ents_for = -1;
 }

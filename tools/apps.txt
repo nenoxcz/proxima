@@ -13,5 +13,5 @@ kernel.elf     proxima.kernel        # (stage 45: the bootloader checks it; no e
 capp.elf       proxima.test.capp     fs-read fs-write
 capps.elf      proxima.test.capps    all fs-all
 cask.elf       proxima.test.cask     fs-read fs-write net keys screen
-desktop.elf    proxima.desktop       fs-read fs-write fs-all keys mouse screen
+desktop.elf    proxima.desktop       fs-read fs-write fs-all keys mouse screen net
 *              proxima.<name>        all fs-all

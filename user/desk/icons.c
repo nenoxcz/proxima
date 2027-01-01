@@ -9,10 +9,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "desk.h"
 
 typedef struct { const char* name; const char* parts; } ico_t;
 static const ico_t ICONS[] = {
+    { "videobox", "r:2,5,20,14,4|P:M10 8L16 12L10 16Z" },
+    { "star-on", "P:M12 3l2.6 5.3 5.9.9-4.2 4.1 1 5.8-5.3-2.8-5.3 2.8 1-5.8L3.5 9.2l5.9-.9z" },
+    { "music", "P:M8 5L21 2V16.3C21 20.7 13.4 21.6 13.4 17.6C13.4 15.3 16.3 14.3 18.6 14.8V7.2L10.4 9V18.5C10.4 22.9 2.6 23.7 2.6 19.8C2.6 17.3 5.7 16.4 8 17Z" },
+    { "next", "P:M4 5L15 12L4 19Z|R:16,5,3,14,1" },
+    { "prev", "P:M20 5L9 12L20 19Z|R:5,5,3,14,1" },
+    { "repeat", "p:M5 11V9Q5 6 8 6H20M16 2L20 6L16 10M19 13V15Q19 18 16 18H4M8 14L4 18L8 22" },
     { "x", "p:M6 6l12 12M18 6L6 18" },
     { "win-min", "p:M5 12h14" },
     { "win-max", "r:5,5,14,14,1.5" },
@@ -33,6 +40,13 @@ static const ico_t ICONS[] = {
     { "chevron-r", "p:M9 6l6 6-6 6" },
     { "chevron-l", "p:M15 6l-6 6 6 6" },
     { "chevron-d", "p:M6 9l6 6 6-6" },
+    { "chevron-u", "p:M6 15l6-6 6 6" },
+    { "launch", "p:M5 19L19 5M6 5H19V18" },
+    { "notes", "r:3.2,2.6,17.6,18.8,3.1|p:M4 8h16M7 12.3h10M7 16.5h6" },
+    { "calendar", "r:2.6,4.6,18.8,16.7,3|p:M3 10h18M7.5 2v5M16.5 2v5|C:8,14,1|C:12,14,1|C:16,14,1|C:8,17.5,1|C:12,17.5,1" },
+    { "calc", "p:M3 6h7M6.5 2.5v7M14 6h7M4 14l5 5M4 19l5-5M14 15h7M14 19h7" },
+    { "pictures", "r:2,3.5,20,17,3.5|c:8,9,1.7|p:M3 17l5-4 3 2.5 5.8-6 4.5 5.4" },
+    { "watch", "c:12,12,9.4|p:M12 6v6l4.3 2.4" },
     { "plus", "p:M12 5v14M5 12h14" },
     { "reload", "p:M21 12a9 9 0 1 1-2.6-6.3|p:M21 4v5h-5" },
     { "lock", "r:5,11,14,9,2|p:M8 11V8a4 4 0 0 1 8 0v3" },
@@ -136,7 +150,7 @@ void app_glyph(const char* name, float x, float y, float size) {
 const appmeta_t APPS[A_COUNT] = {
     { "launcher", "Project Launcher", HEX(0xffb13a), HEX(0xf0732a), "rocket", 680, 520 },
     { "finder", "File Explorer", HEX(0x3aa0ff), HEX(0x0066cc), "folder", 780, 520 },
-    { "browser", "Browser", HEX(0x36c6d3), HEX(0x1f7fd6), "globe", 860, 580 },
+    { "browser", "Chrome Browser", HEX(0x36c6d3), HEX(0x1f7fd6), "globe", 860, 580 },
     { "logos", "LOGOS", HEX(0x7c5cff), HEX(0x2997ff), "spark", 560, 620 },
     { "studio", "Studio", HEX(0xff7a59), HEX(0xe0398a), "studio", 760, 520 },
     { "models", "Model Manager", HEX(0x5b7cff), HEX(0x3b3fd0), "layers", 620, 540 },
@@ -144,14 +158,187 @@ const appmeta_t APPS[A_COUNT] = {
     { "terminal", "Terminal", HEX(0x3a3a42), HEX(0x16161a), "terminal", 640, 420 },
     { "settings", "Settings", HEX(0x9aa0aa), HEX(0x5a6068), "gear", 720, 612 },
     { "ascii", "ascii.js", HEX(0x2b2b31), HEX(0x0a0a0c), "chars", 540, 722 },
+    { "music", "Music", HEX(0xff6973), HEX(0xe91d54), "music", 992, 610 },
+    { "photos", "Photos", HEX(0x39c9c4), HEX(0x087e94), "pictures", 956, 618 },
+    { "notes", "Notes", HEX(0xffd665), HEX(0xe79612), "notes", 800, 528 },
+    { "calendar", "Calendar", HEX(0xff7560), HEX(0xeb3450), "calendar", 842, 532 },
+    { "calculator", "Calculator", HEX(0x565666), HEX(0x262530), "calc", 556, 488 },
+    { "clock", "Clock", HEX(0x5b6095), HEX(0x232344), "watch", 580, 500 },
+    { "lock", "Lock Screen", HEX(0x738497), HEX(0x2d3d51), "lock", 0, 0 },
 };
 
-// The tile: the app's gradient at 160deg, the icon shape from Settings,
-// a light inner top edge and a small shadow (.flat-tint)
+// Both live tiles share a reading. Align expiry to the wall clock, so the
+// cached hands also update on the first draw after a long sleep.
+typedef struct { int day,weekday,hour,minute; } tile_time_t;
+static tile_time_t tile_time(void) {
+    static uint64_t next;
+    static int tz;
+    static tile_time_t t;
+    uint64_t now=now_ms();
+    if(now>=next || tz!=P.tz) {
+        int year,month;
+        local_time(&year,&month,&t.day,&t.weekday,&t.hour,&t.minute);
+        tz=P.tz;
+#ifdef DESK_HOST
+        next=now+60000-now%60000;
+#else
+        struct timespec wall;
+        next=now+60000;
+        if(!clock_gettime(CLOCK_REALTIME,&wall))
+            next-=(wall.tv_sec%60)*1000+wall.tv_nsec/1000000;
+#endif
+    }
+    return t;
+}
+
+// Geometry is in a 100-unit artboard, clipped to the selected icon shape.
+// Text uses framebuffer coordinates so small dates retain font hinting.
+static void calendar_art(float x,float y,float size) {
+    static const char* days[]={"SUN","MON","TUE","WED","THU","FRI","SAT"};
+    tile_time_t t=tile_time();
+    grad_rrect(-1,-1,102,102,1,HEX(0xffffff),HEX(0xe4e7f0),178);
+    grad_rrect(-1,-1,102,34,1,HEX(0xff7560),HEX(0xec284a),170);
+    fill_rrect(-1,33,102,2,1,RGBA(81,11,33,35));
+    char date[12]; snprintf(date,sizeof date,"%d",t.day);
+    text_c(F_BOLD,size*.196f,x+size*.5f,y+size*.059f,HEX(0xffffff),days[t.weekday%7]);
+    text_c(F_MED,size*.553f,x+size*.5f,y+size*.306f,HEX(0x191d28),date);
+}
+static void paper_art(void) {
+    grad_rrect(-1,-1,102,102,1,HEX(0xfffef9),HEX(0xece8dc),178);
+    for(int i=0;i<4;i++)
+        fill_rrect(-1,43+i*15,102,1.8f,.9f,HEX(0xb9c5d0));
+    fill_rrect(24,28,1.5f,73,.6f,RGBA(238,94,81,122));
+    grad_rrect(-1,27,102,9,1,RGBA(114,77,10,80),RGBA(140,90,10,0),180);
+    grad_rrect(-1,-1,102,29,1,HEX(0xffe969),HEX(0xffac08),165);
+    fill_rrect(-1,25,102,1.5f,.7f,RGBA(255,255,249,160));
+    for(int i=0;i<9;i++) fill_rrect(7+i*10,20,5,1.8f,.9f,RGBA(179,95,0,105));
+}
+static void radial_line(float turns,float a,float b) {
+    float angle=turns*6.2831853f;
+    float dx=sinf(angle),dy=-cosf(angle);
+    plutovg_canvas_move_to(cv,50+dx*a,50+dy*a);
+    plutovg_canvas_line_to(cv,50+dx*b,50+dy*b);
+}
+static void clock_art(void) {
+    tile_time_t t=tile_time();
+    grad_rrect(-1,-1,102,102,1,HEX(0x464b5d),HEX(0x11121b),158);
+    grad_rrect(5,5,90,90,45,HEX(0xfdfdff),HEX(0xe0e4ed),176);
+    stroke_circle(50,50,44,1.2f,RGBA(17,22,45,65));
+    plutovg_canvas_set_line_cap(cv,PLUTOVG_LINE_CAP_ROUND);
+    plutovg_canvas_new_path(cv);
+    for(int i=0;i<12;i++) radial_line(i/12.f,i%3?36:33,39);
+    setc(HEX(0x323749)); plutovg_canvas_set_line_width(cv,3); plutovg_canvas_stroke(cv);
+    radial_line((t.hour*60+t.minute)/720.f,-3,21);
+    setc(HEX(0x131720)); plutovg_canvas_set_line_width(cv,6.5f); plutovg_canvas_stroke(cv);
+    radial_line(t.minute/60.f,-6,30);
+    setc(HEX(0xf45831)); plutovg_canvas_set_line_width(cv,4); plutovg_canvas_stroke(cv);
+    fill_circle(50,50,5,HEX(0x181d27));
+    fill_circle(50,50,2.5f,HEX(0xff8651));
+}
+static void keys_art(float x,float y,float size) {
+    grad_rrect(-1,-1,102,102,1,HEX(0x5c6271),HEX(0x242632),159);
+    grad_rrect(17,12,66,22,6,HEX(0x171924),HEX(0x343845),180);
+    stroke_rrect(17,12,66,22,6,1.4f,RGBA(240,244,255,54));
+    text_r(F_SEMI,size*.17f,x+size*.765f,y+size*.129f,HEX(0xf0f6ff),"42");
+    for(int i=0;i<3;i++) for(int j=0;j<3;j++) {
+        float xx=17+j*23,yy=40+i*17;
+        fill_rrect(xx,yy+2,20,14,5,RGBA(0,0,0,100));
+        grad_rrect(xx,yy,20,14,5,j==2?HEX(0xffcf54):HEX(0xe8ecf5),
+                    j==2?HEX(0xff8317):HEX(0x939bad),176);
+    }
+    fill_rrect(68,45.5f,10,3,1.5f,HEX(0xfff6e8));
+    fill_rrect(71.5f,42,3,10,1.5f,HEX(0xfff6e8));
+    fill_rrect(68,62.5f,10,3,1.5f,HEX(0xfff6e8));
+    fill_rrect(68,77,10,2.5f,1,HEX(0xfff6e8));
+    fill_rrect(68,82,10,2.5f,1,HEX(0xfff6e8));
+}
+static void photos_art(void) {
+    // An evening sun between two ridgelines, reflected in a lake.
+    grad_rrect(-1,-1,102,72,1,HEX(0x7c52ee),HEX(0xff9781),170);
+    grad_rrect(39,18,38,38,19,HEX(0xfff8cd),HEX(0xffbc52),176);
+    plutovg_canvas_new_path(cv);
+    plutovg_canvas_move_to(cv,0,68);
+    plutovg_canvas_line_to(cv,34,44); plutovg_canvas_line_to(cv,47,54);
+    plutovg_canvas_line_to(cv,74,33); plutovg_canvas_line_to(cv,100,53);
+    plutovg_canvas_line_to(cv,100,70);
+    setc(HEX(0x7542bf)); plutovg_canvas_fill(cv);
+    plutovg_canvas_move_to(cv,0,50); plutovg_canvas_line_to(cv,18,37);
+    plutovg_canvas_line_to(cv,40,55); plutovg_canvas_line_to(cv,100,72);
+    plutovg_canvas_line_to(cv,0,72);
+    setc(HEX(0x412c87)); plutovg_canvas_fill(cv);
+    grad_rrect(-1,66,102,36,1,HEX(0x4be5de),HEX(0x2861d4),172);
+    fill_rrect(36,70,38,3,1.5f,RGBA(255,249,208,192));
+    fill_rrect(49,77,15,3,1.5f,RGBA(243,255,254,152));
+    plutovg_canvas_move_to(cv,100,46);
+    plutovg_canvas_cubic_to(cv,83,57,69,60,68,66);
+    plutovg_canvas_line_to(cv,100,73);
+    setc(HEX(0x251d60)); plutovg_canvas_fill(cv);
+}
+
+static void folder_art(void) {
+    grad_rrect(-1,-1,102,102,1,HEX(0x9ae8ff),HEX(0x1785eb),166);
+    fill_rrect(12,21,36,28,7,HEX(0x1966bd));
+    fill_rrect(12,28,76,52,8,HEX(0x1966bd));
+    fill_rrect(17,33,66,39,5,HEX(0x99cffa));
+    fill_rrect(18,37,64,39,4,HEX(0xeafaff));
+    fill_rrect(11,45,78,38,8,RGBA(12,63,139,100));
+    grad_rrect(11,43,78,38,8,HEX(0x71d9ff),HEX(0x1a8df5),180);
+    stroke_rrect(11,43,78,38,8,1.6f,RGBA(236,253,255,172));
+}
+static void browser_art(void) {
+    grad_rrect(-1,-1,102,102,1,HEX(0xf8fdff),HEX(0xc4d5eb),165);
+    grad_rrect(7,7,86,86,43,HEX(0x15d9f9),HEX(0x1052df),178);
+    stroke_circle(50,50,42,1.4f,RGBA(9,60,143,100));
+    plutovg_canvas_new_path(cv);
+    for(int i=0;i<24;i++) radial_line(i/24.f,i%3?35:32,38);
+    setc(HEX(0xe0faff)); plutovg_canvas_set_line_width(cv,2);
+    plutovg_canvas_stroke(cv);
+    plutovg_canvas_move_to(cv,50,49);
+    plutovg_canvas_line_to(cv,79,21); plutovg_canvas_line_to(cv,59,59);
+    plutovg_canvas_line_to(cv,21,79); plutovg_canvas_line_to(cv,41,41);
+    setc(HEX(0xffffff)); plutovg_canvas_fill(cv);
+    plutovg_canvas_move_to(cv,41,41);
+    plutovg_canvas_line_to(cv,79,21); plutovg_canvas_line_to(cv,59,59);
+    setc(HEX(0xff4151)); plutovg_canvas_fill(cv);
+    fill_circle(50,50,3,HEX(0x2c4373));
+}
+static void music_art(void) {
+    grad_rrect(-1,-1,102,102,1,HEX(0xff8370),HEX(0xd80051),162);
+    plutovg_canvas_move_to(cv,0,24);
+    plutovg_canvas_cubic_to(cv,30,52,78,28,100,6);
+    plutovg_canvas_line_to(cv,100,0); plutovg_canvas_line_to(cv,0,0);
+    setc(RGBA(255,245,226,34)); plutovg_canvas_fill(cv);
+    icon("music",12,15,76,1,RGBA(148,0,55,85));
+    icon("music",12,12,76,1,HEX(0xffffff));
+}
+
+// Keep the small monochrome glyphs in compact controls.
 void app_icon(int app, float x, float y, float size, float radius) {
     const appmeta_t* m = &APPS[app];
     float r = radius >= 0 ? radius : size * (P.icons == 0 ? 0.24f : P.icons == 1 ? 0.14f : 0.5f);
     shadow(x, y, size, size, r, 4, 10, 0, RGBA(0, 0, 0, 46));
+    if(size>=36 && ((app>=A_MUSIC && app<=A_CLOCK) || app==A_FINDER || app==A_BROWSER)) {
+        plutovg_canvas_save(cv);
+        plutovg_canvas_translate(cv,x,y);
+        plutovg_canvas_scale(cv,size/100,size/100);
+        float cr=100*r/size;
+        plutovg_canvas_new_path(cv);
+        plutovg_canvas_round_rect(cv,0,0,100,100,cr,cr);
+        plutovg_canvas_clip(cv);
+        switch(app) {
+            case A_FINDER: folder_art(); break;
+            case A_BROWSER: browser_art(); break;
+            case A_MUSIC: music_art(); break;
+            case A_PHOTOS: photos_art(); break;
+            case A_NOTES: paper_art(); break;
+            case A_CALENDAR: calendar_art(x,y,size); break;
+            case A_CLOCK: clock_art(); break;
+            case A_CALC: keys_art(x,y,size); break;
+        }
+        stroke_rrect(1,1,98,98,cr>1?cr-1:0,2,RGBA(255,255,255,88));
+        plutovg_canvas_restore(cv);
+        return;
+    }
     grad_rrect(x, y, size, size, r, m->g0, m->g1, 160);
     // inset 0 1px 0 rgba(255,255,255,0.3): the top edge
     clip_push(R((int)x, (int)y, (int)size, 2));

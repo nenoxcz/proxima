@@ -34,6 +34,9 @@ void pmm_init(struct limine_memmap_response* response) {
     uint64_t max_addr = 0;
     for (uint64_t i = 0; i < response->entry_count; i++) {
         struct limine_memmap_entry* entry = response->entries[i];
+        // Device apertures can be far above RAM on accelerated UEFI machines.
+        // Only pages that can ever enter the free list need bitmap entries.
+        if (entry->type != LIMINE_MEMMAP_USABLE) continue;
         uint64_t end_addr = entry->base + entry->length;
         if (end_addr > max_addr) {
             max_addr = end_addr;
@@ -45,23 +48,27 @@ void pmm_init(struct limine_memmap_response* response) {
     // bits past the last page are set below and stay set (never handed out)
     pmm_bitmap_size = (pmm_total_pages + 63) / 64 * 8;
     
+    const uint64_t reserved = 0x800000ULL;
+    uint64_t bytes = (pmm_bitmap_size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
     uint64_t bitmap_phys = 0;
     for (uint64_t i = 0; i < response->entry_count; i++) {
         struct limine_memmap_entry* entry = response->entries[i];
         // The bitmap is reached through the loader's window (first 2 GB) until
         // the HHDM is up, so it has to sit below 2 GB
-        if (entry->type == LIMINE_MEMMAP_USABLE && entry->length >= pmm_bitmap_size &&
-            entry->base + pmm_bitmap_size <= 0x80000000ULL) {
-            bitmap_phys = entry->base;
-            entry->base += pmm_bitmap_size;
-            entry->length -= pmm_bitmap_size;
+        if (entry->type != LIMINE_MEMMAP_USABLE || entry->base >= 0x80000000ULL) continue;
+        uint64_t base = entry->base < reserved ? reserved : entry->base;
+        base = (base + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+        if (base + bytes <= 0x80000000ULL && base + bytes <= entry->base + entry->length) {
+            bitmap_phys = base;
+            entry->length -= base + bytes - entry->base;
+            entry->base = base + bytes;
             break;
         }
     }
     
     if (bitmap_phys == 0) {
         write_serial("[PMM] [ERROR] Failed to allocate memory for PMM bitmap!\n");
-        return;
+        for (;;) __asm__ volatile ("cli; hlt");
     }
     
     // Use BOOTLOADER_OFFSET early on to initialize
@@ -86,7 +93,7 @@ void pmm_init(struct limine_memmap_response* response) {
     pmm_usable_pages = pmm_free_pages;
     // Prevent first 8MB (0x0 to 0x800000) from ever being allocated.
     // This protects Page 0 (NULL safety), Low Memory, and the Kernel itself.
-    uint64_t reserve_pages = 0x800000 / PAGE_SIZE; // 2048 pages (8MB)
+    uint64_t reserve_pages = reserved / PAGE_SIZE;
     for (size_t p = 0; p < reserve_pages; p++) {
         if (!bitmap_test(p)) {
             bitmap_set(p);

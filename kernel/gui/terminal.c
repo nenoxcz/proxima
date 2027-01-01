@@ -141,6 +141,9 @@ static int str_eq(const char* a, const char* b) {
 
 // The shell's working directory ("" is the root) and its paths
 static char sh_cwd[FS_PATH_MAX];
+int terminal_screen_last(void) { return term_row; }
+const char *terminal_screen_row(int i) { return i>=0 && i<=term_row ? term_buf[i] : ""; }
+const char *terminal_directory(void) { return sh_cwd[0] ? sh_cwd : "/"; }
 
 // One argument: a word, or "a quoted one" (quotes taken off). Moves *a
 // past it. Returns its length, -1 when there is none or it is too long.
@@ -164,6 +167,7 @@ static int arg_word(const char** a, char* out, int cap) {
 // The next argument made into an absolute path. 0 when there is none.
 // The home folder the session is kept in ("" for root: anywhere; stage 53)
 PX_BSS_LATE4 static char sh_home[FS_PATH_MAX];
+int terminal_at_home(void) { return mystrcmp(sh_cwd,sh_home)==0; }
 PX_COLD static int arg_path_at(const char** a, char* out);
 PX_COLD static int c_su_at(const char* a);
 PX_COLD static int c_cd_at(const char* a);

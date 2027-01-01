@@ -12,6 +12,7 @@
 #include "idt.h"
 #include "pci.h"
 #include "e1000.h"
+#include "ac97.h"
 #include "net.h"
 #include "cpu.h"
 #include "ahci.h"
@@ -233,6 +234,11 @@ void kmain(void) {
         if (fat32_init()) {
             printk("[Kernel] FAT32 initialized. Listing root directory...\n");
             fat32_list_root();
+            // Establish the free count before painting the volume meter.
+            if (fb) {
+                uint64_t avail, size;
+                fat32_space(&avail, &size);
+            }
 
             // Test: find KERNEL.ELF
             uint32_t k_cluster = 0, k_size = 0;
@@ -266,6 +272,7 @@ void kmain(void) {
     // in on core 0's timer)
     if (e1000_init()) net_init();
     ahci_irq_enable();
+    ac97_init();
 
     // Initialize PS/2 Mouse auxiliary device
     mouse_init();
@@ -274,7 +281,9 @@ void kmain(void) {
     // of kmain cold, and LTO then stops inlining fat32_init and net_init here
     if (__builtin_expect(px_headless, 0)) headless_input_init();   // shell on serial
 
-    start_first_programs();
+    // Keep the two HELLO scheduling demos for serial tests. A graphical
+    // console starts with a usable prompt, without unsolicited program output.
+    if (px_headless) start_first_programs();
 
     // Enable hardware interrupts
     printk("[Kernel] Activating CPU interrupts (sti)...\n");

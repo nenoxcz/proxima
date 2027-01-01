@@ -18,6 +18,7 @@ extern const lock_face_t LOCK_FACES[];
 extern const int LOCK_NFACES;
 const lock_face_t* lock_face(void);   // P.lockface's, and F_CLOCK set to it
 void lock_wall_build(void);
+float lock_crop(plutovg_surface_t* pic); // fraction of vertical overflow to crop above the screen
 lock_clock_t lock_clock_make(const char* s, float size, float sy, float cx, float top);
 void lock_clock_free(lock_clock_t* c);
 void lock_clock_draw(const lock_clock_t* c, float cdx, float cdy, float cscale, float calpha);

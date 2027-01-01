@@ -23,21 +23,80 @@ static inline int is_sky(uint32_t p) {
     int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
     int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
     int L = (54 * r + 183 * g + 18 * b) >> 8;
-    return L > 150 && (b >= r - 10 || mn > 150);
+    int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    return (L > 133 && b >= r - 12 && b >= g - 8) ||
+           (L > 83 && b >= r + 14 && b >= g && g >= r + 6) ||
+           // Dusky violet clouds over the ridge. Texture is checked in sky_at.
+           (L > 105 && mn > 95 && mx - mn < 26 && b > r - 17 && b >= g) ||
+           (L > 148 && mn > 127 && mx - mn < 59);
+}
+
+// A limestone ridge and a sunlit cloud can be equally bright. Rock has
+// much more fine detail. Check that detail before accepting a sky pixel.
+static inline int sky_at(const uint32_t* p, int x, int y, int width, int stride) {
+    if (!is_sky(*p)) return 0;
+    if (!x || !y || x+1 == width) return 1;
+    int g = (int)(*p >> 8) & 255;
+    int dx = abs(g - (int)((p[1] >> 8) & 255)) + abs(g - (int)((p[-1] >> 8) & 255));
+    int dy = abs(g - (int)((p[-stride] >> 8) & 255));
+    return dx+dy < 32;
+}
+
+// A portrait can have much more sky above the subject than fits on screen.
+// Find the skyline on the source before scaling it or applying the scrim.
+// Return a normalized crop so the picker uses the same framing as the screen.
+float lock_crop(plutovg_surface_t* pic) {
+    int w = plutovg_surface_get_width(pic), h = plutovg_surface_get_height(pic);
+    float visible = (float)w * SH / SW;
+    if (h <= visible + 1 || w < 96 || h < 96) return .5f;
+    const uint32_t* pixels = (const uint32_t*)plutovg_surface_get_data(pic);
+    int stride = plutovg_surface_get_stride(pic) / 4;
+    int center[32], count = 0, found = 0;
+    int step = h / 720 + 1;
+    for (int j = 0; j < 96; j++) {
+        int x = (2*j+1)*w/192;
+        int run = 0, sky = 0, rows = 0;
+        for (int y = 0; y < h; y += step) {
+            if (sky_at(pixels+(size_t)y*stride+x,x,y,w,stride)) { run = 0; sky++; }
+            else run++;
+            rows++;
+            if (run < 8) continue;
+            int edge = y - 7*step;
+            if (edge >= h/8 && edge < h*9/10 && sky*100 >= (rows-run)*85) {
+                found++;
+                if (j >= 32 && j < 64) {
+                    int i = count++;
+                    while (i > 0 && center[i-1] > edge) { center[i] = center[i-1]; i--; }
+                    center[i] = edge;
+                }
+            }
+            break;
+        }
+    }
+    if (found < 68 || count < 24) return .5f;
+    // A few spurious columns must not move the whole picture. Place the
+    // highest broad peak just inside the bottom of the large clock.
+    float top = center[2] - visible * .316f;
+    // Avoid a fractional resampling shift if the subject is already aligned.
+    if (fabsf(top - (h-visible)*.5f) <= visible*.022f) return .5f;
+    return top <= 0 ? 0 : top >= h-visible ? 1 : top / (h-visible);
 }
 
 void lock_wall_build(void) {
     free(dmask); dmask = NULL;
     lock_has_depth = 0;
-    const uint32_t* w = (const uint32_t*)plutovg_surface_get_data(wall);
+    const uint32_t* w = (const uint32_t*)plutovg_surface_get_data(wall_scene);
     int y0 = SH * 12 / 100, y1 = SH * 78 / 100, found = 0, skyish = 0, rows = 0;
     int* bound = malloc(sizeof(int) * SW);
     for (int x = 0; x < SW; x++) {
         bound[x] = -1;
-        int run = 0;
+        unsigned history = 0;
         for (int y = y0; y < y1; y++) {
-            if (!is_sky(w[(size_t)y * SW + x])) { if (++run >= 6) { bound[x] = y - 5; break; } }
-            else run = 0;
+            history = ((history << 1) | !sky_at(w+(size_t)y*SW+x,x,y,SW,SW)) & 255;
+            if (__builtin_popcount(history) >= 6) {
+                bound[x] = y - (31 - __builtin_clz(history));
+                break;
+            }
         }
         if (bound[x] >= 0) {
             found++;
@@ -257,7 +316,7 @@ void lock_clock_draw(const lock_clock_t* c, float cdx, float cdy, float cscale, 
 }
 
 void lock_scene(float bgx, float bgy, const lock_clock_t* c, float cdx, float cdy, float cscale, float calpha) {
-    const uint32_t* w = (const uint32_t*)plutovg_surface_get_data(wall);
+    const uint32_t* w = (const uint32_t*)plutovg_surface_get_data(wall_scene);
     int use_depth = dmask && c && c->cover < 0.35f;
     int bx = (int)lroundf(bgx), by = (int)lroundf(bgy);
     rect_t r = clip;

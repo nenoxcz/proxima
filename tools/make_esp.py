@@ -92,7 +92,7 @@ def read_signed(plain, signed):
 # (and so where everything after it goes), the clusters of every file after
 # it, and the kernel's own read of it at boot (heap). 12 KB more kernel made
 # stat in an encrypted home 13% slower with no code changed.
-KERNEL_FILE_BYTES = 470040
+KERNEL_FILE_BYTES = 600000
 
 def kernel_fixed(data):
     import subprocess, tempfile
@@ -473,6 +473,62 @@ def main():
     if desk_entry:
         root2_data[slot * 32:(slot + 1) * 32] = desk_entry
         slot += 1
+    # Optional desktop backgrounds, available in /WALLS for Settings.
+    from pathlib import Path
+    gallery = Path("user/desk/wallpapers")
+    wallpapers = sorted(gallery.glob("*.JPG")) + sorted(gallery.glob("*.PNG"))
+    if wallpapers:
+        entries = []
+        for image in wallpapers[:14]:
+            cl, sz = allocate_file(image.read_bytes())
+            entries.append(make_dir_entry(image.stem[:8].upper(), image.suffix[1:].upper(), 0x01, cl, sz))
+        folder_cluster = next_cluster
+        folder = bytearray(512)
+        folder[0:32] = make_dir_entry(".", "", 0x10, folder_cluster, 0)
+        folder[32:64] = make_dir_entry("..", "", 0x10, 0, 0)
+        for i, entry in enumerate(entries): folder[64+i*32:96+i*32] = entry
+        allocate_file(folder)
+        root2_data[slot*32:(slot+1)*32] = make_dir_entry("WALLS", "", 0x10, folder_cluster, 0)
+        slot += 1
+    # Native library (readable without any host bridge).
+    music = bytearray(512)
+    music[:32] = make_dir_entry(".", "", 0x10, next_cluster, 0)
+    music[32:64] = make_dir_entry("..", "", 0x10, 0, 0)
+    music_cl, _ = allocate_file(music)
+    root2_data[slot*32:(slot+1)*32] = make_dir_entry("MUSIC", "", 0x10, music_cl, 0)
+    slot += 1
+    # Optional original camera files. Preserve both the JPEG bytestream and
+    # the full camera filename, including its EXIF orientation.
+    photo_dir = os.environ.get("PX_CAMERA_DIR")
+    if photo_dir:
+        camera = bytearray(1024)
+        index = 2
+        for name in ("20250809_200127.jpg", "20250809_201851.jpg", "20250809_201855.jpg",
+                     "20250811_205733.jpg", "20250811_205929.jpg", "20250811_210444.jpg"):
+            photo = Path(photo_dir) / name
+            cl, sz = allocate_file(photo.read_bytes())
+            short = make_dir_entry("P"+name[9:15], "JPG", 0x01, cl, sz)
+            check = 0
+            for ch in short[:11]:
+                check = (((check >> 1) | ((check & 1) << 7)) + ch) & 255
+            words = (name.encode("utf-16-le")+b"\0\0").ljust(52,b"\xff")
+            for seq in (2,1):
+                entry = bytearray(32)
+                entry[0],entry[11],entry[13] = seq | (64 if seq==2 else 0),15,check
+                part = words[(seq-1)*26:seq*26]
+                entry[1:11],entry[14:26],entry[28:32] = part[:10],part[10:22],part[22:]
+                camera[index*32:(index+1)*32] = entry
+                index += 1
+            camera[index*32:(index+1)*32] = short
+            index += 1
+        camera[:32] = make_dir_entry(".", "", 0x10, next_cluster, 0)
+        camera[32:64] = make_dir_entry("..", "", 0x10, 0, 0)
+        camera_cl, _ = allocate_file(camera)
+        root2_data[slot*32:(slot+1)*32] = make_dir_entry("CAMERA", "", 0x10, camera_cl, 0)
+        slot += 1
+        limit = 2 + partition_sectors - DATA - win_need
+        if desk_entry: limit -= (len(desk_data)+511)//512
+        if next_cluster + 128 >= limit: raise ValueError("Increase PX_DISK_MB for the camera originals")
     root2_cluster, _ = allocate_file(root2_data)
     fat[8:12] = root2_cluster.to_bytes(4, 'little')
     # Stage 66: the Windows layer's libraries (win/build.sh), signed like the
@@ -511,7 +567,9 @@ def main():
     # Stage 68: PX_NODESK=1 puts an empty /EFI/NODESK on the disk: the kernel
     # then keeps its own console and starts no desktop (tests type there)
     if os.environ.get("PX_NODESK") == "1":
-        efi_dir_data[128:160] = make_dir_entry("NODESK", "", 0x01, 0, 0)
+        # The WIN subdirectory is optional. A zero slot ends the FAT listing.
+        entry = 128 if efi_dir_data[96] else 96
+        efi_dir_data[entry:entry + 32] = make_dir_entry("NODESK", "", 0x01, 0, 0)
         efi_off = (start_lba + DATA + (efi_dir_cluster - 2)) * 512
         disk[efi_off:efi_off + 512] = efi_dir_data
     

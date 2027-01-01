@@ -51,6 +51,7 @@
 #include "fb.h"
 #include "consent.h"
 #include "desk.h"
+#include "ac97.h"
 
 #define PX_EPIPE 32
 #define DEVQ 240                // bytes a device object queues (stage 49)
@@ -1179,6 +1180,10 @@ PX_SIDE static long h_start(process_t* g, long i) {
 PX_BSS_LATE2 volatile uint32_t px_dev_focus;   // 1 keys, 2 pointer: someone has the focus
 PX_BSS_LATE2 static kobj_t* focus_keys;        // h_lock; cleared when the object goes
 PX_BSS_LATE2 static kobj_t* focus_ptr;
+// Only a desktop owning both focused handles may opt into ordered reads.
+// Do not change the device streams seen by ordinary programs.
+PX_BSS_LATE2 static int ordered_input;
+PX_BSS_LATE2 static uint8_t before_move[DEVQ/sizeof(px_ptr_ev_t)];
 
 #define PTR_EV sizeof(px_ptr_ev_t)
 
@@ -1262,6 +1267,7 @@ PX_SIDE static long h_dev(process_t* g, uint32_t kind, uint32_t rights) {
 
 // The object o no longer has the focus (h_lock)
 PX_SIDE static void focus_drop_locked(kobj_t* o) {
+    if (focus_keys==o || focus_ptr==o) ordered_input=0;
     if (focus_keys == o) { focus_keys = NULL; __atomic_and_fetch(&px_dev_focus, ~1u, __ATOMIC_RELEASE); }
     if (focus_ptr == o) { focus_ptr = NULL; __atomic_and_fetch(&px_dev_focus, ~2u, __ATOMIC_RELEASE); }
 }
@@ -1281,12 +1287,22 @@ PX_SIDE int handle_key_in(char c) {
     return took;
 }
 
+PX_SIDE int handle_desktop_key(uint8_t code) {
+    spin_lock(&h_lock);
+    int active=ordered_input && focus_keys;
+    if (active && code && !consent_asking) devq_put_locked(focus_keys,&code,1);
+    spin_unlock(&h_lock);
+    return active;
+}
+
 PX_SIDE int handle_ptr_in(int dx, int dy, int buttons) {
     int took = 0;
     spin_lock(&h_lock);
     kobj_t* o = focus_ptr;
     if (o) {
         px_ptr_ev_t ev = { (int16_t)dx, (int16_t)dy, (uint16_t)buttons, 0 };
+        if (ordered_input && o->dev.n+PTR_EV<=DEVQ)
+            before_move[o->dev.n/PTR_EV]=(uint8_t)focus_keys->dev.n;
         devq_put_locked(o, &ev, PTR_EV);
         took = 1;
     }
@@ -1298,11 +1314,13 @@ PX_SIDE int handle_ptr_in(int dx, int dy, int buttons) {
 // line, so the interrupt handler that the timer and the disk also go
 // through keeps its size
 void terminal_on_char(char c);                      // gui/terminal.c
+void console_input(char c);                         // gui/wm.c
 void wm_handle_mouse(int rel_x, int rel_y, int left_button);   // gui/wm.c
 
 PX_SIDE void handle_key_route(char c) {
     if (consent_asking && consent_key(c)) return;  // stage 55: a question is up
     if ((px_dev_focus & 1) && handle_key_in(c)) return;
+    console_input(c);
     users_key(c);                                   // accounts first (stage 53)
 }
 
@@ -1374,6 +1392,14 @@ PX_SIDE static long dev_read(kobj_t* o, px_devio_t* d, uint32_t gen) {
             if (n > d->len) n = d->len;
             n -= n % unit;
             memcpy(tmp, o->dev.q, n);
+            if (ordered_input && n) {
+                uint32_t m=focus_ptr->dev.n/PTR_EV;
+                if (keys) {
+                    for(uint32_t i=0;i<m;i++) before_move[i]=before_move[i]>n?before_move[i]-n:0;
+                } else {
+                    for(uint32_t i=n/PTR_EV;i<m;i++) before_move[i-n/PTR_EV]=before_move[i];
+                }
+            }
             for (uint32_t i = n; i < o->dev.n; i++) o->dev.q[i - n] = o->dev.q[i];   // forward: safe
             o->dev.n -= n;
         }
@@ -1621,6 +1647,33 @@ PX_LATE5 static uint32_t desk_pending(void) {
     return w;
 }
 
+// Timestamps aren't needed. Each pointer event remembers how many keys
+// had arrived when it was queued. Both queues are snapped under one lock.
+PX_LATE5 static long desk_input(process_t* g,uint64_t ua) {
+    px_desk_input_t p={0};
+    _Static_assert(sizeof p.keys==DEVQ && sizeof p.moves==DEVQ && DEVQ<=255,"input queue size");
+    if (!user_range_ok(ua,sizeof p,1) || copy_in(&p,ua,2*sizeof(int64_t))) return -PX_EINVAL;
+    long err;
+    uint64_t fl=spin_lock_irqsave(&h_lock);
+    hent_t* k=slot_get_locked(g->ht,p.keyboard,&err);
+    hent_t* m=slot_get_locked(g->ht,p.pointer,&err);
+    if (!k || !m || k->o!=focus_keys || m->o!=focus_ptr ||
+        !(k->rights & H_READ) || !(m->rights & H_READ) ||
+        k->ogen!=k->o->gen || m->ogen!=m->o->gen) {
+        spin_unlock_irqrestore(&h_lock,fl);
+        return -PX_EBADF;
+    }
+    p.nkeys=focus_keys->dev.n;
+    p.nmoves=focus_ptr->dev.n/PTR_EV;
+    memcpy(p.keys,focus_keys->dev.q,p.nkeys);
+    memcpy(p.moves,focus_ptr->dev.q,focus_ptr->dev.n);
+    for(uint32_t i=0;i<p.nmoves;i++) p.moves[i].keys_before=ordered_input?before_move[i]:0;
+    focus_keys->dev.n=focus_ptr->dev.n=0;
+    ordered_input=1;
+    spin_unlock_irqrestore(&h_lock,fl);
+    return copy_out(ua,&p,sizeof p);
+}
+
 PX_LATE5 static long desk_present(uint64_t ua) {
     px_desk_rect_t q;
     if (copy_in(&q, ua, sizeof q)) return -PX_EINVAL;
@@ -1643,6 +1696,16 @@ PX_LATE5 static long desk_present(uint64_t ua) {
     return 0;
 }
 
+// Copy the bounded stereo payload before acquiring the driver's IRQ lock.
+PX_LATE5 static long desk_pcm_write(int pid, uint64_t ua) {
+    px_desk_pcm_t q;
+    uint32_t samples[DESK_PCM_MAX_FRAMES];
+    if (copy_in(&q, ua, sizeof q) || q.reserved || !q.frames ||
+        q.frames > DESK_PCM_MAX_FRAMES ||
+        copy_in(samples, q.buf, (uint64_t)q.frames * sizeof(*samples))) return -PX_EINVAL;
+    return ac97_pcm(pid, DESK_PCM_WRITE, samples, q.frames);
+}
+
 PX_LATE5 static long sys_desk(struct regs* r) {
     process_t* me = current_process;
     process_t* g = proc_group(me);
@@ -1653,12 +1716,21 @@ PX_LATE5 static long sys_desk(struct regs* r) {
     if (desk_owner() != g->id) return -PX_EPERM;      // the rest: only the program with the screen
     __asm__ volatile("" : "+r"(op));
     if (op == DESK_PRESENT) return desk_present(r->rdx);
+    if (op == DESK_INPUT) return desk_input(g,r->rdx);
     __asm__ volatile("" : "+r"(op));
     if (op == DESK_INFO) {
         px_desk_info_t d;
         desk_info(&d);
         return copy_out(r->rdx, &d, sizeof d) ? -PX_EINVAL : 0;
     }
+    if (op == DESK_NET) {
+        net_info_t ni;
+        net_info_late(&ni);
+        px_desk_net_t route = { ni.gw, ni.dns, ni.mask };
+        return copy_out(r->rdx, &route, sizeof route) ? -PX_EINVAL : 0;
+    }
+    if (op == DESK_PCM_WRITE) return desk_pcm_write(g->id, r->rdx);
+    if (op == DESK_PCM_QUEUED || op == DESK_PCM_STOP) return ac97_pcm(g->id, op, NULL, 0);
     px_desk_text_t t;
     if (copy_in(&t, r->rdx, sizeof t)) return -PX_EINVAL;
     __asm__ volatile("" : "+r"(op));

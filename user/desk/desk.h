@@ -66,9 +66,13 @@ void fade_from(uint32_t* kept, rect_t r, float t);   // mix the frame back towar
 // the wallpaper, plain and blurred (glass, lock screen)
 extern plutovg_surface_t* wall;
 extern plutovg_surface_t* wall_glass;
+extern plutovg_surface_t* wall_scene; // full bleed lock background, independent of Fit
 extern plutovg_surface_t* wall_lock;
 extern int wall_ver;                  // changes when the wallpaper is made again
 void wall_build(void);
+plutovg_surface_t* wall_image_load(const char* path);
+plutovg_surface_t* wall_image_decode(const char* path,int thumb);
+int wall_select(const char* path, plutovg_surface_t* preview);
 
 // --- text.c ------------------------------------------------------------------
 enum { F_REG, F_MED, F_SEMI, F_BOLD, F_DISP, F_MONO, F_CLOCK, F_COUNT };
@@ -99,6 +103,7 @@ void app_icon(int app, float x, float y, float size, float radius);             
 // --- the system (sys.c) -------------------------------------------------------
 extern long h_keys, h_ptr, h_scr;
 extern px_desk_info_t si;
+extern px_desk_net_t route_info;
 long sys_desk(long op, void* arg);
 int sys_init(void);
 void sys_present(rect_t r);
@@ -120,7 +125,8 @@ extern int tl_n;                     // lines kept (the newest last)
 extern int tl_ver;                   // changes when a line comes
 
 // --- apps and the shell (shell.c, apps.c) ---------------------------------------
-enum { A_LAUNCHER, A_FINDER, A_BROWSER, A_LOGOS, A_STUDIO, A_MODELS, A_MONITOR, A_TERMINAL, A_SETTINGS, A_ASCII, A_COUNT };
+enum { A_LAUNCHER, A_FINDER, A_BROWSER, A_LOGOS, A_STUDIO, A_MODELS, A_MONITOR, A_TERMINAL, A_SETTINGS, A_ASCII, A_MUSIC,
+       A_PHOTOS, A_NOTES, A_CALENDAR, A_CALC, A_CLOCK, A_LOCK, A_COUNT };
 typedef struct {
     const char* key;
     const char* label;
@@ -146,6 +152,13 @@ typedef struct {
     int lockface;     // the lock clock's face, LOCK_FACES[] (stage 71)
     int lockrow;      // 1: the live row under the lock clock
     int island;       // 0 always there, 1 only while something is live, 2 off
+    int wall_fit;     // optional desktop-only Fit override, lock screen always auto-crops
+    int gallery;      // bundled picture, 1-based. Zero uses the custom file.
+    int volume;       // 0..100, software gain on PCM output
+    uint32_t photo_stars; // bit per bundled gallery item
+    int read_size;    // 0 standard, 1 large, 2 compact
+    int high_contrast; // strengthen small labels and body text
+    int ui_face;      // 0 Inter with Korean fallback, 1 Noto Sans KR
 } prefs_t;
 extern prefs_t P;
 void prefs_load(void);
@@ -171,7 +184,7 @@ typedef struct win {
     int app, x, y, w, h, z, min, max;
     int id;
     // app state
-    int scroll, sel, sub;
+    int scroll, sel, sub, camera;
     char path[256];
     char pick[96];
     int look;                        // a quick look is open
@@ -182,7 +195,67 @@ typedef struct win {
     int hide;                        // being moved about by an animation
 } win_t;
 rect_t win_body(win_t* w);
+void desk_copy(const char* s,int bytes);
+const char* desk_paste(void);
+void notes_draw(rect_t b);
+int notes_recent(char* title,int size);
+int notes_click(rect_t b,int x,int y);
+int notes_key(char c);
+void notes_tick(void);
+void notes_close(void);
+void planner_draw(rect_t b);
+int planner_today(char* first,int size,int* done);
+int planner_click(rect_t b,int x,int y);
+int planner_key(char c);
+void planner_close(void);
+void calc_draw(rect_t b);
+int calc_click(rect_t b,int x,int y);
+int calc_key(char c);
+void photos_draw(rect_t b);
+void photos_drag(rect_t b,int x,int y,int release);
+int photos_dragging(void);
+int photos_click(rect_t b,int x,int y);
+int photos_key(char c);
+int photos_pump(rect_t b,int visible);
+void photos_open(const char* path);
+void photos_close(void);
+void clock_draw(rect_t b);
+int clock_click(rect_t b,int x,int y);
+int clock_key(char c);
+int clock_pump(rect_t b);
+void clock_start_timer(unsigned seconds);
+uint64_t timer_left(void);
+uint64_t timer_length(void);
+void timer_program(uint64_t duration,uint64_t left);
 void app_draw(win_t* w, rect_t body, int focused);
+void browser_draw(rect_t body);
+int browser_click(rect_t body, int x, int y);
+int browser_key(char key);
+int browser_pump(rect_t body, int visible);
+void browser_close(void);
+void player_init(void);
+void player_file(const char* path);
+void player_draw(rect_t body);
+int player_click(rect_t body,int x,int y);
+int player_drag(int x,int release);
+int player_key(char key);
+int player_pump(rect_t body,int visible);
+void player_close(void);
+void player_toggle(void);
+int player_available(void);
+int player_playing(void);
+const char* player_title(void);
+void player_volume(int v);
+void video_enter(int favorites);
+int video_pump(rect_t b,int visible);
+void video_draw(rect_t b);
+void video_click(rect_t b,int x,int y);
+int video_key(char c);
+enum { GALLERY_DEFAULT = 16 }; // 1-based, 20250809_201851.jpg
+int gallery_step(win_t* w);
+const char* gallery_path(int index);
+void wall_apply(plutovg_surface_t* pic);
+void wall_resample(plutovg_surface_t* dst, rect_t r, plutovg_surface_t* src, float anchor);
 int app_click(win_t* w, rect_t body, int x, int y, int down);   // 1: handled
 int app_key(win_t* w, char c);                                   // 1: handled
 void app_tick(win_t* w, rect_t body);                            // once a second

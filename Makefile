@@ -124,6 +124,7 @@ $(BUILD)/%.o: %.c $(LOCKSTAT_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) $(if $(filter $(KERNEL_COLD),$<),-Os) -c $< -o $@
 
+$(BUILD)/kernel/drivers/keyboard.o $(BUILD)/kernel/sched/handle.o: abi/pxdesk.h kernel/include/handle.h
 kernel.elf: $(KERNEL_OBJS) linker.ld kernel/layout.order
 	$(LD) $(KERNEL_LDFLAGS) -T linker.ld -o $@ $(KERNEL_OBJS)
 
@@ -162,10 +163,29 @@ $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2) $(PXCRYP
 # FreeType's rasterizer under the FreeType License) draws the shapes,
 # stb_truetype (public domain / MIT) the text, in Inter and JetBrains Mono
 # (SIL OFL 1.1, third_party/fonts).
-DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c lock.c)
+DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c browser.c lock.c player.c music_decode.c music_cover.c music_mix.c youtube.c notes.c planner.c calc.c photos.c clock.c)
 PLUTOVG_SRCS := $(wildcard third_party/plutovg/source/*.c)
 DESK_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(DESK_SRCS)) $(patsubst third_party/plutovg/source/%.c,$(BUILD)/plutovg/%.o,$(PLUTOVG_SRCS)) $(BUILD)/user/desk/assets.o
-DESK_INC := -Ithird_party/plutovg/include -Ithird_party/stb -Iabi -Iuser/desk -DPLUTOVG_BUILD_STATIC
+WEBP_SRCS := $(wildcard third_party/libwebp/src/*/*.c)
+DESK_OBJS += $(BUILD)/user/desk/pcm_x64.o
+$(BUILD)/user/desk/pcm_x64.o: user/desk/pcm_x64.S
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) --target=x86_64-unknown-none-elf -fPIE -c $< -o $@
+$(BUILD)/user/desk/music_decode.o: user/desk/music_decode.h third_party/dr_libs/dr_wav.h third_party/dr_libs/dr_mp3.h
+$(BUILD)/user/desk/player.o: user/desk/music_decode.h user/desk/music_cover.h user/desk/music_mix.h
+$(BUILD)/user/desk/music_mix.o: user/desk/music_mix.h
+$(BUILD)/user/desk/notes.o $(BUILD)/user/desk/planner.o: user/desk/korean.h
+$(BUILD)/user/desk/music_cover.o: user/desk/music_cover.h
+JPEG_SRCS := $(addprefix third_party/jpeg/,$(shell cat third_party/jpeg/sources.txt))
+DESK_OBJS += $(patsubst third_party/jpeg/%.c,$(BUILD)/jpeg/%.o,$(JPEG_SRCS))
+$(BUILD)/jpeg/%.o: third_party/jpeg/%.c $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) -Ithird_party/jpeg -c $< -o $@
+DESK_OBJS += $(patsubst third_party/libwebp/%.c,$(BUILD)/libwebp/%.o,$(WEBP_SRCS))
+DESK_INC := -Ithird_party/plutovg/include -Ithird_party/stb -Ithird_party/libwebp -Ithird_party/jpeg -Iabi -Iuser/desk -DPLUTOVG_BUILD_STATIC
+$(BUILD)/libwebp/%.o: third_party/libwebp/%.c $(CPU_STAMP)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) -msse2 -mno-sse4.1 -mno-avx -Ithird_party/libwebp -c $< -o $@
 DESK_PROG := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),desktop.elf)
 $(BUILD)/user/desk/%.o: user/desk/%.c user/desk/desk.h user/desk/lock.h abi/pxdesk.h $(CPU_STAMP)
 	@mkdir -p $(dir $@)

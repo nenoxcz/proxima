@@ -24,6 +24,7 @@
 #include "consent.h"
 #include "mm.h"
 #include "desk.h"
+#include "ac97.h"
 
 #define TAP_SIZE (64 * 1024)          // the console's last 64 KB of text
 #define INJ_SIZE 1024                 // keys typed by the desktop, not run yet
@@ -79,7 +80,8 @@ PX_LATE5 int desk_on(void) {
     int pid = __atomic_load_n(&desk_pid, __ATOMIC_ACQUIRE);
     if (!pid) return 0;
     if (sched_alive_late(pid)) return 1;
-    __atomic_compare_exchange_n(&desk_pid, &pid, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (__atomic_compare_exchange_n(&desk_pid, &pid, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        ac97_release(pid);
     write_serial(PX_STRL5("[DESK] ended\n"));
     return 0;
 }
@@ -90,6 +92,7 @@ PX_LATE5 int desk_owner(void) { return desk_on() ? desk_pid : 0; }
 PX_LATE5 long desk_take(int pid) {
     if (desk_on() && desk_pid != pid) return -16;   // EBUSY
     __atomic_store_n(&desk_pid, pid, __ATOMIC_RELEASE);
+    ac97_claim(pid);
     return 0;
 }
 
@@ -154,7 +157,7 @@ PX_LATE5 static void desk_start(void) {
     process_t* p = spawn_elf_process(PX_STRL5("/DESKTOP.ELF"), NULL);
     if (!p) return;
     p->uid = 0;
-    p->caps = CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN;
+    p->caps = CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN | CAP_NET;
     app_finish(p);
     handle_desk_give(p);
     sched_add(p);
@@ -183,7 +186,8 @@ PX_LATE5 int desk_compose_check(void) {
 // the desktop again, on the next compose.
 PX_LATE5 int desk_attention(int had) {
     if (desk_on()) {
-        __atomic_store_n(&desk_pid, 0, __ATOMIC_RELEASE);
+        int pid = __atomic_exchange_n(&desk_pid, 0, __ATOMIC_ACQ_REL);
+        ac97_release(pid);
         write_serial(PX_STRL5("[DESK] F12\n"));
         return 1;
     }

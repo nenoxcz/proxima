@@ -12,7 +12,16 @@ for f in "$R"/third_party/plutovg/source/*.c; do
     b=$(basename "$f" .c)
     [ "$O/obj/pv_$b.o" -nt "$f" ] || $CC $CF -c "$f" -o "$O/obj/pv_$b.o"
 done
-for f in shell gfx text icons apps lock; do $CC $CF -c "$R/user/desk/$f.c" -o "$O/obj/d_$f.o"; done
+CF="$CF -I$R/third_party/libwebp -I$R/third_party/jpeg"
+while read -r f; do
+    b=$(basename "$f" .c)
+    $CC $CF -c "$R/third_party/jpeg/$f" -o "$O/obj/jpg_$b.o"
+done < "$R/third_party/jpeg/sources.txt"
+for f in "$R"/third_party/libwebp/src/*/*.c; do
+    b=$(basename "$f" .c)
+    $CC $CF -msse2 -mno-sse4.1 -mno-avx -c "$f" -o "$O/obj/wp_$b.o"
+done
+for f in shell gfx text icons apps browser lock player music_decode music_cover music_mix youtube notes planner calc photos clock; do $CC $CF -c "$R/user/desk/$f.c" -o "$O/obj/d_$f.o"; done
 $CC $CF -c "$R/user/desk/host/hsys.c" -o "$O/obj/hsys.o"
 WALL=; [ -f "$R/user/desk/wallpaper.jpg" ] && WALL=-DHAVE_WALL
 $CC -c -x assembler-with-cpp $WALL -I"$R" "$R/user/desk/assets.S" -o "$O/obj/assets.o"

@@ -140,6 +140,7 @@ void app_finish(struct process* c);                       // stage 44: entitleme
 int px_gate_more(struct process* g, uint32_t need);       // the gate refused: do lent abilities cover it? 1 yes
 extern volatile uint32_t px_dev_focus;                    // 1: a program has the keys, 2: the pointer
 int handle_key_in(char c);                                // interrupt: 1 if a program took the key
+int handle_desktop_key(uint8_t code);                     // extended keys for an opted-in desktop
 int handle_ptr_in(int dx, int dy, int buttons);           // interrupt: 1 if a program took the move
 void handle_attention(void);                              // F12: the keys and pointer come back to the console
 void handle_attention_desk(void);   // stage 68: F12 from the keyboard: handle_attention, then the desktop

@@ -372,7 +372,13 @@ static inline uint32_t running(uint32_t mask) {
 
 static int port_failed(int write) {
     HBA_port_t* port = &hba->ports[0];
-    if (!ahci_failed && !(port->is & (1U << 30))) return 0;
+    // Read PxIS with a single 32-bit MMIO load. Folding the mask into a
+    // memory-form BT with a REX prefix aborts QEMU 11.0's WHPX emulator.
+    if (!ahci_failed) {
+        uint32_t status = port->is;
+        __asm__ volatile("" : "+r"(status));
+        if (!(status & (1U << 30))) return 0;
+    }
     if (!ahci_failed) {
         write_serial(write ? "[AHCI] Disk write error!\n" : "[AHCI] Disk read error!\n");
         port->is = 1U << 30;

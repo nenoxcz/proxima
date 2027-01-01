@@ -34,6 +34,8 @@ int sys_init(void) {
     px_ptr_ev_t e;
     px_devio_t d2 = { PX_DIO_READ, 0, 0, 0, 0, 0, (unsigned long)&e, sizeof e, 1 };
     px_h_devio(h_ptr, &d2);
+    px_desk_input_t input={.keyboard=h_keys,.pointer=h_ptr};
+    if (sys_desk(DESK_INPUT,&input)<0) return -3;
     return 0;
 }
 
@@ -44,7 +46,10 @@ void sys_present(rect_t r) {
     sys_desk(DESK_PRESENT, &q);
 }
 
-void sys_info(void) { sys_desk(DESK_INFO, &si); }
+void sys_info(void) {
+    sys_desk(DESK_INFO, &si);
+    sys_desk(DESK_NET, &route_info);
+}
 
 int sys_procs(px_desk_proc_t* out, int max) {
     px_desk_text_t t = { (uint64_t)(uintptr_t)out, (uint32_t)(max * sizeof *out), 0, 0 };
@@ -59,8 +64,7 @@ void sys_type(const char* s, int n) {
 
 int sys_wait(uint32_t ms) {
     px_desk_text_t t = { 0, 0, ms, text_pos };
-    long w = sys_desk(DESK_WAIT, &t);
-    return w < 0 ? (int)w : (int)w;
+    return (int)sys_desk(DESK_WAIT, &t);
 }
 
 // -9 (EBADF): F12 took the keys back

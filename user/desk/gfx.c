@@ -1,9 +1,14 @@
 // gfx.c - the frame, clipping, shapes, glass and shadows
 #include <math.h>
+#include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include "desk.h"
 #include "lock.h"
+#include "src/webp/decode.h"
+#include <setjmp.h>
+#include "jpeglib.h"
 
 uint32_t* fb;
 plutovg_surface_t* fb_surf;
@@ -355,6 +360,7 @@ void spark(rect_t r, const float* v, int n, col_t c) {
 // --- The wallpaper ---------------------------------------------------------------
 plutovg_surface_t* wall;
 plutovg_surface_t* wall_glass;
+plutovg_surface_t* wall_scene;
 plutovg_surface_t* wall_lock;
 int wall_ver;
 extern const unsigned char wall_jpg[];
@@ -450,30 +456,318 @@ static plutovg_surface_t* blurred(plutovg_surface_t* src, float px, float sat) {
     return out;
 }
 
+// Keep the selected image on the Proxima disk, beside the desktop preferences.
+// Read and decode before replacing the previous image.
+static const char* wall_store_path(void) {
+#ifdef DESK_HOST
+    return "desk.wall";
+#else
+    struct stat st;
+    if (stat("/APPS/PROXIMA.DESKTOP", &st) == 0 && S_ISDIR(st.st_mode))
+        return "/APPS/PROXIMA.DESKTOP/WALL.IMG";
+    return "/DESK.WAL";
+#endif
+}
+static unsigned char* wall_read(const char* path, int* len) {
+    struct stat st;
+    if (stat(path, &st) || st.st_size <= 0 || st.st_size > 24*1024*1024) return NULL;
+    long n = st.st_size;
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    unsigned char* data = malloc((size_t)n);
+    if (!data || fread(data, 1, (size_t)n, f) != (size_t)n) { free(data); fclose(f); return NULL; }
+    fclose(f);
+    *len = (int)n;
+    return data;
+}
+// Decode the supplied camera JPEG directly from its file. A 200 MP image
+// must never expand into a full BGRA frame in the desktop's address space.
+static uint32_t exif_number(const uint8_t* data, int len, int little) {
+    uint32_t value=0;
+    for (int i=0;i<len;i++) value=(value<<8) | data[little ? len-1-i : i];
+    return value;
+}
+static int exif_rotation(jpeg_saved_marker_ptr marker) {
+    for (;marker;marker=marker->next) {
+        if (marker->data_length<16 || memcmp(marker->data,"Exif\0\0",6)) continue;
+        const uint8_t* p=marker->data+6;
+        uint32_t n=marker->data_length-6;
+        int le=p[0]=='I' && p[1]=='I';
+        if (!le && !(p[0]=='M' && p[1]=='M')) continue;
+        uint32_t at=exif_number(p+4,4,le);
+        if (at>n-2) continue;
+        uint32_t count=exif_number(p+at,2,le);
+        at+=2;
+        for (uint32_t i=0;i<count && n-at>=12;i++,at+=12) {
+            if (exif_number(p+at,2,le)!=0x112 || exif_number(p+at+2,2,le)!=3 ||
+                exif_number(p+at+4,4,le)!=1) continue;
+            int v=exif_number(p+at+8,2,le);
+            return v>=1 && v<=8 ? v : 1;
+        }
+    }
+    return 1;
+}
+typedef struct {
+    struct jpeg_error_mgr error;
+    jmp_buf recover;
+    struct jpeg_decompress_struct decoder;
+    plutovg_surface_t* surface;
+} jpeg_job_t;
+static void jpeg_fail(j_common_ptr state) {
+    jpeg_job_t* job=(jpeg_job_t*)state->err;
+    longjmp(job->recover,1);
+}
+static plutovg_surface_t* read_jpeg(const unsigned char* data,int n,int thumb) {
+    jpeg_job_t* j=calloc(1,sizeof(*j));
+    if (!j) return NULL;
+    struct jpeg_decompress_struct* d=&j->decoder;
+    d->err=jpeg_std_error(&j->error);
+    j->error.error_exit=jpeg_fail;
+    if (setjmp(j->recover)) {
+        if (j->surface) plutovg_surface_destroy(j->surface);
+        jpeg_destroy_decompress(d);
+        free(j);
+        return NULL;
+    }
+    jpeg_create_decompress(d);
+    jpeg_mem_src(d,data,n);
+    jpeg_save_markers(d,JPEG_APP0+1,65535);
+    if (jpeg_read_header(d,TRUE)!=JPEG_HEADER_OK) longjmp(j->recover,1);
+    int orientation=exif_rotation(d->marker_list), swap=orientation>=5;
+    uint64_t pixels=(uint64_t)d->image_width*d->image_height;
+    if (pixels>210000000 || (jpeg_has_multiple_scans(d) && pixels>16000000)) longjmp(j->recover,1);
+    unsigned ow=swap?d->image_height:d->image_width, oh=swap?d->image_width:d->image_height;
+    d->scale_num=1;
+    d->scale_denom=1;
+    // For the wallpaper do the final area average directly from the original
+    // samples when possible. Bound the intermediate BGRA surface to 64 MB.
+    // A 200 MP photo uses a 1/4 IDCT, retaining about 12.5 MP for the crop.
+    if (thumb) {
+        while (d->scale_denom<8 && ow>=600*d->scale_denom && oh>=400*d->scale_denom)
+            d->scale_denom*=2;
+    } else {
+        while (d->scale_denom<8 && pixels>16000000ULL*d->scale_denom*d->scale_denom)
+            d->scale_denom*=2;
+    }
+    jpeg_calc_output_dimensions(d);
+    if ((uint64_t)d->output_width*d->output_height > 16000000) longjmp(j->recover,1);
+    d->out_color_space=JCS_EXT_BGRA;
+    jpeg_start_decompress(d);
+    int w=d->output_width,h=d->output_height,dw=swap?h:w;
+    j->surface=plutovg_surface_create(dw,swap?w:h);
+    if (!j->surface) longjmp(j->recover,1);
+    uint32_t* out=(uint32_t*)plutovg_surface_get_data(j->surface);
+    JSAMPARRAY scan=(*d->mem->alloc_sarray)((j_common_ptr)d,JPOOL_IMAGE,4*w,1);
+    while (d->output_scanline<d->output_height) {
+        int y=d->output_scanline;
+        if (jpeg_read_scanlines(d,scan,1)!=1) longjmp(j->recover,1);
+        const uint32_t* row=(const uint32_t*)scan[0];
+        if (orientation==1) { memcpy(out+(size_t)y*dw,row,(size_t)w*4); continue; }
+        for (int x=0;x<w;x++) {
+            int u=(orientation==2 || orientation==3 || orientation==7 || orientation==8)?w-1-x:x;
+            int v=(orientation==3 || orientation==4 || orientation==6 || orientation==7)?h-1-y:y;
+            out[swap ? (size_t)u*dw+v : (size_t)v*dw+u]=row[x];
+        }
+    }
+    jpeg_finish_decompress(d);
+    jpeg_destroy_decompress(d);
+    plutovg_surface_t* image=j->surface;
+    free(j);
+    return image;
+}
+static plutovg_surface_t* decode_picture(const unsigned char* data, int n, int thumb) {
+    if (n>3 && data[0]==0xff && data[1]==0xd8) return read_jpeg(data,n,thumb);
+    // Some supplied .jpg files are WebP containers. Trust their signature.
+    if (n < 12 || memcmp(data,"RIFF",4) || memcmp(data+8,"WEBP",4))
+        return plutovg_surface_load_from_image_data(data, n);
+    WebPDecoderConfig cfg;
+    if (!WebPInitDecoderConfig(&cfg) || WebPGetFeatures(data,n,&cfg.input)!=VP8_STATUS_OK) return NULL;
+    int w=cfg.input.width, h=cfg.input.height;
+    if (w<=0 || h<=0 || (uint64_t)w*h > 16*1024*1024) return NULL;
+    plutovg_surface_t* image=plutovg_surface_create(w,h);
+    if (!image) return NULL;
+    cfg.output.colorspace=MODE_bgrA; // premultiplied ARGB on x86
+    cfg.output.is_external_memory=1;
+    cfg.output.u.RGBA.rgba=plutovg_surface_get_data(image);
+    cfg.output.u.RGBA.stride=plutovg_surface_get_stride(image);
+    cfg.output.u.RGBA.size=(size_t)h*cfg.output.u.RGBA.stride;
+    VP8StatusCode status=WebPDecode(data,n,&cfg);
+    WebPFreeDecBuffer(&cfg.output);
+    if (status!=VP8_STATUS_OK) { plutovg_surface_destroy(image); return NULL; }
+    return image;
+}
+plutovg_surface_t* wall_image_decode(const char* path,int thumb) {
+    int n;
+    unsigned char* data = wall_read(path, &n);
+    if (!data) return NULL;
+    plutovg_surface_t* pic = decode_picture(data, n, thumb);
+    free(data);
+    return pic;
+}
+plutovg_surface_t* wall_image_load(const char* path) { return wall_image_decode(path,0); }
+static void wall_compose(plutovg_surface_t* pic);
+int wall_select(const char* path, plutovg_surface_t* preview) {
+    if (!preview) return 0;
+    int n;
+    unsigned char* data = wall_read(path, &n);
+    if (!data) return 0;
+    const char* dest = wall_store_path();
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, "%s.tmp", dest);
+    FILE* f = fopen(tmp, "wb");
+    int ok = 0;
+    if (f) {
+        ok = fwrite(data, 1, (size_t)n, f) == (size_t)n;
+        if (fclose(f)) ok = 0;
+        if (ok && rename(tmp, dest)) ok = 0;
+        if (!ok) remove(tmp);
+    }
+    free(data);
+    if (!ok) return 0;
+    P.wall = 0;
+    P.gallery = 0;
+    P.wall_fit = 0;
+    wall_compose(plutovg_surface_reference(preview));
+    return 1;
+}
+
 void wall_build(void) {
-    if (!wall) wall = plutovg_surface_create(SW, SH);
-    plutovg_surface_t* pic = P.wall == 0 && wall_jpg_len ? plutovg_surface_load_from_image_data(wall_jpg, (int)wall_jpg_len) : NULL;
-    if (pic) {
-        plutovg_canvas_t* c = plutovg_canvas_create(wall);
-        int pw = plutovg_surface_get_width(pic), ph = plutovg_surface_get_height(pic);
-        float k = (float)SW / pw > (float)SH / ph ? (float)SW / pw : (float)SH / ph;   // object-fit: cover
+    const char* path = gallery_path(P.gallery - 1);
+    plutovg_surface_t* pic = P.wall == 0 ? wall_image_load(path ? path : wall_store_path()) : NULL;
+    if (!pic && P.wall == 0 && wall_jpg_len) pic = plutovg_surface_load_from_image_data(wall_jpg, (int)wall_jpg_len);
+    if (!pic && P.wall == 0) pic = wall_image_load("/WALLS/NATIVE.JPG");
+    wall_compose(pic);
+}
+
+void wall_apply(plutovg_surface_t* pic) {
+    wall_compose(plutovg_surface_reference(pic));
+}
+
+// The regular vector texture path picks one texel. For photos preserve
+// native pixels, average the covered source area on reduction, and use
+// four-tap Catmull-Rom interpolation for enlargement. Only runs on change.
+typedef struct { int start, count; float weight[4]; } sample_span_t;
+static sample_span_t sample_span(float pos, float step) {
+    sample_span_t s;
+    if (step >= 1) {
+        s.start = (int)floorf(pos);
+        s.count = (int)ceilf(pos+step) - s.start;
+        s.weight[0] = (1 - (pos-s.start)) / step;
+        s.weight[1] = 1 / step;
+        s.weight[2] = (pos+step - (s.start+s.count-1)) / step;
+        if (s.count==1) s.weight[0]=1;
+    } else {
+        float center=pos+(step-1)*.5f, t=center-floorf(center);
+        s.start=(int)floorf(center)-1;
+        s.count=4;
+        s.weight[0]=-.5f*t*(1-t)*(1-t);
+        s.weight[1]=1+t*t*(1.5f*t-2.5f);
+        s.weight[2]=.5f*t*(1+t*(4-3*t));
+        s.weight[3]=-.5f*t*t*(1-t);
+    }
+    return s;
+}
+static inline int component(float value) {
+    return value<0 ? 0 : value>255 ? 255 : (int)(value+.5f);
+}
+static inline uint32_t filter_line(const uint32_t* p, int length, int stride,
+                                   const sample_span_t* s, int reduce) {
+    float red=0,green=0,blue=0;
+    for (int i=0; i<s->count; i++) {
+        int index=s->start+i;
+        if (index<0) index=0;
+        if (index>=length) index=length-1;
+        float a=s->weight[reduce ? (i==0 ? 0 : i==s->count-1 ? 2 : 1) : i];
+        uint32_t c=p[(size_t)index*stride];
+        red+=a*((c>>16)&255); green+=a*((c>>8)&255); blue+=a*(c&255);
+    }
+    return RGB(component(red),component(green),component(blue));
+}
+void wall_resample(plutovg_surface_t* dst, rect_t r, plutovg_surface_t* src, float anchor) {
+    if (r.w<=0 || r.h<=0) return;
+    int w=plutovg_surface_get_width(src), h=plutovg_surface_get_height(src);
+    int ss=plutovg_surface_get_stride(src)/4, ds=plutovg_surface_get_stride(dst)/4;
+    const uint32_t* in=(const uint32_t*)plutovg_surface_get_data(src);
+    uint32_t* out=(uint32_t*)plutovg_surface_get_data(dst)+(size_t)r.y*ds+r.x;
+    float step=fminf((float)w/r.w,(float)h/r.h);
+    float left=(w-r.w*step)*.5f, top=(h-r.h*step)*anchor;
+    if (step==1) {
+        in+=(size_t)lroundf(top)*ss+lroundf(left);
+        for (int y=0;y<r.h;y++) memcpy(out+(size_t)y*ds,in+(size_t)y*ss,r.w*4);
+        return;
+    }
+    sample_span_t* horizontal=malloc(sizeof(*horizontal)*r.w);
+    // Cache horizontal rows in a ring. Even large portrait files never
+    // require a second full-size source bitmap.
+    int rows=step<1 ? 4 : (int)ceilf(step)+2;
+    uint32_t* temp=malloc((size_t)r.w*rows*2*sizeof(uint32_t));
+    if (!horizontal || !temp) {
+        free(horizontal); free(temp);
+        plutovg_canvas_t* c=plutovg_canvas_create(dst);
         plutovg_matrix_t m;
-        plutovg_matrix_init_translate(&m, (SW - pw * k) / 2, (SH - ph * k) / 2);
-        plutovg_matrix_scale(&m, k, k);
-        plutovg_canvas_set_texture(c, pic, PLUTOVG_TEXTURE_TYPE_PLAIN, 1, &m);
-        plutovg_canvas_fill_rect(c, 0, 0, SW, SH);
+        plutovg_matrix_init_translate(&m,r.x-left/step,r.y-top/step);
+        plutovg_matrix_scale(&m,1/step,1/step);
+        plutovg_canvas_set_texture(c,src,PLUTOVG_TEXTURE_TYPE_PLAIN,1,&m);
+        plutovg_canvas_fill_rect(c,r.x,r.y,r.w,r.h);
         plutovg_canvas_destroy(c);
+        return;
+    }
+    for (int x=0;x<r.w;x++) horizontal[x]=sample_span(left+x*step,step);
+    int next=-1;
+    for (int y=0;y<r.h;y++) {
+        sample_span_t vertical=sample_span(top+y*step,step);
+        if (next<vertical.start) next=vertical.start;
+        while (next<vertical.start+vertical.count) {
+            int sy=next<0 ? 0 : next>=h ? h-1 : next;
+            const uint32_t* row=in+(size_t)sy*ss;
+            uint32_t* line=temp+((next+rows)%rows)*r.w;
+            for (int x=0;x<r.w;x++) line[x]=filter_line(row,w,1,&horizontal[x],step>=1);
+            memcpy(line+(size_t)rows*r.w,line,(size_t)r.w*4);
+            next++;
+        }
+        const uint32_t* first=temp+((vertical.start+rows)%rows)*r.w;
+        vertical.start=0;
+        for (int x=0;x<r.w;x++) out[x]=filter_line(first+x,rows,r.w,&vertical,step>=1);
+        out+=ds;
+    }
+    free(temp); free(horizontal);
+}
+
+static void wall_compose(plutovg_surface_t* pic) {
+    if (!wall) wall = plutovg_surface_create(SW, SH);
+    if (wall_scene) plutovg_surface_destroy(wall_scene);
+    wall_scene = plutovg_surface_reference(wall);
+    if (pic) {
+        int pw = plutovg_surface_get_width(pic), ph = plutovg_surface_get_height(pic);
+        wall_resample(wall, R(0,0,SW,SH), pic, lock_crop(pic));
+        if (P.wall_fit) {
+            // The lock mask, glass and parallax must use one undistorted image.
+            // Keep that frame before adding desktop-only side panels.
+            plutovg_surface_t* full = plutovg_surface_create(SW, SH);
+            if (full) {
+                memcpy(plutovg_surface_get_data(full), plutovg_surface_get_data(wall), (size_t)SW*SH*4);
+                plutovg_surface_destroy(wall_scene);
+                wall_scene = full;
+            }
+            plutovg_surface_t* bg = blurred(wall, 64, 0.8f);
+            memcpy(plutovg_surface_get_data(wall), plutovg_surface_get_data(bg), (size_t)SW*SH*4);
+            plutovg_surface_destroy(bg);
+            float k = fminf((float)SW/pw,(float)SH/ph);
+            int w=(int)lroundf(pw*k), h=(int)lroundf(ph*k);
+            wall_resample(wall, R((SW-w)/2,(SH-h)/2,w,h),pic,.5f);
+        }
         plutovg_surface_destroy(pic);
     } else {
         wall_gradient(wall);
     }
+    lock_wall_build();
     scrim(wall);
+    if (wall_scene != wall) scrim(wall_scene);
     if (wall_glass) plutovg_surface_destroy(wall_glass);
     if (wall_lock) plutovg_surface_destroy(wall_lock);
     float blur = P.tone == 0 ? 34 : P.tone == 1 ? 26 : 8, sat = P.tone == 0 ? 1.3f : P.tone == 1 ? 2.0f : 1.1f;
     wall_glass = blurred(wall, blur, sat);
-    wall_lock = blurred(wall, 18, 1.0f);
-    lock_wall_build();
+    wall_lock = blurred(wall_scene, 18, 1.0f);
     wall_ver++;
 }
 

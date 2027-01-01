@@ -18,9 +18,40 @@
 #define DESK_WAIT    7   // px_desk_text_t (pos, timeout_ms): until keys, a pointer move or text after pos;
                          // returns DESK_W_* bits, 0 when the time ran out
 #define DESK_LINE    8   // px_desk_text_t (buf, len): the line the console is writing now
+#define DESK_NET     9   // separate operation to keep the DESK_INFO record compatible
+typedef struct { uint32_t gateway, dns, mask; } px_desk_net_t;
+// PCM playback for the current screen owner. Each frame is two signed 16-bit
+// samples (left, right) at 48000 Hz. No user memory is handed to the device.
+#define DESK_PCM_WRITE  10  // px_desk_pcm_t: accepted frames, 0 if full, <0 on error
+#define DESK_PCM_STOP   11  // null: stop playback and discard any queued frames
+#define DESK_PCM_QUEUED 12  // null: frames pending, <0 if unavailable
+#define DESK_INPUT      13  // px_desk_input_t: drain both input devices in IRQ order
+typedef struct {
+    int16_t dx,dy;
+    uint16_t buttons,keys_before;
+} px_desk_move_t;
+typedef struct {
+    int64_t keyboard, pointer;
+    uint32_t nkeys, nmoves;
+    char keys[240];
+    px_desk_move_t moves[30];
+} px_desk_input_t;
+#define DESK_PCM_MAX_FRAMES 1024
+typedef struct { uint64_t buf; uint32_t frames, reserved; } px_desk_pcm_t;
 #define DESK_W_KEYS 1
 #define DESK_W_PTR  2
 #define DESK_W_TEXT 4
+
+// The PS/2 driver produces printable ASCII and these single-byte events
+// only while the graphical desktop owns the input devices. Escape is 27.
+enum {
+    PXK_LEFT=128, PXK_RIGHT, PXK_UP, PXK_DOWN, PXK_HOME, PXK_END, PXK_DELETE,
+    PXK_SHIFT_LEFT, PXK_SHIFT_RIGHT, PXK_SHIFT_UP, PXK_SHIFT_DOWN,
+    PXK_CTRL_A, PXK_CTRL_C, PXK_CTRL_V, PXK_CTRL_X, PXK_CTRL_S, PXK_CTRL_Z,
+    PXK_CTRL_Y, PXK_CTRL_N, PXK_CTRL_F, PXK_CTRL_SPACE, PXK_CTRL_K,
+    PXK_CTRL_W, PXK_CTRL_M, PXK_CTRL_TAB, PXK_CTRL_L, PXK_CTRL_SHIFT_TAB,
+    PXK_PAGE_UP, PXK_PAGE_DOWN, PXK_CTRL_ENTER
+};
 
 typedef struct {
     uint64_t buf;            // the whole picture, 32-bit pixels (0x00RRGGBB)

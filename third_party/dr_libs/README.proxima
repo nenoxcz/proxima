@@ -1,0 +1,5 @@
+Unmodified dr_mp3.h, dr_wav.h and LICENSE from David Reid's dr_libs.
+https://github.com/mackron/dr_libs/tree/113db5ac2a9c63eaef3da104b42356fba636ff66
+
+The desktop streams MP3 and PCM WAV through user/desk/music_decode.c.
+See LICENSE for the public domain and MIT-0 alternatives.

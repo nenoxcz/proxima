@@ -1,4 +1,4 @@
-// text.c - text in Inter and JetBrains Mono (SIL Open Font License 1.1),
+// text.c - Inter, Noto Sans KR and JetBrains Mono (SIL Open Font License 1.1),
 // drawn with stb_truetype (public domain / MIT, Sean Barrett). Each glyph is
 // drawn once per size and quarter-pixel position and kept.
 #include <math.h>
@@ -12,13 +12,14 @@
 #include "stb_truetype.h"
 
 extern const unsigned char font_reg[], font_med[], font_semi[], font_bold[], font_disp[], font_mono[], font_clock[];
-static stbtt_fontinfo fi[F_COUNT];
+enum { KR_REG=F_COUNT, KR_MED, KR_SEMI, KR_BOLD, FACE_COUNT };
+static stbtt_fontinfo fi[FACE_COUNT];
+extern const unsigned char font_kr[],font_kr_medium[],font_kr_semi[],font_kr_bold[];
 static float asc[F_COUNT], desc_[F_COUNT];   // in em
 
 typedef struct {
     uint64_t key;
     int w, h, ox, oy;
-    float adv;
     uint8_t* bm;
 } glyph_t;
 #define GCACHE 8192
@@ -26,6 +27,8 @@ static glyph_t* gc;
 static uint8_t gamma_lut[256];
 
 void text_init(void) {
+    const unsigned char* k[]={font_kr,font_kr_medium,font_kr_semi,font_kr_bold};
+    for (int i=0;i<4;i++) stbtt_InitFont(&fi[KR_REG+i],k[i],stbtt_GetFontOffsetForIndex(k[i],0));
     const unsigned char* d[F_COUNT] = { font_reg, font_med, font_semi, font_bold, font_disp, font_mono, font_clock };
     for (int i = 0; i < F_COUNT; i++) {
         stbtt_InitFont(&fi[i], d[i], stbtt_GetFontOffsetForIndex(d[i], 0));
@@ -49,7 +52,30 @@ static uint32_t utf8(const char** s) {
     return c;
 }
 
-static glyph_t* glyph(int f, float size, uint32_t cp, int sub) {
+// Measure advances separately from the bitmap cache. Search, wrapping and
+// text selection therefore don't rasterize the invisible parts of a string.
+typedef struct { uint32_t cp; int requested,face,index,advance; } metric_t;
+static metric_t metrics[4096];
+static int krof(int f) {
+    if(f==F_DISP) return KR_SEMI;
+    if(f>=F_REG && f<=F_BOLD)return KR_REG+f;
+    return KR_REG;
+}
+static metric_t resolve(int f,uint32_t cp) {
+    int requested=(P.ui_face && f<=F_DISP)?krof(f):f;
+    metric_t* m=&metrics[((cp*2654435761u)^(unsigned)requested*997u)&4095];
+    if(m->cp==cp && m->requested==requested && m->advance) return *m;
+    int face=requested, gi=stbtt_FindGlyphIndex(&fi[face],(int)cp);
+    if(!gi && face!=f) { face=f; gi=stbtt_FindGlyphIndex(&fi[face],(int)cp); }
+    if(!gi) { face=krof(f); gi=stbtt_FindGlyphIndex(&fi[face],(int)cp); }
+    if(!gi && face!=KR_REG) { face=KR_REG; gi=stbtt_FindGlyphIndex(&fi[face],(int)cp); }
+    int advance,lsb;
+    stbtt_GetGlyphHMetrics(&fi[face],gi,&advance,&lsb);
+    *m=(metric_t){cp,requested,face,gi,advance};
+    return *m;
+}
+
+static glyph_t* glyph(int f, float size, uint32_t cp, int sub,int gi) {
     int sz = (int)(size * 4 + 0.5f);
     uint64_t key = ((uint64_t)f << 56) | ((uint64_t)sz << 40) | ((uint64_t)sub << 32) | cp;
     uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 51) & (GCACHE - 1);
@@ -58,19 +84,16 @@ static glyph_t* glyph(int f, float size, uint32_t cp, int sub) {
         if (g->key == key + 1) return g;
         if (!g->key || probe == 7) {
             if (g->key) free(g->bm);
-            float sc = stbtt_ScaleForMappingEmToPixels(&fi[f], size);
-            int gi = stbtt_FindGlyphIndex(&fi[f], (int)cp);
-            if (!gi && cp > 127) gi = stbtt_FindGlyphIndex(&fi[F_MONO], (int)cp) ? 0 : 0;
-            int adv, lsb;
-            stbtt_GetGlyphHMetrics(&fi[f], gi, &adv, &lsb);
-            g->adv = adv * sc;
+            const stbtt_fontinfo* face=&fi[f];
+            float sc = stbtt_ScaleForMappingEmToPixels(face, size);
             int x0, y0, x1, y1;
-            stbtt_GetGlyphBitmapBoxSubpixel(&fi[f], gi, sc, sc, sub / 4.0f, 0, &x0, &y0, &x1, &y1);
+            stbtt_GetGlyphBitmapBoxSubpixel(face, gi, sc, sc, sub / 4.0f, 0, &x0, &y0, &x1, &y1);
             g->w = x1 - x0; g->h = y1 - y0; g->ox = x0; g->oy = y0;
             g->bm = NULL;
             if (g->w > 0 && g->h > 0) {
                 g->bm = malloc((size_t)g->w * g->h);
-                stbtt_MakeGlyphBitmapSubpixel(&fi[f], g->bm, g->w, g->h, g->w, sc, sc, sub / 4.0f, 0, gi);
+                if(!g->bm) {g->key=0;return NULL;}
+                stbtt_MakeGlyphBitmapSubpixel(face, g->bm, g->w, g->h, g->w, sc, sc, sub / 4.0f, 0, gi);
                 for (int i = 0; i < g->w * g->h; i++) g->bm[i] = gamma_lut[g->bm[i]];
             }
             g->key = key + 1;
@@ -100,26 +123,36 @@ static void draw_glyph(glyph_t* g, int x, int y, col_t c) {
 
 // One pass for drawing and measuring. tnum: digits as wide as "0"
 static float run(int f, float size, float x, float y, col_t c, const char* s, float ls, int draw, int tnum) {
-    if (!s) return 0;
-    float sc = stbtt_ScaleForMappingEmToPixels(&fi[f], size);
-    float base = y + asc[f] * size;
-    float pen = x;
-    int prev = 0;
-    float zero = tnum ? glyph(f, size, '0', 0)->adv : 0;
+    if (!s || !*s) return 0;
+    if(P.high_contrast && f>=F_REG && f<F_BOLD) f++;
+    // Share a baseline between scripts. Use exactly the same rounded size for
+    // a cached bitmap and its advance, including fractional sizes in the Dock.
+    size=floorf(size*4+.5f)*.25f;
+    float base=y+asc[f]*size,pen=0,zero=0;
+    int prev=0,last=-1,prevtab=0;
+    if(tnum) {
+        metric_t z=resolve(f,'0');
+        zero=z.advance*stbtt_ScaleForMappingEmToPixels(&fi[z.face],size);
+    }
     while (*s) {
         uint32_t cp = utf8(&s);
-        int gi = stbtt_FindGlyphIndex(&fi[f], (int)cp);
-        if (prev && gi) pen += stbtt_GetGlyphKernAdvance(&fi[f], prev, gi) * sc;
-        int sub = (int)((pen - floorf(pen)) * 4) & 3;
-        glyph_t* g = glyph(f, size, cp, sub);
-        if (!g) break;
-        float adv = g->adv, off = 0;
-        if (tnum && cp >= '0' && cp <= '9') { off = (zero - adv) / 2; adv = zero; }
-        if (draw) draw_glyph(g, (int)floorf(pen + off) + g->ox, (int)floorf(base + 0.5f) + g->oy, c);
-        pen += adv + ls;
-        prev = gi;
+        metric_t m=resolve(f,cp);
+        int tab=tnum && cp>='0' && cp<='9';
+        stbtt_fontinfo* face=&fi[m.face];
+        float sc=stbtt_ScaleForMappingEmToPixels(face,size);
+        if(prev && last==m.face && m.index && !tab && !prevtab)
+            pen+=stbtt_GetGlyphKernAdvance(face,prev,m.index)*sc;
+        float adv=m.advance*sc,off=tab?(zero-adv)*.5f:0;
+        if(draw) {
+            float px=floorf((x+pen+off)*4+.5f)*.25f;
+            int ix=(int)floorf(px);
+            glyph_t* g=glyph(m.face,size,cp,(int)((px-ix)*4),m.index);
+            if(g)draw_glyph(g,ix+g->ox,(int)floorf(base+.5f)+g->oy,c);
+        }
+        pen+=(tab?zero:adv)+ls;
+        prev=m.index;last=m.face;prevtab=tab;
     }
-    return pen - x - (pen > x ? ls : 0);
+    return pen-ls;
 }
 
 float text(int f, float size, float x, float y, col_t c, const char* s) { return run(f, size, x, y, c, s, 0, 1, 0); }
@@ -135,13 +168,18 @@ float font_line(int f, float size) { return (asc[f] + desc_[f]) * size; }
 // The longest start of s that fits, with "…" when cut
 int text_fit(int f, float size, const char* s, float maxw, char* out, int cap) {
     int n = (int)strlen(s);
-    if (n >= cap) n = cap - 1;
+    if (cap<4) { if (cap>0) *out=0; return 0; }
+    if (n >= cap) {
+        n = cap - 1;
+        while (n && ((unsigned char)s[n]&0xc0)==0x80) n--;
+    }
     memcpy(out, s, (size_t)n);
     out[n] = 0;
     if (text_w(f, size, out) <= maxw) return n;
     while (n > 0) {
         n--;
         while (n > 0 && ((unsigned char)out[n] & 0xC0) == 0x80) n--;
+        if (n>cap-4) continue;
         memcpy(out + n, "\xE2\x80\xA6", 4);
         if (text_w(f, size, out) <= maxw) return n;
     }
@@ -221,6 +259,7 @@ float font_asc(int f) { return asc[f]; }
 
 // the lock screen clock's face: F_CLOCK draws in this font from now on
 void text_clock_face(const unsigned char* d) {
+    memset(metrics,0,sizeof metrics);
     stbtt_InitFont(&fi[F_CLOCK], d, stbtt_GetFontOffsetForIndex(d, 0));
     int a, ds, g;
     stbtt_GetFontVMetrics(&fi[F_CLOCK], &a, &ds, &g);

@@ -3,6 +3,7 @@
 #include "serial.h"
 #include "mouse.h"
 #include "keyboard.h"
+#include "pxdesk.h"
 #include "terminal.h"
 #include "handle.h"
 
@@ -29,18 +30,61 @@ static const char kbd_map_shift[128] = {
 static int kbd_shift = 0;
 static int kbd_caps = 0;
 static int kbd_extended = 0;
+static int kbd_ctrl;
+
+static uint8_t shortcut(unsigned sc) {
+    switch (kbd_map[sc]) {
+    case 'a':return PXK_CTRL_A; case 'c':return PXK_CTRL_C;
+    case 'v':return PXK_CTRL_V; case 'x':return PXK_CTRL_X;
+    case 'n':return PXK_CTRL_N; case 's':return PXK_CTRL_S;
+    case 'f':return PXK_CTRL_F; case 'k':return PXK_CTRL_K;
+    case 'z':return kbd_shift?PXK_CTRL_Y:PXK_CTRL_Z; case 'y':return PXK_CTRL_Y;
+    case 'm':return PXK_CTRL_M; case 'w':return PXK_CTRL_W;
+    case 'l':return PXK_CTRL_L; case ' ':return PXK_CTRL_SPACE;
+    case '\n':return PXK_CTRL_ENTER;
+    case '\t':return kbd_shift?PXK_CTRL_SHIFT_TAB:PXK_CTRL_TAB;
+    default:return 0;
+    }
+}
 
 void keyboard_handler_byte(uint8_t sc) {
     if (sc == 0xE0) { kbd_extended = 1; return; }
-    if (kbd_extended) { kbd_extended = 0; return; } // arrows etc. not handled yet
-
-    if (sc == 0x2A || sc == 0x36) { kbd_shift = 1; return; }  // shift down
-    if (sc == 0xAA || sc == 0xB6) { kbd_shift = 0; return; }  // shift up
+    int extended=kbd_extended;
+    kbd_extended=0;
+    if ((sc&0x7f)==0x1d) {
+        int side=extended?2:1;
+        if (sc&0x80) kbd_ctrl&=~side; else kbd_ctrl|=side;
+        return;
+    }
+    if (extended) {
+        uint8_t code;
+        switch(sc) {
+        case 0x4b: code=kbd_shift?PXK_SHIFT_LEFT:PXK_LEFT; break;
+        case 0x4d: code=kbd_shift?PXK_SHIFT_RIGHT:PXK_RIGHT; break;
+        case 0x48: code=kbd_shift?PXK_SHIFT_UP:PXK_UP; break;
+        case 0x50: code=kbd_shift?PXK_SHIFT_DOWN:PXK_DOWN; break;
+        case 0x47: code=PXK_HOME; break;
+        case 0x4f: code=PXK_END; break;
+        case 0x53: code=PXK_DELETE; break;
+        case 0x49: code=PXK_PAGE_UP; break;
+        case 0x51: code=PXK_PAGE_DOWN; break;
+        case 0x1c: code=kbd_ctrl?PXK_CTRL_ENTER:'\n'; break;
+        case 0x35: code='/'; break;
+        default: return;
+        }
+        handle_desktop_key(code);
+        return;
+    }
+    if (sc == 0x2A || sc == 0x36) { kbd_shift |= sc==0x2a ? 1 : 2; return; }
+    if (sc == 0xAA || sc == 0xB6) { kbd_shift &= ~(sc==0xaa ? 1 : 2); return; }
     if (sc == 0x3A) { kbd_caps = !kbd_caps; return; }         // caps lock
     if (sc & 0x80) return;                                     // key release
 
+    if (sc==0x58) { handle_attention_desk(); return; }
+    if (sc==1) { handle_desktop_key(27); return; }
+    if (kbd_ctrl && handle_desktop_key(shortcut(sc))) return;
     char c = kbd_shift ? kbd_map_shift[sc] : kbd_map[sc];
-    if (!c || c == 27) { if (sc == 0x58) handle_attention_desk(); return; }   // F12: keys back to the console (stage 49; 68: and the screen)
+    if (!c) return;
     if (kbd_caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
     handle_key_route(c);        // to the terminal, or to a program that has the keys (stage 49)
 }
