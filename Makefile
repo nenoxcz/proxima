@@ -327,6 +327,12 @@ WIN_SRC := win/build.sh win/pxw.h abi/pxwin.h win/ntdll.c win/kernel32.c win/msv
 # (MSVCP140.DLL needs clang 20 and the mingw-w64 C headers; without them the image has no C++ library)
 HAVE_MSSTL := $(shell command -v clang++-20 >/dev/null 2>&1 && test -f /usr/x86_64-w64-mingw32/include/wchar.h && echo 1)
 WIN_DLLS := $(BUILD)/win/NTDLL.DLL $(if $(HAVE_MSSTL),$(BUILD)/win/MSVCP140.DLL)
+# Stage 74: Vulkan for Windows programs: the same SwiftShader built as a Windows library
+# (third_party/swiftshader-proxima/build-win.sh, mingw-w64), when that has been run
+VK_WIN_DLL ?= build/swiftshader-win/libvk_swiftshader.dll
+WIN_DLLS += $(if $(wildcard $(VK_WIN_DLL)),$(BUILD)/win/VULKAN-1.DLL)
+$(BUILD)/win/VULKAN-1.DLL: $(VK_WIN_DLL) $(BUILD)/win/NTDLL.DLL
+	cp $(VK_WIN_DLL) $@
 $(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c win/gdi32.c win/user32.c win/msimg32.c win/pxgui.h win/font8.h abi/pxwnd.h
 	sh win/build.sh $(BUILD)/win
 # Stage 67: MSVCP140.DLL from Microsoft's STL (third_party/msstl, Apache-2.0 WITH

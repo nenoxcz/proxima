@@ -2980,9 +2980,32 @@ Microsoft의 STL 소스로 직접 빌드해 넣었다. llama.cpp의 윈도우 �
 - 아직: 창 크기를 테두리 끌기로 바꾸기 (최대화는 됨), 자식 컨트롤 그리기와 대화 상자 자원, 커서 모양, 휠, 날 입력
   (`WM_INPUT`), 전체 화면, 한글 입력기.
 
+## 74단계: 윈도우 프로그램의 Vulkan (Vulkan Hop)
+
+리눅스 쪽 프로그램이 쓰던 SwiftShader (CPU로 도는 Vulkan 1.3)를 윈도우 라이브러리로도 빌드해서, 윈도우 프로그램이
+`vulkan-1.dll`을 불러 Vulkan을 쓴다. 같은 소스, 같은 패치, 셰이더 JIT도 같다.
+
+- `third_party/swiftshader-proxima/build-win.sh`: mingw-w64 (GCC 13, posix 스레드)로 `vk_swiftshader.dll`을 빌드한다.
+  C++ 런타임은 DLL 안에 들어가서 윈도우 자체 라이브러리만 부른다. 소스가 MSVC를 가정한 곳 몇 군데 (`<Windows.h>` 대소문자,
+  MSVC 경고 스위치, `__nop`·`__cpuid`, `__chkstk` 대신 GCC의 `___chkstk_ms`)는 스크립트가 한 번씩 고친다 (리눅스 빌드에는
+  영향 없음). 내보내는 함수는 SwiftShader의 `.def` 그대로 (Vulkan 함수와 ICD 함수 239개), 프로그램이 링크할
+  `libvulkan-1.a`도 만든다. 주소는 다른 시스템 라이브러리 뒤 `0xC2000000`.
+- **kernel32**: SwiftShader의 작업 분배기 (marl)가 쓰는 파이버를 새로 썼다: `ConvertThreadToFiber(Ex)`, `CreateFiber(Ex)`,
+  `SwitchToFiber` (Windows x64가 호출 사이에 지키는 레지스터 rbx·rbp·rdi·rsi·r12~r15·xmm6~xmm15와 MXCSR·x87 제어어를
+  파이버 스택에 두고 바꿔 탐, TEB의 파이버 포인터와 스택 경계도 따라감), `DeleteFiber`, `ConvertFiberToThread`,
+  `GetFiberData`·`GetCurrentFiber`. 그리고 marl과 mingw C++ 런타임이 찾는 나머지: `CreateRemoteThreadEx` (이 프로세스에만),
+  스레드 이름, `GetLogicalProcessorInformation`, `CommandLineToArgvW`, `ExpandEnvironmentStringsW`, `RemoveDirectoryW`,
+  `ReplaceFileW`, `VerifyVersionInfoW` (Windows 10으로 답함), `FlushInstructionCache` 등. msvcrt에 `wcsxfrm`, `_heapwalk`.
+- 이미지: `VULKAN-1.DLL`이 `/EFI/WIN`에 다른 시스템 라이브러리와 같이 들어간다 (빌드되어 있을 때). 사용자 커밋 9ae0290 뒤로
+  64 MB 디스크에 남은 자리가 0.5 MB라서 기본 디스크를 128 MB로 늘렸다 (`PX_DISK_MB`로 바꿀 수 있음).
+- 시험: `win/tests/ftest.c` (파이버가 번갈아 돌고 레지스터가 살아남는지, 9개), `win/tests/vkwin.c` (장치 만들기, 이미지 지우고
+  읽기, 데스크톱 창에 `VK_KHR_win32_surface` 스왑체인으로 그리기: 464×281 창에 초당 약 120프레임),
+  `user/vulkan/vkdemo.cpp`를 윈도우용으로 빌드한 것 (연산 셰이더 1M개, 3D 디스패치, 삼각형: 리눅스판과 같은 해시). 1·4코어 통과.
+- 커널은 73단계와 같다 (바이트까지).
+
 ## 다음 단계
 
-1. 윈도우 층 (73단계 다음): Vulkan (윈도우용 SwiftShader), DirectX 11 (DXVK), 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+1. 윈도우 층 (74단계 다음): DirectX 11 (DXVK), 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
    우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,

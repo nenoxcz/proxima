@@ -2619,7 +2619,7 @@ EXPORT BOOL ReadConsoleInputW(HANDLE h, void* b, DWORD n, DWORD* got) { (void)h;
 EXPORT BOOL SetPriorityClass(HANDLE h, DWORD c) { (void)h; (void)c; return TRUE; }
 EXPORT DWORD GetPriorityClass(HANDLE h) { (void)h; return 0x20; }       // NORMAL_PRIORITY_CLASS
 EXPORT BOOL SetThreadInformation(HANDLE h, int c, void* i, DWORD n) { (void)h; (void)c; (void)i; (void)n; return TRUE; }
-EXPORT BOOL IsThreadAFiber(void) { return FALSE; }
+// (IsThreadAFiber: with the fibers, stage 74)
 EXPORT int GetLocaleInfoEx(LPCWSTR loc, DWORD type, LPWSTR out, int n) { (void)loc; (void)type; (void)out; (void)n; SetLastError(ERROR_INVALID_PARAMETER); return 0; }
 // psapi: the modules are ntdll's list
 EXPORT BOOL K32EnumProcessModules(HANDLE p, HMODULE* out, DWORD n, DWORD* need) {
@@ -2653,3 +2653,274 @@ EXPORT void CloseThreadpoolWait(void* w) { (void)w; }
 EXPORT void FlushProcessWriteBuffers(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 EXPORT DWORD GetCurrentProcessorNumber(void) { int64_t c = q0(PX_GETCPU); return c < 0 ? 0 : (DWORD)c; }
 EXPORT LPSTR GetEnvironmentStrings(void) { return GetEnvironmentStringsA(); }
+
+// --- Stage 74: fibers (marl, which SwiftShader schedules its work with, runs on them) ---------
+// A fiber is a stack and the registers the Windows x64 calling convention keeps across calls
+// (rbx, rbp, rdi, rsi, r12-r15, xmm6-xmm15, MXCSR, the x87 control word). SwitchToFiber saves
+// them on the running fiber's stack and takes up the other's; the TEB's fiber pointer and its
+// stack bounds follow (the unwinder reads them).
+typedef void (__stdcall *fiber_fn_t)(void*);
+typedef struct {
+    void* param;                 // GetFiberData reads this first field
+    uint64_t rsp;                // where its registers are while it doesn't run
+    uint64_t stack_base, stack_limit;
+    void* alloc;                 // its stack (NULL: a thread turned into a fiber)
+    fiber_fn_t start;
+    DWORD flags;
+} fiber_t;
+#define TEB_FIBER 0x20
+
+__asm__(
+    ".globl px_fiber_switch\n"
+    "px_fiber_switch:\n"                       // rcx: where to save this rsp, rdx: the new rsp
+    "  pushq %rbp\n  pushq %rbx\n  pushq %rdi\n  pushq %rsi\n"
+    "  pushq %r12\n  pushq %r13\n  pushq %r14\n  pushq %r15\n"
+    "  subq $168, %rsp\n"
+    "  movdqu %xmm6, 0(%rsp)\n  movdqu %xmm7, 16(%rsp)\n  movdqu %xmm8, 32(%rsp)\n  movdqu %xmm9, 48(%rsp)\n"
+    "  movdqu %xmm10, 64(%rsp)\n  movdqu %xmm11, 80(%rsp)\n  movdqu %xmm12, 96(%rsp)\n  movdqu %xmm13, 112(%rsp)\n"
+    "  movdqu %xmm14, 128(%rsp)\n  movdqu %xmm15, 144(%rsp)\n"
+    "  stmxcsr 160(%rsp)\n  fnstcw 164(%rsp)\n"
+    "  movq %rsp, (%rcx)\n"
+    "  movq %rdx, %rsp\n"
+    "  ldmxcsr 160(%rsp)\n  fldcw 164(%rsp)\n"
+    "  movdqu 0(%rsp), %xmm6\n  movdqu 16(%rsp), %xmm7\n  movdqu 32(%rsp), %xmm8\n  movdqu 48(%rsp), %xmm9\n"
+    "  movdqu 64(%rsp), %xmm10\n  movdqu 80(%rsp), %xmm11\n  movdqu 96(%rsp), %xmm12\n  movdqu 112(%rsp), %xmm13\n"
+    "  movdqu 128(%rsp), %xmm14\n  movdqu 144(%rsp), %xmm15\n"
+    "  addq $168, %rsp\n"
+    "  popq %r15\n  popq %r14\n  popq %r13\n  popq %r12\n"
+    "  popq %rsi\n  popq %rdi\n  popq %rbx\n  popq %rbp\n"
+    "  ret\n");
+void px_fiber_switch(uint64_t* save, uint64_t rsp);
+
+static fiber_t* fiber_now(void) { return *(fiber_t**)(pxw_teb() + TEB_FIBER); }
+
+// A new fiber's first instruction: its routine, then the thread ends (as on Windows)
+static __attribute__((noreturn)) void fiber_entry(void) {
+    fiber_t* f = fiber_now();
+    f->start(f->param);
+    ExitThread(0);
+}
+
+EXPORT LPVOID ConvertThreadToFiberEx(LPVOID param, DWORD flags) {
+    if (fiber_now()) { SetLastError(1280); return NULL; }   // ERROR_ALREADY_FIBER
+    fiber_t* f = (fiber_t*)PxHeapAlloc(sizeof(fiber_t), 1);
+    if (!f) { SetLastError(8); return NULL; }
+    f->param = param;
+    f->flags = flags;
+    f->stack_base = *(uint64_t*)(pxw_teb() + TEB_STACK_BASE);
+    f->stack_limit = *(uint64_t*)(pxw_teb() + TEB_STACK_LIMIT);
+    *(fiber_t**)(pxw_teb() + TEB_FIBER) = f;
+    return f;
+}
+EXPORT LPVOID ConvertThreadToFiber(LPVOID param) { return ConvertThreadToFiberEx(param, 0); }
+EXPORT BOOL ConvertFiberToThread(void) {
+    fiber_t* f = fiber_now();
+    if (!f) { SetLastError(1287); return FALSE; }            // ERROR_ALREADY_THREAD
+    *(fiber_t**)(pxw_teb() + TEB_FIBER) = NULL;
+    if (!f->alloc) PxHeapFree(f);
+    return TRUE;
+}
+EXPORT BOOL IsThreadAFiber(void) { return fiber_now() != NULL; }
+
+EXPORT LPVOID CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, fiber_fn_t start, LPVOID param) {
+    SIZE_T size = reserve > commit ? reserve : commit;
+    if (size < 64 * 1024) size = 1024 * 1024;
+    size = (size + 0xFFFF) & ~(SIZE_T)0xFFFF;
+    fiber_t* f = (fiber_t*)PxHeapAlloc(sizeof(fiber_t), 1);
+    uint8_t* stack = (uint8_t*)VirtualAlloc(NULL, size, 0x3000, 4);   // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+    if (!f || !stack) { if (f) PxHeapFree(f); SetLastError(8); return NULL; }
+    f->param = param;
+    f->start = start;
+    f->flags = flags;
+    f->alloc = stack;
+    f->stack_limit = (uint64_t)stack;
+    f->stack_base = (uint64_t)stack + size;
+    // the first switch pops zeros into the kept registers and returns into fiber_entry,
+    // with the stack as right after a call (rsp = 8 mod 16, room above for its home area)
+    uint64_t top = (f->stack_base - 64) & ~15ULL;
+    uint64_t* p = (uint64_t*)(top - 16);
+    p[0] = (uint64_t)fiber_entry;              // the return address
+    p[1] = 0;
+    uint8_t* regs = (uint8_t*)p - 64 - 168;
+    pxw_memset(regs, 0, 64 + 168);
+    *(uint32_t*)(regs + 160) = 0x1F80;         // MXCSR as a new thread has it
+    *(uint16_t*)(regs + 164) = 0x027F;         // the x87 control word
+    f->rsp = (uint64_t)regs;
+    return f;
+}
+EXPORT LPVOID CreateFiber(SIZE_T size, fiber_fn_t start, LPVOID param) { return CreateFiberEx(size, 0, 0, start, param); }
+
+EXPORT void SwitchToFiber(LPVOID to) {
+    fiber_t* from = fiber_now();
+    fiber_t* f = (fiber_t*)to;
+    if (!from || !f || from == f) return;
+    uint8_t* teb = pxw_teb();
+    *(fiber_t**)(teb + TEB_FIBER) = f;
+    *(uint64_t*)(teb + TEB_STACK_BASE) = f->stack_base;
+    *(uint64_t*)(teb + TEB_STACK_LIMIT) = f->stack_limit;
+    px_fiber_switch(&from->rsp, f->rsp);
+}
+
+EXPORT void DeleteFiber(LPVOID fb) {
+    fiber_t* f = (fiber_t*)fb;
+    if (!f) return;
+    if (f == fiber_now()) ExitThread(0);       // as on Windows: deleting the running fiber ends the thread
+    if (f->alloc) VirtualFree(f->alloc, 0, 0x8000);    // MEM_RELEASE
+    PxHeapFree(f);
+}
+
+// --- Stage 74: what marl (SwiftShader's scheduler) asks for besides fibers -----------------------
+// Its worker threads: CreateRemoteThreadEx on this process, with an attribute list (the core
+// group); Proxima's scheduler places threads itself, so the list is read and set aside.
+EXPORT HANDLE CreateRemoteThreadEx(HANDLE proc, void* sa, SIZE_T stack, thread_fn_t fn, LPVOID param,
+                                   DWORD flags, void* attrs, DWORD* tid) {
+    (void)attrs;
+    if (proc && proc != (HANDLE)(intptr_t)-1 && proc != GetCurrentProcess()) { SetLastError(5); return NULL; }   // another process: no
+    return CreateThread(sa, stack, fn, param, flags, tid);
+}
+EXPORT HANDLE CreateRemoteThread(HANDLE proc, void* sa, SIZE_T stack, thread_fn_t fn, LPVOID param, DWORD flags, DWORD* tid) {
+    return CreateRemoteThreadEx(proc, sa, stack, fn, param, flags, NULL, tid);
+}
+// thread names: kept nowhere yet
+EXPORT LONG SetThreadDescription(HANDLE t, const WCHAR* name) { (void)t; (void)name; return 0; }
+EXPORT LONG GetThreadDescription(HANDLE t, WCHAR** name) {
+    (void)t;
+    if (!name) return (LONG)0x80070057;
+    WCHAR* s = (WCHAR*)PxHeapAlloc(2, 1);
+    *name = s;
+    return s ? 0 : (LONG)0x8007000E;
+}
+// one core package, every core its own logical processor (RelationProcessorCore entries, 48 bytes each)
+EXPORT BOOL GetLogicalProcessorInformation(void* buf, DWORD* len) {
+    int n = (int)q0(PX_NCPU);
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    DWORD need = (DWORD)n * 32;
+    if (!len) { SetLastError(87); return FALSE; }
+    if (!buf || *len < need) { *len = need; SetLastError(122); return FALSE; }   // ERROR_INSUFFICIENT_BUFFER
+    uint8_t* p = (uint8_t*)buf;
+    pxw_memset(p, 0, need);
+    for (int i = 0; i < n; i++) {
+        *(uint64_t*)(p + i * 32) = 1ULL << i;      // ProcessorMask
+        *(uint32_t*)(p + i * 32 + 8) = 0;          // RelationProcessorCore
+    }
+    *len = need;
+    return TRUE;
+}
+
+// --- Stage 74: the rest of what SwiftShader's vulkan-1.dll imports (most of it comes with
+// mingw's static C++ runtime and runs only on paths it never takes on Proxima) -------------
+EXPORT BOOL RemoveDirectoryW(LPCWSTR name) {
+    char a[260];
+    if (!utf8_from_w(name, a, sizeof a)) return fail(ERROR_INVALID_PARAMETER);
+    return RemoveDirectoryA(a);
+}
+EXPORT BOOL ReplaceFileW(LPCWSTR to, LPCWSTR from, LPCWSTR backup, DWORD flags, void* x, void* y) {
+    (void)backup; (void)flags; (void)x; (void)y;
+    return MoveFileExW(from, to, 1);           // MOVEFILE_REPLACE_EXISTING
+}
+EXPORT DWORD SearchPathW(LPCWSTR path, LPCWSTR name, LPCWSTR ext, DWORD n, LPWSTR buf, LPWSTR* part) {
+    (void)path; (void)name; (void)ext; (void)n; (void)buf; (void)part;
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    return 0;
+}
+// %NAME% replaced from the environment; what isn't set stays as written
+EXPORT DWORD ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD n) {
+    DWORD o = 0;
+    WCHAR val[512];
+    for (const WCHAR* s = src; s && *s; ) {
+        const WCHAR* e = NULL;
+        if (*s == '%') for (const WCHAR* t = s + 1; *t; t++) if (*t == '%') { e = t; break; }
+        if (e && e > s + 1 && e - s - 1 < 128) {
+            WCHAR name[128];
+            int k = 0;
+            for (const WCHAR* t = s + 1; t < e; t++) name[k++] = *t;
+            name[k] = 0;
+            DWORD m = GetEnvironmentVariableW(name, val, 512);
+            if (m && m < 512) {
+                for (DWORD i = 0; i < m; i++) { if (o < n && dst) dst[o] = val[i]; o++; }
+                s = e + 1;
+                continue;
+            }
+        }
+        if (o < n && dst) dst[o] = *s;
+        o++; s++;
+    }
+    if (o < n && dst) dst[o] = 0;
+    return o + 1;
+}
+// instruction and data caches are one on x86
+EXPORT BOOL FlushInstructionCache(HANDLE p, const void* a, SIZE_T n) { (void)p; (void)a; (void)n; return TRUE; }
+EXPORT BOOL GetProcessTimes(HANDLE p, FILETIME* c, FILETIME* e, FILETIME* k, FILETIME* u) {
+    (void)p;
+    if (c) GetSystemTimeAsFileTime(c);
+    if (e) pxw_memset(e, 0, sizeof *e);
+    if (k) pxw_memset(k, 0, sizeof *k);
+    if (u) pxw_memset(u, 0, sizeof *u);
+    return TRUE;
+}
+EXPORT BOOL GetThreadTimes(HANDLE t, FILETIME* c, FILETIME* e, FILETIME* k, FILETIME* u) { (void)t; return GetProcessTimes(NULL, c, e, k, u); }
+EXPORT BOOL GetSystemTimeAdjustment(DWORD* adj, DWORD* inc, BOOL* off) {
+    if (adj) *adj = 156250;
+    if (inc) *inc = 156250;
+    if (off) *off = TRUE;
+    return TRUE;
+}
+EXPORT BOOL SetSystemTime(const SYSTEMTIME* st) { (void)st; SetLastError(5); return FALSE; }   // only the system sets the clock
+// Windows 10, as far as version checks go
+EXPORT uint64_t VerSetConditionMask(uint64_t mask, DWORD type, BYTE cond) {
+    for (int i = 0; i < 8; i++) if (type & (1u << i)) mask |= (uint64_t)(cond & 7) << (i * 3);
+    return mask;
+}
+EXPORT BOOL VerifyVersionInfoW(void* info, DWORD type, uint64_t mask) {
+    (void)type; (void)mask;
+    // OSVERSIONINFOEXW: size, major, minor, build; anything up to 10.0 passes
+    DWORD major = info ? ((DWORD*)info)[1] : 0;
+    if (major > 10) { SetLastError(1150); return FALSE; }   // ERROR_OLD_WIN_VERSION
+    return TRUE;
+}
+// shell32 / ole32 pieces
+EXPORT void CoTaskMemFree(void* p) { if (p) PxHeapFree(p); }
+EXPORT void* CoTaskMemAlloc(SIZE_T n) { return PxHeapAlloc(n, 0); }
+EXPORT LONG SHGetKnownFolderPath(const void* id, DWORD flags, HANDLE tok, WCHAR** path) {
+    (void)id; (void)flags; (void)tok;
+    if (path) *path = NULL;
+    return (LONG)0x80070002;                   // not there
+}
+// The usual split: spaces and tabs between arguments, quotes group, 2n backslashes
+// before a quote are n, 2n+1 are n and a quote
+EXPORT WCHAR** CommandLineToArgvW(LPCWSTR cmd, int* argc) {
+    if (!argc) { SetLastError(87); return NULL; }
+    size_t len = 0;
+    if (cmd) while (cmd[len]) len++;
+    WCHAR** argv = (WCHAR**)PxHeapAlloc((len / 2 + 2) * sizeof(WCHAR*) + (len + 2) * sizeof(WCHAR), 0);
+    if (!argv) { SetLastError(8); return NULL; }
+    WCHAR* out = (WCHAR*)(argv + len / 2 + 2);
+    int n = 0;
+    const WCHAR* s = cmd ? cmd : L"";
+    while (*s == ' ' || *s == '\t') s++;
+    while (*s) {
+        argv[n++] = out;
+        int quoted = 0;
+        while (*s && (quoted || (*s != ' ' && *s != '\t'))) {
+            int bs = 0;
+            while (*s == '\\') { bs++; s++; }
+            if (*s == '"') {
+                for (int i = 0; i < bs / 2; i++) *out++ = '\\';
+                if (bs & 1) *out++ = '"';
+                else if (quoted && s[1] == '"') { *out++ = '"'; s++; }
+                else quoted = !quoted;
+                s++;
+            } else {
+                for (int i = 0; i < bs; i++) *out++ = '\\';
+            }
+            if (*s && *s != '"' && *s != '\\' && (quoted || (*s != ' ' && *s != '\t'))) *out++ = *s++;
+        }
+        *out++ = 0;
+        while (*s == ' ' || *s == '\t') s++;
+    }
+    argv[n] = NULL;
+    *argc = n;
+    return argv;
+}
+

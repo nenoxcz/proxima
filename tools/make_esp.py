@@ -173,9 +173,10 @@ def limine_pinned(kernel_data):
         return conf, cfg, f.read()
 
 def main():
-    # 64MB disk = 131072 sectors. PX_DISK_MB makes a bigger test disk (stage 67:
-    # room for big Windows programs); the default image is unchanged
-    disk_mb = int(os.environ.get("PX_DISK_MB", "64"))
+    # PX_DISK_MB sets the disk's size (stage 67: room for big Windows programs).
+    # Stage 74: 128 MB by default (64 MB = 131072 sectors was the size before): the
+    # desktop's apps and music left 64 MB all but full, and vulkan-1.dll is 6 MB
+    disk_mb = int(os.environ.get("PX_DISK_MB", "128"))
     print("[make_esp] Creating %dMB GPT disk image with FAT32 ESP (proxima.img)..." % disk_mb)
     sector_size = 512
     total_sectors = disk_mb * 2048
@@ -451,7 +452,7 @@ def main():
     # Stage 68: the desktop (user/desk) sits at the end of the disk, just
     # before the Windows libraries, so every other file (and every file a
     # program makes) is where stage 67 had it
-    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll", "gdi32.dll", "user32.dll", "msimg32.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
+    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll", "gdi32.dll", "user32.dll", "msimg32.dll", "vulkan-1.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
     win_need = 1 + sum((len(sign(f, open(os.path.join("build", "win", f.upper()), "rb").read())) + 511) // 512 for f in win_files) if win_files else 0
     desk_entry = None
     if os.path.exists("desktop.elf"):

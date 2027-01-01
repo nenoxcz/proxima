@@ -96,3 +96,10 @@ make                                       # then builds vkdemo.elf and puts it 
   dispatch on a real CPU, same session: one thread 1.13-1.40 to 0.82-0.90 ms, four threads
   0.54-0.67 to 0.42-0.52 ms. Under QEMU on Proxima: 16.6-18.3 to 15.7-15.9 ms on one core; four
   cores unchanged within noise.
+## For Windows programs (stage 74)
+
+`build-win.sh` builds the same tree, with the same patches, as `vk_swiftshader.dll` with mingw-w64,
+for Windows programs on Proxima, which load it as `vulkan-1.dll` from `/EFI/WIN`. The few places
+the source assumes MSVC on Windows are edited by the script, once each, without touching the Linux
+build. It builds with `-fno-strict-aliasing`, as Chromium does: SwiftShader reads each structure's
+type through `VkBaseOutStructure`, and GCC's strict aliasing could move that read ahead of the write.

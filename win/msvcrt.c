@@ -2858,3 +2858,11 @@ EXPORT float wcstof(const wchar_t* s, wchar_t** e) { return (float)wcstod(s, e);
 EXPORT long double wcstold(const wchar_t* s, wchar_t** e) { return wcstod(s, e); }
 double lgamma(double);
 EXPORT long double lgammal(long double x) { return lgamma((double)x); }
+
+// Stage 74 (SwiftShader's C++ runtime asks for these)
+EXPORT size_t wcsxfrm(wchar_t* d, const wchar_t* s, size_t n) {
+    size_t l = wcslen(s);
+    if (n) { size_t k = l < n - 1 ? l : n - 1; memcpy(d, s, k * sizeof(wchar_t)); d[k] = 0; }
+    return l;
+}
+EXPORT int _heapwalk(void* entry) { (void)entry; return -5; }   // _HEAPEND: nothing to walk
