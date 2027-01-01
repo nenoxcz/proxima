@@ -165,6 +165,7 @@ const appmeta_t APPS[A_COUNT] = {
     { "calculator", "Calculator", HEX(0x565666), HEX(0x262530), "calc", 556, 488 },
     { "clock", "Clock", HEX(0x5b6095), HEX(0x232344), "watch", 580, 500 },
     { "lock", "Lock Screen", HEX(0x738497), HEX(0x2d3d51), "lock", 0, 0 },
+    { "program", "Programs", HEX(0x6b7488), HEX(0x2f3442), "layers", 640, 480 },
 };
 
 // Both live tiles share a reading. Align expiry to the wall clock, so the

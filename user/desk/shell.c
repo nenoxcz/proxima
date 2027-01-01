@@ -133,7 +133,7 @@ static rect_t lerp_rect(rect_t a, rect_t b, float e) {
 }
 
 // --- State ----------------------------------------------------------------------
-#define MAXWIN A_COUNT
+#define MAXWIN (A_COUNT + 16)        // stage 73: programs' windows too
 static win_t wins[MAXWIN];
 static int nwin, ztop = 20, next_id = 1;
 static int locked = 1;
@@ -317,11 +317,13 @@ static void wan_draw(void) {
 
 static void win_minimize(win_t* w) {
     if (w->min) return;
+    if (w->app == A_PROGRAM) prog_show_event(w, 0);
     wan_start(w, WA_MIN, R(0, 0, 0, 0));
     w->min = 1;
     damage_all();
 }
 static void win_zoom(win_t* w) {
+    if (w->app == A_PROGRAM && !prog_resizable(w)) return;
     rect_t from = win_rect(w);
     w->max = !w->max;
     wan_start(w, WA_ZOOM, from);
@@ -333,13 +335,19 @@ static uint64_t dk_bounce[A_COUNT];   // when an app's dock icon started to boun
 static void lock_now(void);
 void open_app(int app) {
     if (app==A_LOCK) { lock_now(); return; }
-    for (int i = 0; i < nwin; i++)
+    int newest = -1;
+    if (app == A_PROGRAM) {                  // the dock's icon: the program window used last
+        for (int i = 0; i < nwin; i++) if (wins[i].app == A_PROGRAM && (newest < 0 || wins[i].z > wins[newest].z)) newest = i;
+        if (newest < 0) return;
+    }
+    for (int i = newest < 0 ? 0 : newest; i < nwin; i++)
         if (wins[i].app == app) {
             int was_min = wins[i].min;
             wins[i].min = 0;
             raise_win(&wins[i]);
             overlay = OV_NONE;
             if (was_min) wan_start(&wins[i], WA_RESTORE, R(0, 0, 0, 0));
+            if (was_min && app == A_PROGRAM) prog_show_event(&wins[i], 1);
             damage_all();
             return;
         }
@@ -367,7 +375,10 @@ void open_app(int app) {
     damage_all();
 }
 
+static int prog_gone_now;
 static void close_win(int i) {
+    // a program's window: the program decides (it hears WM_CLOSE)
+    if (wins[i].app == A_PROGRAM && !prog_gone_now) { prog_close(&wins[i]); return; }
     wan_start(&wins[i], WA_CLOSE, R(0, 0, 0, 0));
     app_close(&wins[i]);
     damage(win_bounds(&wins[i]));
@@ -586,7 +597,7 @@ static void draw_menubar(void) {
     mb_n = 0;
     int list[6] = { M_APP, M_FILE, M_EDIT, M_VIEW, f ? M_WINDOW : M_GO, M_HELP };
     for (int i = 0; i < 6; i++) {
-        const char* label = i == 0 ? (f ? APPS[f->app].label : "Desktop") : MENU_NAMES[list[i]];
+        const char* label = i == 0 ? (f ? (f->app == A_PROGRAM ? prog_title(f) : APPS[f->app].label) : "Desktop") : MENU_NAMES[list[i]];
         int strong = i == 0;
         int font=strong?F_BOLD:F_REG;
         float w = ceilf(text_w(font,13.5f,label)) + 18;
@@ -946,9 +957,9 @@ static void draw_window(win_t* w, int focused) {
             if (over) icon(glyph[i], cx - 4, cy - 4, 8, 2.4f, RGBA(0, 0, 0, 128));
             tl_hit[i] = R((int)cx - 7, (int)cy - 7, 14, 14);
         }
-        if (w->app!=A_MUSIC) text_ls(F_SEMI, 13, r.x + 14 + 52 + 10, r.y + tb / 2.f - 8, with_alpha(T.text, a), APPS[w->app].label, -0.2f);
+        if (w->app!=A_MUSIC) text_ls(F_SEMI, 13, r.x + 14 + 52 + 10, r.y + tb / 2.f - 8, with_alpha(T.text, a), w->app == A_PROGRAM ? prog_title(w) : APPS[w->app].label, -0.2f);
     } else {
-        text_ls(F_SEMI, 13, r.x + 14 + 4, r.y + tb / 2.f - 8, with_alpha(T.text, a), APPS[w->app].label, -0.2f);
+        text_ls(F_SEMI, 13, r.x + 14 + 4, r.y + tb / 2.f - 8, with_alpha(T.text, a), w->app == A_PROGRAM ? prog_title(w) : APPS[w->app].label, -0.2f);
         const char* g[3] = { "win-min", w->max ? "win-restore" : "win-max", "x" };
         for (int i = 0; i < 3; i++) {
             rect_t b = R(r.x + r.w - 46 * (3 - i), r.y, 46, 40);
@@ -2189,6 +2200,45 @@ static void click(int x, int y) {
 
 
 static win_t* win_by_id(int id) { for (int i = 0; i < nwin; i++) if (wins[i].id == id) return &wins[i]; return NULL; }
+win_t* shell_win_by_id(int id) { return win_by_id(id); }
+
+// --- Programs' windows (stage 73): progwin.c asks for them here ----------------------
+win_t* shell_prog_open(int prog, int w, int h, int x, int y) {
+    if (nwin == MAXWIN) return NULL;
+    win_t* n = &wins[nwin];
+    memset(n, 0, sizeof *n);
+    n->app = A_PROGRAM;
+    n->prog = prog;
+    n->id = next_id++;
+    n->w = w; n->h = h;
+    int k = nwin % 5;
+    if (x < 0 || y < 0) { x = (SW - w) / 2 + k * 24; y = 60 + k * 24; }
+    if (x > SW - 80) x = SW - 80;
+    if (y > SH - 80) y = SH - 80;
+    if (y < 34) y = 34;
+    if (x < -w + 80) x = -w + 80;
+    n->x = x; n->y = y;
+    n->z = ++ztop;
+    nwin++;
+    overlay = OV_NONE;
+    dk_bounce[A_PROGRAM] = P.motion ? 0 : now_ms();
+    wan_start(n, WA_OPEN, R(0, 0, 0, 0));
+    damage_all();
+    return n;
+}
+void shell_prog_gone(win_t* w) {
+    for (int i = 0; i < nwin; i++) if (&wins[i] == w) {
+        prog_gone_now = 1;
+        close_win(i);
+        prog_gone_now = 0;
+        return;
+    }
+}
+void shell_prog_show(win_t* w, int shown) {
+    if (shown && w->min) { w->min = 0; raise_win(w); wan_start(w, WA_RESTORE, R(0, 0, 0, 0)); }
+    else if (!shown && !w->min) win_minimize(w);
+    damage_all();
+}
 
 static void photo_motion(int x,int y,int release) {
     for (int i=0;i<nwin;i++) if (wins[i].app==A_PHOTOS) {
@@ -2359,12 +2409,16 @@ int main(void) {
                 busy = 1;
         }
         int web_busy = browser_pump(web_body, web_visible);
+        prog_poll();                                  // programs' windows (stage 73)
+        prog_keys(front(), locked, overlay);
+        prog_focus(front(), locked, overlay);
         if (!rect_empty(dirty)) {
             rect_t d = dirty;
             dirty = R(0, 0, 0, 0);
             render(d);
             show(d);
         }
+        prog_after_frame(locked);
         uint64_t t = now_ms();
         uint32_t wait = next_tick > t ? (uint32_t)(next_tick - t) : 0;
         if (drag || slider_drag || photos_dragging()) wait = wait > 16 ? 16 : wait;
@@ -2398,6 +2452,12 @@ int main(void) {
                 if (nx > SW - 1) nx = SW - 1;
                 if (ny > SH - 1) ny = SH - 1;
                 int b = ev[i].buttons & 1;
+                // inside the window of the program in front, the press is the program's
+                if (prog_pointer(front(), nx, ny, ev[i].buttons & 7, locked, overlay) && b != buttons) {
+                    move_cursor(nx, ny);
+                    buttons = b;
+                    continue;
+                }
                 if (b != buttons) {
                     if (!b && (drag || slider_drag)) pointer_move(nx,ny);
                     move_cursor(nx, ny);

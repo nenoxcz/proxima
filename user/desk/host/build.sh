@@ -21,7 +21,7 @@ for f in "$R"/third_party/libwebp/src/*/*.c; do
     b=$(basename "$f" .c)
     $CC $CF -msse2 -mno-sse4.1 -mno-avx -c "$f" -o "$O/obj/wp_$b.o"
 done
-for f in shell gfx text icons apps browser lock player music_decode music_cover music_mix youtube notes planner calc photos clock; do $CC $CF -c "$R/user/desk/$f.c" -o "$O/obj/d_$f.o"; done
+for f in shell gfx text icons apps browser lock player music_decode music_cover music_mix youtube notes planner calc photos clock progwin; do $CC $CF -c "$R/user/desk/$f.c" -o "$O/obj/d_$f.o"; done
 $CC $CF -c "$R/user/desk/host/hsys.c" -o "$O/obj/hsys.o"
 WALL=; [ -f "$R/user/desk/wallpaper.jpg" ] && WALL=-DHAVE_WALL
 $CC -c -x assembler-with-cpp $WALL -I"$R" "$R/user/desk/assets.S" -o "$O/obj/assets.o"

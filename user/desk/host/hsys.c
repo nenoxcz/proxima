@@ -29,7 +29,30 @@ static void save(const char* name) {
     fclose(f);
 }
 
+#include "../../../abi/pxwnd.h"
+// HOSTWIN=1: one program window (stage 73), a picture that changes each frame
+static uint32_t* host_frame;
+static uint32_t host_n;
+static long host_win(long op, void* arg) {
+    if (!getenv("HOSTWIN")) return 0;
+    px_desk_text_t* t = arg;
+    if (op == DESK_WLIST) {
+        px_wnd_info_t* w = (px_wnd_info_t*)(uintptr_t)t->buf;
+        memset(w, 0, sizeof *w);
+        w->id = 65; w->pid = 9; w->w = 320; w->h = 280; w->stride = 320; w->nbuf = 1;
+        w->flags = WND_F_SHOWN | WND_F_NOSIZE; w->change = 1; w->frame = ++host_n;
+        w->x = 380; w->y = 190; w->dw = 320; w->dh = 280;
+        strcpy(w->title, "GUI test"); strcpy(w->prog, "WGUI.EXE");
+        if (host_frame) for (int y = 0; y < 280; y++) for (int x = 0; x < 320; x++)
+            host_frame[y * 320 + x] = y >= 240 ? 0x202430 : ((x * 255 / 320) << 16) | (((y * 255 / 240) & 255) << 8) | 0x60;
+        return 1;
+    }
+    if (op == DESK_WMAP) { if (!host_frame) host_frame = calloc(320 * 280, 4); return (long)(uintptr_t)host_frame; }
+    return 0;
+}
+
 long sys_desk(long op, void* arg) {
+    if (op >= DESK_WLIST && op <= DESK_WPTR) return host_win(op, arg);
     if (op == DESK_PRESENT) {
         px_desk_rect_t* q = arg;
         const uint32_t* b = (const uint32_t*)(uintptr_t)q->buf;

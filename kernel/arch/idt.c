@@ -12,6 +12,7 @@
 #include "uvm.h"
 #include "terminal.h"
 #include "harden.h"
+void wnd_raw_key(uint8_t sc);
 
 // --- IDT (Interrupt Descriptor Table) & PIC ---
 struct idt_entry {
@@ -83,7 +84,9 @@ uint64_t interrupt_handler(struct regs* r) {
     if (r->int_no == 33) {
         uint8_t status = inb(0x64);
         if ((status & 0x01) && !(status & 0x20)) {
-            keyboard_handler_byte(inb(0x60));
+            uint8_t sc = inb(0x60);
+            wnd_raw_key(sc);    // stage 73: key down and up, for programs' windows (sched/wnd.c)
+            keyboard_handler_byte(sc);
         }
         outb(0x20, 0x20); // Master PIC EOI
         return (uint64_t)r;
@@ -456,5 +459,5 @@ void idt_init() {
 // code after it where stage 37 had it, as elf_loader_pad does
 // (kernel/sched/elf.c, tools/kernel_layout.sh).
 __attribute__((naked, used, section(".text.ih_pad"))) static void ih_pad(void) {
-    __asm__ volatile(".fill 1088, 1, 0xcc");   // stage 49: +784, the keyboard and mouse paths now leave through handle.c; stage 58: -16 (smp_timer_tick)
+    __asm__ volatile(".fill 1072, 1, 0xcc");   // stage 49: +784, the keyboard and mouse paths now leave through handle.c; stage 58: -16 (smp_timer_tick); stage 73: -16 (raw key codes)
 }

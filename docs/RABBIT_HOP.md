@@ -2936,10 +2936,53 @@ Microsoft의 STL 소스로 직접 빌드해 넣었다. llama.cpp의 윈도우 �
   전과 같은 종료 코드.
 - 아직: 콘솔 키보드를 프로그램의 stdin으로 (파이프가 아닌 stdin은 아직 끝), 이름 있는 파이프, 겹친 입출력 (OVERLAPPED),
   ELF 프로그램의 명령줄.
+- 속도: 처음 만든 이미지는 `cmp` 3번에서 1코어 암호화 홈의 파일 일 4개 (stat, open+read, create+write, unlink)가
+  3~5% 느렸다. `h_spawn`이 2바이트 커져 그 뒤의 드문 코드 (홈 폴더 암호화 코드가 그 안에 있음)가 모두 2바이트씩 밀린 탓.
+  `h_spawn`의 몸통을 `.pxl_text5`로 옮기고 같은 크기의 자리표시 (PX_FILL)를 남겨 고쳤고, 73단계와 함께 다시 쟀다.
+
+## 73단계: 윈도우 프로그램의 창 (Window Hop)
+
+게임은 창을 만들고, 그 안에 그림을 그리고, 키와 마우스를 받는다. 그 길을 만들었다: 윈도우 프로그램이 `CreateWindowEx`로 만든 창이
+데스크톱에 앱 창과 똑같이 (제목 막대, 그림자, 신호등 단추) 뜨고, 프로그램이 그린 그림이 그 안에 보인다.
+
+- **커널** (`kernel/sched/wnd.c`, `abi/pxwnd.h`, 시스템 호출 `SYS_WND` 122): 창마다 그림 메모리 (2 MB 조각들)를 커널이
+  가지고, 만든 프로그램과 데스크톱 양쪽에 큰 페이지로 비춰 준다 (`DESK_WMAP`). 그래서 프레임은 두 프로그램 사이에서 복사되지
+  않는다. 비춘 곳은 모든 프로그램 메모리 창 위 (2 TB부터, 비춘 것마다 1 GB 칸)라서 `munmap`·`mprotect`가 건드리지 못하고,
+  `PTE_SHARED`라 프로그램이 끝날 때 페이지 표를 풀어도 그림은 안 풀린다. 마지막으로 비춘 쪽이 놓을 때 돌아간다.
+  - 프로그램: `WND_CREATE`(크기, 프레임 수 1~3, 제목), `WND_SET`(제목, 보이기, 크기: 새 프레임), `WND_PRESENT`(바뀐 곳;
+    화면보다 2프레임 앞서면 100 ms까지 기다림), `WND_EVENTS`(키, 마우스, 닫기 단추, 새 크기, 초점, 움직임), `WND_DESTROY`,
+    `WND_SCREEN`.
+  - 데스크톱: `DESK_WLIST`(창 목록과 바뀐 곳), `DESK_WMAP`/`DESK_WUNMAP`, `DESK_WEVENT`(입력을 그 창의 프로그램에),
+    `DESK_WSHOWN`(화면에 나간 프레임), `DESK_RAWKEY`(키보드의 날 코드: 누름과 뗌, 게임에 필요), `DESK_WPTR`.
+    `DESK_WAIT`는 창이 생기거나 바뀌거나 프레임이 오면 (`DESK_W_WIN`), 키를 떼도 깬다.
+  - 창의 제목 막대에는 프로그램이 정한 제목 옆에 커널이 아는 프로그램 이름이 같이 나와서, 한 프로그램이 다른 프로그램인 척할 수 없다.
+  - 창은 프로그램 하나에 8개, 모두 32개까지.
+- **GDI32.DLL** (`win/gdi32.c`): 창의 프레임이나 비트맵에 그리는 DC, 비트맵과 DIB 섹션 (32·24·16·8·4·1비트, 위아래
+  어느 쪽이든, 색표), `BitBlt`·`StretchBlt`·`StretchDIBits`·`SetDIBitsToDevice`·`PatBlt`, ROP, 붓·펜·선·사각형·타원·다각형·점,
+  글자 (콘솔의 8×8 글꼴을 세로 두 배로, 큰 크기는 배율), `DrawText`, 잘라내기 사각형, 팔레트 (32비트라 필요 없음),
+  OpenGL 픽셀 형식 (형식 하나로 답함). **MSIMG32.DLL**: `AlphaBlend`, `TransparentBlt`, `GradientFill`.
+- **USER32.DLL** (`win/user32.c`): 창 클래스, `CreateWindowEx`(`AdjustWindowRect`의 테두리 계산이 Windows 10과 같음),
+  메시지 (`GetMessage`·`PeekMessage`·`TranslateMessage`·`DispatchMessage`, 보내기·올리기, 타이머, `WM_PAINT`와
+  `BeginPaint`), 키 (`WM_KEYDOWN`의 lParam에 스캔 코드, 미국 배열로 `WM_CHAR`, `GetAsyncKeyState`·`GetKeyState`,
+  `MapVirtualKey`), 마우스, `WM_CLOSE`(닫기 단추, Alt+F4), 크기·위치·초점, 창 속성들, 모니터 하나, 시스템 수치,
+  `wsprintf`, 그리고 `MessageBox`는 단추가 있는 진짜 창으로 뜬다. 메시지 큐는 프로그램 하나에 하나.
+  자식 창 (컨트롤)은 있지만 아직 그려지지 않는다.
+- **데스크톱** (`user/desk/progwin.c`): 커널의 창 목록을 보고 창을 만들고 없앤다. 창 몸통에는 프로그램의 최신 프레임을 바로
+  화면 그림에 옮기고 (둥근 아래 모서리까지), 앞에 있는 프로그램 창에 키 (누름·뗌), 몸통 안의 마우스, 초점, 위치를 보낸다.
+  빨간 단추와 `Ctrl+W`는 프로그램에게 닫을지 묻는다. Dock에는 "Programs" 아이콘.
+- 시험 `win/tests/wgui.c` (mingw): GDI를 그려 읽어 보기 (채우기, 점, 선, 글자, DIB 섹션, 8비트 거꾸로 DIB를 늘려 그리기,
+  `DrawText` 크기), 창 만들기와 클라이언트 크기, 창 안에 그리기, `PeekMessage` 게임 루프. 창 없는 이미지에서 18개 통과.
+  데스크톱에서: 창이 뜨고, `a`, `Shift+B`, 위 화살표를 누르면 누름·뗌과 스캔 코드, `'a'`·`'B'` 글자가 오고, 클릭 좌표가
+  오고, Alt+F4로 닫혀 프로그램이 끝남. 데스크톱이 그리는 동안 60프레임에 1.7초 (QEMU, CPU로 그림).
+- 커널 배치: 키보드 날 코드를 받는 한 줄이 인터럽트 처리기 안에 들어가 그 뒤 채움 (`ih_pad`)을 16바이트 줄였고,
+  `handle_process_gone`은 자리표시를 남기고 몸통을 옮겼고, 새 코드의 잠금은 스핀락 머리글의 느린 길 사본이 `.text`에
+  생기지 않게 따로 만들었다. 73단계 커널에서 71단계 이후로 자리가 바뀐 기호는 `.pxl_text4`·`.pxl_text5` 안의 것뿐.
+- 아직: 창 크기를 테두리 끌기로 바꾸기 (최대화는 됨), 자식 컨트롤 그리기와 대화 상자 자원, 커서 모양, 휠, 날 입력
+  (`WM_INPUT`), 전체 화면, 한글 입력기.
 
 ## 다음 단계
 
-1. 윈도우 층 (72단계 다음): 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+1. 윈도우 층 (73단계 다음): Vulkan (윈도우용 SwiftShader), DirectX 11 (DXVK), 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
    우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,

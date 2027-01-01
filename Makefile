@@ -163,7 +163,7 @@ $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2) $(PXCRYP
 # FreeType's rasterizer under the FreeType License) draws the shapes,
 # stb_truetype (public domain / MIT) the text, in Inter and JetBrains Mono
 # (SIL OFL 1.1, third_party/fonts).
-DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c browser.c lock.c player.c music_decode.c music_cover.c music_mix.c youtube.c notes.c planner.c calc.c photos.c clock.c)
+DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c browser.c lock.c player.c music_decode.c music_cover.c music_mix.c youtube.c notes.c planner.c calc.c photos.c clock.c progwin.c)
 PLUTOVG_SRCS := $(wildcard third_party/plutovg/source/*.c)
 DESK_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(DESK_SRCS)) $(patsubst third_party/plutovg/source/%.c,$(BUILD)/plutovg/%.o,$(PLUTOVG_SRCS)) $(BUILD)/user/desk/assets.o
 WEBP_SRCS := $(wildcard third_party/libwebp/src/*/*.c)
@@ -187,7 +187,7 @@ $(BUILD)/libwebp/%.o: third_party/libwebp/%.c $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(LIBC_CFLAGS) -msse2 -mno-sse4.1 -mno-avx -Ithird_party/libwebp -c $< -o $@
 DESK_PROG := $(if $(wildcard $(LIBC_DIR)/lib/libc.a),desktop.elf)
-$(BUILD)/user/desk/%.o: user/desk/%.c user/desk/desk.h user/desk/lock.h abi/pxdesk.h $(CPU_STAMP)
+$(BUILD)/user/desk/%.o: user/desk/%.c user/desk/desk.h user/desk/lock.h abi/pxdesk.h abi/pxwnd.h $(CPU_STAMP)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(LIBC_CFLAGS) $(DESK_INC) -Wno-unused-parameter -c $< -o $@
 $(BUILD)/plutovg/%.o: third_party/plutovg/source/%.c $(CPU_STAMP)
@@ -327,7 +327,7 @@ WIN_SRC := win/build.sh win/pxw.h abi/pxwin.h win/ntdll.c win/kernel32.c win/msv
 # (MSVCP140.DLL needs clang 20 and the mingw-w64 C headers; without them the image has no C++ library)
 HAVE_MSSTL := $(shell command -v clang++-20 >/dev/null 2>&1 && test -f /usr/x86_64-w64-mingw32/include/wchar.h && echo 1)
 WIN_DLLS := $(BUILD)/win/NTDLL.DLL $(if $(HAVE_MSSTL),$(BUILD)/win/MSVCP140.DLL)
-$(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c
+$(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c win/gdi32.c win/user32.c win/msimg32.c win/pxgui.h win/font8.h abi/pxwnd.h
 	sh win/build.sh $(BUILD)/win
 # Stage 67: MSVCP140.DLL from Microsoft's STL (third_party/msstl, Apache-2.0 WITH
 # LLVM-exception), for programs built with Visual C++

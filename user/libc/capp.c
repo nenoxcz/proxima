@@ -34,10 +34,11 @@ int main(void) {
     getcwd(cwd, sizeof cwd);
 
     if (!in.is_signed) {
-        // An unsigned copy: kept in /APPS/UNSIGNED with files only
+        // An unsigned copy: kept in /APPS/UNSIGNED with files only, and (stage 72) starting
+        // programs that are inside its own folder
         check(!strcmp(in.home, "/APPS/UNSIGNED"), "unsigned: folder /APPS/UNSIGNED", 0);
         check(!strcasecmp(cwd, in.home), "unsigned: starts in it", 0);
-        check(caps == 3, "unsigned: only read and write files", caps);
+        check(caps == 7, "unsigned: only read and write files, start its own programs", caps);
         check(!can_open("/CMP.ELF", "rb"), "unsigned: no files outside its folder", 0);
         check(!can_open("/APPS/proxima.test.capp/note.txt", "rb"), "unsigned: not the signed app's folder", 0);
         uint8_t k[32];

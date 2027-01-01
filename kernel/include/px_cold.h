@@ -60,3 +60,4 @@
 #define PX_BSS_LATE11 __attribute__((section(".bss.px_late11")))  // stage 65 (system files): after every PX_BSS_LATE10 variable
 #define PX_BSS_LATE12 __attribute__((section(".bss.px_late12")))  // stage 66 (Windows programs): after every PX_BSS_LATE11 variable
 #define PX_BSS_LATE13 __attribute__((section(".bss.px_late13")))  // stage 68 (the desktop): after every PX_BSS_LATE12 variable
+#define PX_BSS_LATE14 __attribute__((section(".bss.px_late14")))  // stage 73 (programs' windows): after every PX_BSS_LATE13 variable

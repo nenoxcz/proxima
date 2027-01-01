@@ -12,6 +12,14 @@ uint64_t desk_text_pos(void);
 uint32_t desk_text_take(char* out, uint32_t len, uint64_t* pos);
 int desk_on(void);                           // the desktop has the screen
 int desk_owner(void);                        // its pid, 0 when none
+// Stage 73 (Window Hop, sched/wnd.c): programs' windows
+struct regs;
+struct process;
+long sys_wnd(struct regs* r);                          // SYS_WND
+long wnd_desk(struct process* g, uint32_t op, uint64_t ut);   // DESK_WLIST .. DESK_WPTR
+uint32_t wnd_pending(struct process* me);              // DESK_WAIT: DESK_W_WIN
+void wnd_raw_key(uint8_t sc);                          // the keyboard's raw scan codes
+void wnd_process_gone(struct process* p);
 long desk_take(int pid);
 long desk_type(const char* s, uint32_t n);
 void desk_serve(void);                       // core 0: the keys it typed

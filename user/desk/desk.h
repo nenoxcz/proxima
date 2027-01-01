@@ -126,7 +126,7 @@ extern int tl_ver;                   // changes when a line comes
 
 // --- apps and the shell (shell.c, apps.c) ---------------------------------------
 enum { A_LAUNCHER, A_FINDER, A_BROWSER, A_LOGOS, A_STUDIO, A_MODELS, A_MONITOR, A_TERMINAL, A_SETTINGS, A_ASCII, A_MUSIC,
-       A_PHOTOS, A_NOTES, A_CALENDAR, A_CALC, A_CLOCK, A_LOCK, A_COUNT };
+       A_PHOTOS, A_NOTES, A_CALENDAR, A_CALC, A_CLOCK, A_LOCK, A_PROGRAM, A_COUNT };
 typedef struct {
     const char* key;
     const char* label;
@@ -193,8 +193,27 @@ typedef struct win {
     plutovg_surface_t* lookimg;
     int taps; uint64_t tapt[5];
     int hide;                        // being moved about by an animation
+    int prog;                        // A_PROGRAM: which program window (progwin.c)
 } win_t;
 rect_t win_body(win_t* w);
+
+// --- programs' windows (progwin.c, stage 73) ----------------------------------------
+void prog_poll(void);
+void prog_after_frame(int locked);
+void prog_draw(win_t* w, rect_t body);
+int prog_pointer(win_t* front, int x, int y, int buttons, int locked, int overlay);
+void prog_keys(win_t* front, int locked, int overlay);
+void prog_focus(win_t* front, int locked, int overlay);
+void prog_close(win_t* w);
+void prog_show_event(win_t* w, int shown);
+const char* prog_title(win_t* w);
+int prog_resizable(win_t* w);
+int prog_count(void);
+// shell.c, for progwin.c
+win_t* shell_prog_open(int prog, int w, int h, int x, int y);
+void shell_prog_gone(win_t* w);
+void shell_prog_show(win_t* w, int shown);
+win_t* shell_win_by_id(int id);
 void desk_copy(const char* s,int bytes);
 const char* desk_paste(void);
 void notes_draw(rect_t b);

@@ -377,3 +377,16 @@ __attribute__((naked, used, section(".text.pmm_pad"))) static void pmm_pad(void)
 
 // Stage 68: pmm_total_page_count's copy for the desktop (gui/desk.c)
 PX_LATE5 size_t pmm_total_late(void) { return pmm_usable_pages; }
+
+// Stage 73: pmm_free_2m for the windows' pictures (sched/wnd.c), out of
+// line with the cold code, so that pmm_free_2m stays inlined where it was
+PX_LATE5 void pmm_free_2m_late(void* addr) {
+    size_t c = (size_t)addr / (512 * PAGE_SIZE);
+    if (c == 0 || c >= pmm_total_pages / 512) return;
+    uint64_t* q = &((uint64_t*)pmm_bitmap)[c * 8];
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    for (int i = 0; i < 8; i++) q[i] = 0;
+    pmm_free_pages += 512;
+    if (pmm_2m_hint == (size_t)-1 || c > pmm_2m_hint) pmm_2m_hint = c;
+    spin_unlock_irqrestore(&pmm_lock, fl);
+}

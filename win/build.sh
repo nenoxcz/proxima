@@ -44,4 +44,11 @@ ords="/export:accept,@1 /export:bind,@2 /export:closesocket,@3 /export:connect,@
 /export:socket,@23 /export:gethostbyname,@52 /export:gethostname,@57 /export:WSAGetLastError,@111 \
 /export:WSASetLastError,@112 /export:WSAStartup,@115 /export:WSACleanup,@116 /export:__WSAFDIsSet,@151"
 $LINK /entry:DllMain /base:0xC1000000 /out:"$O/WS2_32.DLL" /implib:"$O/ws2_32.lib" "$O/obj/ws2_32.o" $ords "$O/ntdll.lib"
+# stage 73: windows and drawing (GDI32 first: USER32 asks it for its windows' DCs)
+$CC -fno-builtin -c win/gdi32.c -o "$O/obj/gdi32.o"
+$LINK /entry:DllMain /base:0xC1400000 /out:"$O/GDI32.DLL" /implib:"$O/gdi32.lib" "$O/obj/gdi32.o" "$O/ntdll.lib"
+$CC -fno-builtin -c win/user32.c -o "$O/obj/user32.o"
+$LINK /entry:DllMain /base:0xC1800000 /out:"$O/USER32.DLL" /implib:"$O/user32.lib" "$O/obj/user32.o" "$O/gdi32.lib" "$O/kernel32.lib" "$O/ntdll.lib"
+$CC -fno-builtin -c win/msimg32.c -o "$O/obj/msimg32.o"
+$LINK /entry:DllMain /base:0xC1C00000 /out:"$O/MSIMG32.DLL" /implib:"$O/msimg32.lib" "$O/obj/msimg32.o" "$O/gdi32.lib"
 ls -l "$O"/*.DLL

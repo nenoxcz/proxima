@@ -53,6 +53,7 @@ SECTIONS
         *(.bss.px_late11)  /* stage 65 system files */
         *(.bss.px_late12)  /* stage 66 Windows programs */
         *(.bss.px_late13)  /* stage 68 the desktop */
+        *(.bss.px_late14)  /* stage 73 programs' windows */
     } :data
 
     /* New code that runs rarely (PX_COLD: .text.px_cold) and its strings

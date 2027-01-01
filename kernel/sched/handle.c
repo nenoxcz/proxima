@@ -52,6 +52,7 @@
 #include "consent.h"
 #include "desk.h"
 #include "ac97.h"
+#include "../../abi/pxwnd.h"
 
 #define PX_EPIPE 32
 #define DEVQ 240                // bytes a device object queues (stage 49)
@@ -458,19 +459,12 @@ out:
 
 // The leader p is gone (proc_lock held, interrupts off): its process object
 // says how it ended, and everything it held is let go
+PX_LATE5 static void handle_process_gone_body(process_t* p);
+// Stage 73: the body moved (.pxl_text5: a program's windows go too); this
+// stub keeps the old size
 PX_SIDE void handle_process_gone(process_t* p) {
-    uint64_t fl = spin_lock_irqsave(&h_lock);
-    if (p->pobj) { p->pobj->proc.state = p->killed ? 2 : 1; obj_put_locked(p->pobj); p->pobj = NULL; }
-    if (p->ht) {
-        for (int i = 0; i < HT_MAX; i++) if (p->ht->e[i].o) slot_clear_locked(&p->ht->e[i]);
-    }
-    struct pgate* pg = p->pg;
-    if (pg) { obj_put_locked(pg->jail); p->pg = NULL; }
-    spin_unlock_irqrestore(&h_lock, fl);
-    kfree(p->ht);
-    p->ht = NULL;
-    kfree(pg);
-    app_forget(p);
+    PX_FILL(242);
+    handle_process_gone_body(p);
 }
 
 // Stage 44: what c may do now that we know who it is (app.h). Its abilities
@@ -1634,6 +1628,7 @@ PX_LATE5 static long sys_desk(struct regs* r) {
         px_desk_net_t route = { ni.gw, ni.dns, ni.mask };
         return copy_out(r->rdx, &route, sizeof route) ? -PX_EINVAL : 0;
     }
+    if (op >= DESK_WLIST && op <= DESK_WPTR) return wnd_desk(g, op, r->rdx);
     if (op == DESK_PCM_WRITE) return desk_pcm_write(g->id, r->rdx);
     if (op == DESK_PCM_QUEUED || op == DESK_PCM_STOP) return ac97_pcm(g->id, op, NULL, 0);
     px_desk_text_t t;
@@ -1658,10 +1653,11 @@ PX_LATE5 static long sys_desk(struct regs* r) {
     if (op == DESK_WAIT) {
         uint64_t until = sched_now_ms() + (t.timeout_ms ? t.timeout_ms : 1);
         for (int first = 1;; first = 0) {
-            uint32_t w = desk_pending();
+            uint32_t w = desk_pending() | wnd_pending(me);
             if (desk_text_pos() > t.pos) w |= DESK_W_TEXT;
-            if (w) return w;
+            if (w) { wnd_pending(NULL); return w; }
             long s = wait_step(until, first);
+            if (s) wnd_pending(NULL);
             if (s == -PX_ETIMEDOUT) return 0;
             if (s) return s;
         }
@@ -1692,6 +1688,7 @@ PX_LATE5 static long sys_desk(struct regs* r) {
 
 PX_LATE5 static void sys_other_late5(struct regs* r) {
     if (r->rax == SYS_DESK) { r->rax = (uint64_t)sys_desk(r); return; }
+    if (r->rax == SYS_WND) { r->rax = (uint64_t)sys_wnd(r); return; }
     sys_other_late(r);
 }
 
@@ -1842,4 +1839,21 @@ PX_LATE5 static long h_spawn_body(process_t* g, uint64_t up, uint64_t uopts) {
     kstack_set_owner(c->kernel_stack, c);   // the reaper lets its handles go
     sched_add(c);
     return h_add(g, po, H_WAIT | H_KILL | H_TRANSFER | H_DUP, 0);
+}
+
+// --- Stage 73: handle_process_gone's body ---------------------------------------------------
+PX_LATE5 static void handle_process_gone_body(process_t* p) {
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    if (p->pobj) { p->pobj->proc.state = p->killed ? 2 : 1; obj_put_locked(p->pobj); p->pobj = NULL; }
+    if (p->ht) {
+        for (int i = 0; i < HT_MAX; i++) if (p->ht->e[i].o) slot_clear_locked(&p->ht->e[i]);
+    }
+    struct pgate* pg = p->pg;
+    if (pg) { obj_put_locked(pg->jail); p->pg = NULL; }
+    spin_unlock_irqrestore(&h_lock, fl);
+    kfree(p->ht);
+    p->ht = NULL;
+    kfree(pg);
+    app_forget(p);
+    wnd_process_gone(p);
 }

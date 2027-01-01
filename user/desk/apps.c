@@ -1110,6 +1110,7 @@ void app_draw(win_t* w, rect_t body, int focused) {
     case A_CALC: calc_draw(body); break;
     case A_PHOTOS: photos_draw(body); break;
     case A_CLOCK: clock_draw(body); break;
+    case A_PROGRAM: prog_draw(w, body); break;
     default: empty_app(body, w->app); break;
     }
 }

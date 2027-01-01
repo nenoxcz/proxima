@@ -451,7 +451,7 @@ def main():
     # Stage 68: the desktop (user/desk) sits at the end of the disk, just
     # before the Windows libraries, so every other file (and every file a
     # program makes) is where stage 67 had it
-    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
+    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll", "gdi32.dll", "user32.dll", "msimg32.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
     win_need = 1 + sum((len(sign(f, open(os.path.join("build", "win", f.upper()), "rb").read())) + 511) // 512 for f in win_files) if win_files else 0
     desk_entry = None
     if os.path.exists("desktop.elf"):

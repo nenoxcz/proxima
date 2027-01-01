@@ -47,7 +47,8 @@ static uint8_t shortcut(unsigned sc) {
     }
 }
 
-void keyboard_handler_byte(uint8_t sc) {
+__attribute__((always_inline)) void keyboard_handler_byte(uint8_t sc) {   // stage 73: as the compiler had it, inside the interrupt handler
+
     if (sc == 0xE0) { kbd_extended = 1; return; }
     int extended=kbd_extended;
     kbd_extended=0;
