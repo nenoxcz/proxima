@@ -3057,9 +3057,36 @@ Proxima에서 D3D11 장치 (기능 수준 11_0)가 만들어지고, 셰이더가
 - 확인 (QEMU 4코어, `-device AC97`): 95초짜리 직접 만든 WAV를 음악 앱에서 틀고 섬 (쉴 때), 섬에서 5분 타이머를 켜서 두 활동
   (공), 펼친 섬, 잠금 화면 플레이어, `cbench`가 끝난 뒤의 "finished 0:02"를 찍음.
 
+## 77단계: DirectX 12를 직접 (Twelve Hop)
+
+사용자의 말: "다이렉트 X 12 그거 소스코드 공개 안하는 선에서 어떻게 해봐. 막 클린룸이라던가". 그래서 LGPL인 vkd3d-proton을
+쓰지 않고 `d3d12.dll`을 직접 썼다 (vkd3d-proton과 Wine의 코드는 열어 보지 않음). 기대는 것은 출처만 밝히면 되는 것들:
+DXVK 1.10.3의 Vulkan 바탕, DXBC 컴파일러, DXGI 스왑체인 (zlib), 마이크로소프트의 DirectX-Headers (MIT, D3D12 선언),
+dxil-spirv (MIT, 셰이더 모델 6).
+
+- **구조** (`third_party/dxvk-proxima/d3d12/`): `build.sh`가 DXVK 나무 안 (`src/d3d12`)에 넣어 함께 빌드, 주소 `0xC4400000`.
+  - 장치 (`d3d12_device.cpp`): 자원은 DXVK 버퍼와 이미지 (업로드·읽기 힙은 CPU가 보는 메모리라 `Map`이 바로 그 주소), 버퍼마다
+    가짜 GPU 주소를 주고 주소로 버퍼를 찾음 (꼭짓점·인덱스·상수 버퍼 뷰), 서술자 힙은 서술자 배열 (GPU 핸들은 CPU 핸들과 같은 주소),
+    SRV·UAV·RTV·DSV·CBV·샘플러, `GetCopyableFootprints`, `CheckFeatureSupport` (기능 수준 11_1까지, 셰이더 모델 5.1).
+  - 루트 시그니처: D3D12의 바이너리 꼴 (DXBC 묶음 안의 `RTS0`, 1.0·1.1)을 쓰고 읽음. 셰이더에 묻어 온 루트 시그니처도 같은 꼴.
+    레지스터 (공간 0)를 DXVK가 DXBC 셰이더에 쓰는 묶음 자리로 옮겨서, 표·루트 상수·루트 CBV/SRV/UAV·고정 샘플러를 그리기마다 묶음.
+  - 명령 리스트 (`d3d12_cmd.cpp`)는 할 일을 적어 두었다가 큐가 실행할 때 DXVK 문맥에서 다시 돌림. 서술자는 그때 읽음 (D3D12 규칙).
+    장벽은 DXVK가 스스로 맞추므로 비워 둠. 울타리는 DXVK 신호로 (`SetEventOnCompletion`, CPU `Signal`, 큐 `Signal`·`Wait`).
+  - 스왑체인 (`d3d12_swapchain.cpp`): 큐가 DXVK DXGI의 스왑체인 공장을 내주고, 버퍼 N개를 돌려 가며 (flip) 보여 줌.
+  - 셰이더 모델 6 (`d3d12_dxil.cpp`): DXIL은 dxil-spirv로 SPIR-V를 만들고 같은 묶음 자리를 씀. 꼭짓점 입력과 단계 사이 값은 이름으로
+    맞춤. 빌드는 되지만 시험하지 못함: 여기서는 DXIL을 만들 컴파일러를 쓸 수 없음 (깃허브 릴리스가 막혔고, NuGet의 dxc는
+    윈도우용이라 ole32·oleaut32·advapi32가 있어야 Proxima에서 돎).
+- `third_party/dxil-spirv-proxima/build.sh`: dxil-spirv를 mingw 정적 라이브러리로 (소스는 고치지 않음, DXBC 길은 뺌).
+- 시험 `win/tests/d3d12test.c` (셰이더는 d3dtest처럼 SM4 바이트코드): 창 없이 두 번 그려 읽기 (꼭짓점 색, 그다음 루트 상수 색
+  0.25·0.5·0.75가 `ffbf8040`으로), 25개 통과 (1·4코어). 창에서: 버퍼 2개 flip 스왑체인, 1500프레임 58초 (QEMU 4코어, 480×312,
+  초당 약 26, D3D11은 32).
+- 아직: 기하·테셀레이션 셰이더 (SwiftShader에 없음), 힙과 그 안의 자원 (`CreateHeap`·`CreatePlacedResource`), 쿼리, 간접 그리기
+  (`ExecuteIndirect`), 셰이더 안의 서술자 배열과 레지스터 공간 1 이상 (셰이더 모델 5.1·6의 bindless), UAV 카운터, `ID3D12Device1` 이후
+  인터페이스. 실제 게임은 대부분 이 중 몇 가지와 셰이더 모델 6을 씀.
+
 ## 다음 단계
 
-1. 윈도우 층 (75단계 다음): DirectX 12, 기하·테셀레이션 셰이더, 소리, XInput, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+1. 윈도우 층 (77단계 다음): DirectX 12의 나머지 (힙, 쿼리, 간접 그리기, bindless, DXIL 시험), 기하·테셀레이션 셰이더, 소리, XInput, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
    우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,

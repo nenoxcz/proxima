@@ -13,3 +13,11 @@ changes, each marked `// proxima:` in the source, and `proxima.diff` shows them 
 - The reason Vulkan refuses the device is logged.
 
 `build.sh` clones the tag, runs `patch.py` and builds with mingw-w64 (`build-win64.txt`).
+
+## Proxima's Direct3D 12 (stage 77)
+
+`d3d12/` is Proxima's own `d3d12.dll`, written for Proxima without looking at vkd3d-proton or Wine.
+`patch.py` copies it into the DXVK tree (`src/d3d12`) so it can use DXVK's Vulkan back end, its DXBC
+compiler and its DXGI swap chain. Linked at 0xC4400000. The D3D12 declarations come from Microsoft's
+[DirectX-Headers](https://github.com/microsoft/DirectX-Headers) (MIT, `LICENSE.DirectX-Headers`),
+Shader Model 6 shaders go through dxil-spirv (`../dxil-spirv-proxima`).

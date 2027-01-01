@@ -81,3 +81,22 @@ for path, name, base in [("src/dxgi/meson.build", "dxgi_dll", "0xC2800000"),
     if t[j:j + len(line)] != line:
         t = t[:j] + line + t[j:]
     open(p, "w").write(t)
+
+# Stage 77: Proxima's own Direct3D 12 (third_party/dxvk-proxima/d3d12, written for Proxima)
+# is built inside this tree so it can use DXVK's back end, DXBC compiler and DXGI swap chain.
+# The D3D12 declarations come from Microsoft's DirectX-Headers (MIT), passed as argv[2];
+# argv[3] and argv[4] are dxil-spirv's source folder and the library its build.sh made.
+if len(sys.argv) > 4:
+    import os, shutil
+    here = os.path.dirname(os.path.abspath(__file__))
+    dst = src + "/src/d3d12"
+    os.makedirs(dst, exist_ok=True)
+    for name in sorted(os.listdir(here + "/d3d12")):
+        shutil.copyfile(here + "/d3d12/" + name, dst + "/" + name)
+    mb = open(dst + "/meson.build").read()
+    mb = ("proxima_dx_headers = '%s'\nproxima_dxil_src = '%s'\nproxima_dxil_lib = '%s'\n"
+          % (os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), os.path.abspath(sys.argv[4]))) + mb
+    open(dst + "/meson.build", "w").write(mb)
+    edit("src/meson.build", [(
+        "if get_option('enable_d3d10')\n",
+        "if get_option('enable_d3d11')\n  subdir('d3d12')  # proxima: stage 77\nendif\n\nif get_option('enable_d3d10')\n")])

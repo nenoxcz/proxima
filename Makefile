@@ -344,6 +344,11 @@ $(BUILD)/win/D3D11.DLL: $(DXVK_WIN)/src/d3d11/d3d11.dll $(BUILD)/win/NTDLL.DLL
 	cp $< $@
 $(BUILD)/win/D3D9.DLL: $(DXVK_WIN)/src/d3d9/d3d9.dll $(BUILD)/win/NTDLL.DLL
 	cp $< $@
+# Stage 77: Proxima's own Direct3D 12 (third_party/dxvk-proxima/d3d12), built by the same script
+WIN_DLLS += $(if $(wildcard $(DXVK_WIN)/src/d3d12/d3d12.dll),$(BUILD)/win/D3D12.DLL)
+$(DXVK_WIN)/src/d3d12/d3d12.dll: ;
+$(BUILD)/win/D3D12.DLL: $(DXVK_WIN)/src/d3d12/d3d12.dll $(BUILD)/win/NTDLL.DLL
+	cp $< $@
 $(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c win/gdi32.c win/user32.c win/msimg32.c win/pxgui.h win/font8.h abi/pxwnd.h
 	sh win/build.sh $(BUILD)/win
 # Stage 67: MSVCP140.DLL from Microsoft's STL (third_party/msstl, Apache-2.0 WITH
