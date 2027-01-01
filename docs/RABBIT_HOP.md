@@ -3109,9 +3109,28 @@ dxil-spirv (MIT, 셰이더 모델 6).
 - 빌드 기계의 데스크톱 시험판 (`user/desk/host`)에서: 200 MB 파일을 폴더로 끌어 복사, 원본과 같음 (cmp).
 - 아직: 옮기기 (지금은 복사만), 여러 파일을 한 번에 고르기, 압축·변환 같은 파일 일, 다른 컴퓨터로 보내기.
 
+## 79단계: DirectX 12의 나머지 (Heap Hop)
+
+사용자가 "Yes"로 DirectX 12의 나머지를 고름. 77단계의 `d3d12.dll`에 게임이 흔히 쓰는 것들을 더함 (같은 규칙: LGPL 없이, DXVK 바탕).
+
+- **힙과 놓인 자원**: `CreateHeap`, `CreatePlacedResource` (`Heap1`도). 놓인 자원은 힙의 종류와 플래그대로 제 메모리를 받음.
+  D3D12에서 같은 메모리를 나눠 쓰는 (aliasing) 자원은 그때 내용이 정해져 있지 않으므로 이렇게 해도 규칙에 맞음 (메모리만 더 씀).
+- **쿼리**: 타임스탬프 (복사 큐 것도), 가려짐 (샘플 수, 있음/없음), 파이프라인 통계. `ResolveQueryData`는 그때까지의 일을 끝낸 뒤
+  값을 읽어 그 뒤의 명령과 같은 순서로 버퍼에 씀. `GetTimestampFrequency`는 장치의 실제 틱.
+- **`ExecuteIndirect`**: 그리기 하나나 디스패치 하나뿐인 시그니처는 GPU가 버퍼를 직접 읽음 (개수 버퍼는 장치가 지원하면 GPU가).
+  그 밖 (그리기마다 루트 상수·루트 뷰·꼭짓점·인덱스 버퍼가 바뀜, 개수 있는 디스패치)은 앞의 일을 끝내고 버퍼를 읽어 하나씩 돌림.
+- **새 인터페이스**: `ID3D12Device1`~`5` (`CreatePipelineState`의 파이프라인 스트림, `CreateCommandList1`, 여러 울타리 기다리기,
+  `EnqueueMakeResident`, `GetResourceAllocationInfo1`), `ID3D12GraphicsCommandList1`~`4` (렌더 패스: 시작 때 지우기·끝날 때 resolve,
+  `WriteBufferImmediate`, 깊이 범위, 부분 resolve). 레이 트레이싱, 메시 셰이더, 메타 명령은 "없음"이라고 정직하게 답함
+  (`CheckFeatureSupport` OPTIONS1~7, ARCHITECTURE1 등도 실제 값으로).
+- 시험 `win/tests/d3d12test.c`에 더함: 스트림 파이프라인, 힙에 놓은 꼭짓점 버퍼, 쿼리 (가려짐 860 샘플 = 칠한 점 860), 간접 그리기
+  (GPU 길, 루트 상수+그리기와 개수 버퍼의 CPU 길), 렌더 패스 지우기, 즉시 쓰기. QEMU 4코어 44/44.
+- 아직: 셰이더 안의 서술자 배열과 레지스터 공간 1 이상 (bindless), UAV 카운터, 기하·테셀레이션, 셰이더 모델 6 시험 (컴파일러 없음),
+  레이 트레이싱·메시 셰이더 (SwiftShader에 없음).
+
 ## 다음 단계
 
-1. 윈도우 층 (77단계 다음): DirectX 12의 나머지 (힙, 쿼리, 간접 그리기, bindless, DXIL 시험), 기하·테셀레이션 셰이더, 소리, XInput, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+1. 윈도우 층 (79단계 다음): DirectX 12의 bindless와 DXIL 시험, 기하·테셀레이션 셰이더, 소리, XInput, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
    우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,

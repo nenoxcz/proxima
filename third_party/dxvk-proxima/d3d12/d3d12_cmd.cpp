@@ -31,6 +31,29 @@ namespace dxvk {
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     bool                 iaDirty = true;
     bool                 logged = false;
+    Rc<DxvkBuffer>       staging;          // stage 79: what the CPU reads back (indirect arguments)
+    VkDeviceSize         stagingSize = 0;
+
+    // everything recorded so far, done: the CPU can look at the results
+    void finishAll() {
+      ctx->flushCommandList();
+      device->dxvk()->waitForIdle();
+    }
+    const uint8_t* readBack(const DxvkBufferSlice& src, VkDeviceSize size) {
+      if (size > stagingSize) {
+        DxvkBufferCreateInfo info;
+        info.size = std::max<VkDeviceSize>(align(size, 65536), 65536);
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+        info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        staging = device->dxvk()->createBuffer(info,
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        stagingSize = info.size;
+      }
+      ctx->copyBuffer(staging, 0, src.buffer(), src.offset(), size);
+      finishAll();
+      return static_cast<const uint8_t*>(staging->mapPtr(0));
+    }
 
     void reset() {
       root[0] = root[1] = nullptr;
@@ -202,7 +225,9 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D12CommandList::QueryInterface(REFIID riid, void** ppv) {
-    return childQuery(riid, ppv, { __uuidof(ID3D12CommandList), __uuidof(ID3D12GraphicsCommandList) });
+    return childQuery(riid, ppv, { __uuidof(ID3D12CommandList), __uuidof(ID3D12GraphicsCommandList),
+      __uuidof(ID3D12GraphicsCommandList1), __uuidof(ID3D12GraphicsCommandList2), __uuidof(ID3D12GraphicsCommandList3),
+      __uuidof(ID3D12GraphicsCommandList4) });
   }
 
   void D3D12CommandList::unsupported(const char* what) {
@@ -579,6 +604,294 @@ namespace dxvk {
     });
   }
 
+
+  // ================================================================ stage 79: queries
+  void STDMETHODCALLTYPE D3D12CommandList::BeginQuery(ID3D12QueryHeap* pHeap, D3D12_QUERY_TYPE type, UINT i) {
+    auto* h = static_cast<D3D12QueryHeap*>(pHeap);
+    if (!h || type == D3D12_QUERY_TYPE_TIMESTAMP) return;
+    Rc<DxvkGpuQuery> q = h->query(i);
+    if (q == nullptr) return;
+    Com<D3D12QueryHeap, false> keep = h;
+    record([q, keep] (D3D12ReplayState& s) { s.ctx->beginQuery(q); });
+  }
+
+  void STDMETHODCALLTYPE D3D12CommandList::EndQuery(ID3D12QueryHeap* pHeap, D3D12_QUERY_TYPE type, UINT i) {
+    auto* h = static_cast<D3D12QueryHeap*>(pHeap);
+    if (!h) return;
+    Rc<DxvkGpuQuery> q = h->query(i);
+    if (q == nullptr) return;
+    Com<D3D12QueryHeap, false> keep = h;
+    bool ts = type == D3D12_QUERY_TYPE_TIMESTAMP;
+    record([q, keep, ts, i] (D3D12ReplayState& s) {
+      if (ts) s.ctx->writeTimestamp(q); else s.ctx->endQuery(q);
+      keep->markUsed(i);
+    });
+  }
+
+  // The results go into a buffer on the GPU's time line: the work before is done
+  // first, then the numbers are read and written in with the commands that follow.
+  void STDMETHODCALLTYPE D3D12CommandList::ResolveQueryData(ID3D12QueryHeap* pHeap, D3D12_QUERY_TYPE type, UINT start, UINT n,
+      ID3D12Resource* pDst, UINT64 offset) {
+    auto* h = static_cast<D3D12QueryHeap*>(pHeap);
+    auto* d = static_cast<D3D12Resource*>(pDst);
+    if (!h || !d || d->buffer() == nullptr || !n) return;
+    Com<D3D12QueryHeap, false> keep = h;
+    Rc<DxvkBuffer> dst = d->buffer();
+    uint64_t freq = m_device->timestampFrequency();
+    record([keep, dst, type, start, n, offset, freq] (D3D12ReplayState& s) {
+      bool stats = type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+      size_t each = stats ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) : sizeof(UINT64);
+      std::vector<uint8_t> out(each * n, 0);
+      s.finishAll();
+      for (UINT k = 0; k < n; k++) {
+        UINT i = start + k;
+        Rc<DxvkGpuQuery> q = keep->query(i);
+        if (q == nullptr || !keep->used(i)) continue;
+        DxvkQueryData data = { };
+        DxvkGpuQueryStatus st = q->getData(data);
+        for (int tries = 0; st == DxvkGpuQueryStatus::Pending && tries < 1000; tries++) {
+          Sleep(1);
+          st = q->getData(data);
+        }
+        if (st != DxvkGpuQueryStatus::Available) continue;
+        uint8_t* o = out.data() + each * k;
+        if (stats) std::memcpy(o, &data.statistic, std::min(each, sizeof(data.statistic)));
+        else {
+          UINT64 v = type == D3D12_QUERY_TYPE_TIMESTAMP ? data.timestamp.time
+                   : type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ? (data.occlusion.samplesPassed ? 1 : 0)
+                   : data.occlusion.samplesPassed;
+          std::memcpy(o, &v, sizeof v);
+        }
+      }
+      (void)freq;
+      for (size_t at = 0; at < out.size(); at += 65536) {
+        size_t len = std::min<size_t>(65536, out.size() - at);
+        s.ctx->updateBuffer(dst, offset + at, len, out.data() + at);
+      }
+    });
+  }
+
+  // ================================================================ stage 79: indirect work
+  // A signature with one draw or dispatch goes to the GPU as it is. Anything
+  // else (per-draw constants, views or buffers, or dispatches with a count) is
+  // read back after the work before it is done and played out here.
+  void STDMETHODCALLTYPE D3D12CommandList::ExecuteIndirect(ID3D12CommandSignature* pSig, UINT maxCount,
+      ID3D12Resource* pArgs, UINT64 argOffset, ID3D12Resource* pCount, UINT64 countOffset) {
+    auto* sig = static_cast<D3D12CommandSignature*>(pSig);
+    auto* ar = static_cast<D3D12Resource*>(pArgs);
+    auto* cr = static_cast<D3D12Resource*>(pCount);
+    if (!sig || !ar || ar->buffer() == nullptr || !maxCount) return;
+    Com<D3D12CommandSignature, false> keep = sig;
+    Rc<DxvkBuffer> args = ar->buffer();
+    Rc<DxvkBuffer> count = cr ? cr->buffer() : nullptr;
+    bool gpuCount = count != nullptr && m_device->indirectCount();
+    bool direct = sig->simple && (count == nullptr || (gpuCount && sig->last != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH));
+    int c = sig->last == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? 1 : 0;
+    D3D12Device* dev = m_device;
+    record([=] (D3D12ReplayState& s) {
+      UINT stride = keep->stride;
+      if (direct) {
+        DxvkBufferSlice a(args), n = count != nullptr ? DxvkBufferSlice(count) : DxvkBufferSlice();
+        s.ctx->bindDrawBuffers(a, n);
+        switch (keep->last) {
+          case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+            if (!s.prepareDraw()) return;
+            if (count != nullptr) s.ctx->drawIndirectCount(argOffset, countOffset, maxCount, stride);
+            else s.ctx->drawIndirect(argOffset, maxCount, stride);
+            break;
+          case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+            if (!s.prepareDraw()) return;
+            if (count != nullptr) s.ctx->drawIndexedIndirectCount(argOffset, countOffset, maxCount, stride);
+            else s.ctx->drawIndexedIndirect(argOffset, maxCount, stride);
+            break;
+          default:
+            if (!s.prepareDispatch()) return;
+            for (UINT i = 0; i < maxCount; i++) s.ctx->dispatchIndirect(argOffset + UINT64(i) * stride);
+            break;
+        }
+        return;
+      }
+      // read the arguments (and the count) back, then do each step here
+      UINT n = maxCount;
+      if (count != nullptr) {
+        const uint8_t* p = s.readBack(DxvkBufferSlice(count, countOffset, 4), 4);
+        UINT v;
+        std::memcpy(&v, p, 4);
+        n = std::min(n, v);
+      }
+      if (!n) return;
+      VkDeviceSize bytes = VkDeviceSize(stride) * (n - 1) + 64;
+      bytes = std::min(bytes, args->info().size - argOffset);
+      std::vector<uint8_t> copy(bytes);
+      std::memcpy(copy.data(), s.readBack(DxvkBufferSlice(args, argOffset, bytes), bytes), bytes);
+      D3D12RootSignature* rs = s.root[c];
+      for (UINT i = 0; i < n; i++) {
+        const uint8_t* p = copy.data() + size_t(i) * stride;
+        if (size_t(i) * stride >= copy.size()) break;
+        for (const D3D12_INDIRECT_ARGUMENT_DESC& a : keep->args) {
+          switch (a.Type) {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: {
+              UINT idx = a.Constant.RootParameterIndex, off = a.Constant.DestOffsetIn32BitValues, cnt = a.Constant.Num32BitValuesToSet;
+              if (idx < 64 && off < 64) {
+                cnt = std::min(cnt, 64 - off);
+                std::memcpy(&s.args[c].consts[idx][off], p, cnt * 4);
+                s.args[c].constDirty[idx] = true;
+              }
+              p += 4 * a.Constant.Num32BitValuesToSet;
+            } break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
+              UINT64 va;
+              std::memcpy(&va, p, 8);
+              p += 8;
+              UINT idx = a.ConstantBufferView.RootParameterIndex;
+              if (idx >= 64) break;
+              bool cbv = a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+              DxvkBufferSlice slice = dev->sliceVa(va, cbv ? 65536 : 0);
+              s.args[c].view[idx] = slice;
+              s.args[c].rootView[idx] = nullptr;
+              if (!cbv && slice.defined()) {
+                DxvkBufferViewCreateInfo v;
+                v.format = VK_FORMAT_R32_UINT;
+                v.rangeOffset = slice.offset();
+                v.rangeLength = slice.length() & ~VkDeviceSize(3);
+                if (v.rangeLength) s.args[c].rootView[idx] = dev->dxvk()->createBufferView(slice.buffer(), v);
+              }
+            } break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
+              D3D12_VERTEX_BUFFER_VIEW v;
+              std::memcpy(&v, p, sizeof v);
+              p += sizeof v;
+              s.ctx->bindVertexBuffer(a.VertexBuffer.Slot, dev->sliceVa(v.BufferLocation, v.SizeInBytes), v.StrideInBytes);
+            } break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: {
+              D3D12_INDEX_BUFFER_VIEW v;
+              std::memcpy(&v, p, sizeof v);
+              p += sizeof v;
+              s.ctx->bindIndexBuffer(dev->sliceVa(v.BufferLocation, v.SizeInBytes), v.Format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+            } break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: {
+              D3D12_DRAW_ARGUMENTS d;
+              std::memcpy(&d, p, sizeof d);
+              p += sizeof d;
+              if (d.VertexCountPerInstance && d.InstanceCount && s.prepareDraw())
+                s.ctx->draw(d.VertexCountPerInstance, d.InstanceCount, d.StartVertexLocation, d.StartInstanceLocation);
+            } break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: {
+              D3D12_DRAW_INDEXED_ARGUMENTS d;
+              std::memcpy(&d, p, sizeof d);
+              p += sizeof d;
+              if (d.IndexCountPerInstance && d.InstanceCount && s.prepareDraw())
+                s.ctx->drawIndexed(d.IndexCountPerInstance, d.InstanceCount, d.StartIndexLocation, d.BaseVertexLocation, d.StartInstanceLocation);
+            } break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: {
+              D3D12_DISPATCH_ARGUMENTS d;
+              std::memcpy(&d, p, sizeof d);
+              p += sizeof d;
+              if (d.ThreadGroupCountX && d.ThreadGroupCountY && d.ThreadGroupCountZ && s.prepareDispatch())
+                s.ctx->dispatch(d.ThreadGroupCountX, d.ThreadGroupCountY, d.ThreadGroupCountZ);
+            } break;
+            default: break;
+          }
+        }
+      }
+      (void)rs;
+    });
+  }
+
+  // ================================================================ stage 79: ID3D12GraphicsCommandList1 .. 4
+  void STDMETHODCALLTYPE D3D12CommandList::OMSetDepthBounds(FLOAT mn, FLOAT mx) {
+    DxvkDepthBounds b;
+    b.enableDepthBounds = !(mn <= 0.0f && mx >= 1.0f);
+    b.minDepthBounds = mn;
+    b.maxDepthBounds = mx;
+    if (!m_device->dxvk()->features().core.features.depthBounds) return;
+    record([b] (D3D12ReplayState& s) { s.ctx->setDepthBounds(b); });
+  }
+
+  void STDMETHODCALLTYPE D3D12CommandList::ResolveSubresourceRegion(ID3D12Resource* pDst, UINT dstSub, UINT dx, UINT dy,
+      ID3D12Resource* pSrc, UINT srcSub, D3D12_RECT* rect, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) {
+    auto* dr = static_cast<D3D12Resource*>(pDst);
+    auto* sr = static_cast<D3D12Resource*>(pSrc);
+    if (!dr || !sr || dr->image() == nullptr || sr->image() == nullptr) return;
+    if (mode != D3D12_RESOLVE_MODE_AVERAGE && mode != D3D12_RESOLVE_MODE_DECOMPRESS) { unsupported("resolve modes other than average"); return; }
+    Rc<DxvkImage> di = dr->image(), si = sr->image();
+    VkImageResolve region;
+    region.srcSubresource = sr->subresourceLayers(srcSub);
+    region.dstSubresource = dr->subresourceLayers(dstSub);
+    VkExtent3D ext = si->mipLevelExtent(region.srcSubresource.mipLevel);
+    region.srcOffset = { 0, 0, 0 };
+    if (rect) {
+      region.srcOffset = { int32_t(rect->left), int32_t(rect->top), 0 };
+      ext = { uint32_t(rect->right - rect->left), uint32_t(rect->bottom - rect->top), 1 };
+    }
+    region.dstOffset = { int32_t(dx), int32_t(dy), 0 };
+    region.extent = ext;
+    VkFormat vf = m_device->lookupFormat(format, DXGI_VK_FORMAT_MODE_COLOR).Format;
+    record([=] (D3D12ReplayState& s) { s.ctx->resolveImage(di, si, region, vf); });
+  }
+
+  void STDMETHODCALLTYPE D3D12CommandList::WriteBufferImmediate(UINT n, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* params,
+      const D3D12_WRITEBUFFERIMMEDIATE_MODE*) {
+    // the modes only say when the GPU writes: here every write is in command order
+    for (UINT i = 0; i < n; i++) {
+      DxvkBufferSlice slice = m_device->sliceVa(params[i].Dest, 4);
+      if (!slice.defined()) continue;
+      Rc<DxvkBuffer> b = slice.buffer();
+      VkDeviceSize off = slice.offset();
+      UINT32 v = params[i].Value;
+      record([b, off, v] (D3D12ReplayState& s) { s.ctx->updateBuffer(b, off, 4, &v); });
+    }
+  }
+
+  // A render pass: the targets are bound, cleared where it begins with a clear,
+  // and resolved where it ends with one.
+  void STDMETHODCALLTYPE D3D12CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts,
+      const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds, D3D12_RENDER_PASS_FLAGS) {
+    n = std::min(n, 8u);
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8> handles;
+    for (UINT i = 0; i < n; i++) handles[i] = rts[i].cpuDescriptor;
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = ds ? ds->cpuDescriptor : D3D12_CPU_DESCRIPTOR_HANDLE { 0 };
+    OMSetRenderTargets(n, n ? handles.data() : nullptr, FALSE, ds && dsv.ptr ? &dsv : nullptr);
+    m_rpResolves.clear();
+    for (UINT i = 0; i < n; i++) {
+      if (rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+        ClearRenderTargetView(rts[i].cpuDescriptor, rts[i].BeginningAccess.Clear.ClearValue.Color, 0, nullptr);
+      const auto& e = rts[i].EndingAccess;
+      if (e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && e.Resolve.pSrcResource && e.Resolve.pDstResource) {
+        for (UINT k = 0; k < e.Resolve.SubresourceCount; k++) {
+          PendingResolve r;
+          r.src = static_cast<D3D12Resource*>(e.Resolve.pSrcResource);
+          r.dst = static_cast<D3D12Resource*>(e.Resolve.pDstResource);
+          r.srcSub = e.Resolve.pSubresourceParameters[k].SrcSubresource;
+          r.dstSub = e.Resolve.pSubresourceParameters[k].DstSubresource;
+          r.format = e.Resolve.Format;
+          m_rpResolves.push_back(r);
+        }
+      }
+    }
+    if (ds && dsv.ptr) {
+      D3D12_CLEAR_FLAGS f = D3D12_CLEAR_FLAGS(0);
+      FLOAT depth = 0; UINT8 stencil = 0;
+      if (ds->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
+        f = D3D12_CLEAR_FLAGS(f | D3D12_CLEAR_FLAG_DEPTH);
+        depth = ds->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth;
+      }
+      if (ds->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
+        f = D3D12_CLEAR_FLAGS(f | D3D12_CLEAR_FLAG_STENCIL);
+        stencil = ds->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil;
+      }
+      if (f) ClearDepthStencilView(dsv, f, depth, stencil, 0, nullptr);
+    }
+  }
+
+  void STDMETHODCALLTYPE D3D12CommandList::EndRenderPass() {
+    for (const PendingResolve& r : m_rpResolves)
+      ResolveSubresource(r.dst.ptr(), r.dstSub, r.src.ptr(), r.srcSub, r.format);
+    m_rpResolves.clear();
+  }
+
   // ================================================================ queues
   D3D12CommandQueue::D3D12CommandQueue(D3D12Device* device, const D3D12_COMMAND_QUEUE_DESC& desc)
   : D3D12Child(device), m_desc(desc), m_state(new D3D12ReplayState()), m_factory(this) {
@@ -637,7 +950,7 @@ namespace dxvk {
 
   HRESULT STDMETHODCALLTYPE D3D12CommandQueue::GetTimestampFrequency(UINT64* f) {
     if (!f) return E_INVALIDARG;
-    *f = 1000000000ull;
+    *f = m_device->timestampFrequency();
     return S_OK;
   }
 

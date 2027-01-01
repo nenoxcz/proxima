@@ -132,6 +132,210 @@ static ID3D12Resource* make_buffer(D3D12_HEAP_TYPE type, UINT64 size) {
     return r;
 }
 
+
+// --- stage 79: heaps, queries, indirect work, newer interfaces ---------------------------
+typedef struct { ID3D12Resource *rt, *rb; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp; UINT64 total; D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+                 ID3D12RootSignature* root; UINT W, H; } target_t;
+static const float clear79[4] = { 0.1f, 0.1f, 0.15f, 1 };
+static void begin79(target_t* t, ID3D12PipelineState* pso, const D3D12_VERTEX_BUFFER_VIEW* vbv) {
+    ID3D12CommandAllocator_Reset(alloc);
+    ID3D12GraphicsCommandList_Reset(list, alloc, pso);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, t->root);
+    D3D12_VIEWPORT vp = { 0, 0, (float)t->W, (float)t->H, 0, 1 };
+    D3D12_RECT sr = { 0, 0, (LONG)t->W, (LONG)t->H };
+    ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
+    ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sr);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &t->rtv, FALSE, NULL);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(list, t->rtv, clear79, 0, NULL);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (vbv) ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, vbv);
+}
+// copy the picture out, run, and count: lit pixels, and the middle's colour
+static int end79(target_t* t, UINT* center) {
+    D3D12_TEXTURE_COPY_LOCATION dst = { t->rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+    dst.PlacedFootprint = t->fp;
+    D3D12_TEXTURE_COPY_LOCATION src = { t->rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+    ID3D12GraphicsCommandList_Close(list);
+    run_and_wait();
+    BYTE* m = NULL;
+    D3D12_RANGE rr = { 0, (SIZE_T)t->total };
+    if (FAILED(ID3D12Resource_Map(t->rb, 0, &rr, (void**)&m)) || !m) return -1;
+    int lit = 0;
+    for (UINT y = 0; y < t->H; y++)
+        for (UINT x = 0; x < t->W; x++)
+            if (((UINT*)(m + y * t->fp.Footprint.RowPitch))[x] != 0xFF261A1A) lit++;
+    if (center) *center = ((UINT*)(m + (t->H / 2) * t->fp.Footprint.RowPitch))[t->W / 2];
+    ID3D12Resource_Unmap(t->rb, 0, NULL);
+    return lit;
+}
+static int col_near(UINT c, int r, int g, int b) {
+    return abs((int)(c & 0xFF) - r) <= 2 && abs((int)((c >> 8) & 0xFF) - g) <= 2 && abs((int)((c >> 16) & 0xFF) - b) <= 2;
+}
+#define SO(T) __attribute__((aligned(8))) struct { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; T v; }
+static void stage79(target_t* t, ID3D12PipelineState* pso, ID3D12PipelineState* psoCb, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+                    const D3D12_VERTEX_BUFFER_VIEW* vbv, const float* cbColour) {
+    UINT c = 0;
+    int lit;
+    // newer interfaces
+    ID3D12Device2* dev2 = NULL;
+    ID3D12Device5* dev5 = NULL;
+    check(SUCCEEDED(ID3D12Device_QueryInterface(dev, &IID_ID3D12Device2, (void**)&dev2)) && dev2, "ID3D12Device2");
+    check(SUCCEEDED(ID3D12Device_QueryInterface(dev, &IID_ID3D12Device5, (void**)&dev5)) && dev5, "ID3D12Device5");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5;
+    check(SUCCEEDED(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5)) && o5.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
+          "OPTIONS5 answers: no ray tracing");
+    ID3D12GraphicsCommandList4* list4 = NULL;
+    check(SUCCEEDED(ID3D12GraphicsCommandList_QueryInterface(list, &IID_ID3D12GraphicsCommandList4, (void**)&list4)) && list4, "ID3D12GraphicsCommandList4");
+
+    // 1. a pipeline from a stream (ID3D12Device2::CreatePipelineState)
+    struct {
+        SO(ID3D12RootSignature*) root;
+        SO(D3D12_SHADER_BYTECODE) vs;
+        SO(D3D12_SHADER_BYTECODE) ps;
+        SO(D3D12_INPUT_LAYOUT_DESC) il;
+        SO(D3D12_PRIMITIVE_TOPOLOGY_TYPE) topo;
+        SO(D3D12_RT_FORMAT_ARRAY) rtf;
+        SO(D3D12_RASTERIZER_DESC) rs;
+    } stream;
+    memset(&stream, 0, sizeof stream);
+    stream.root.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE; stream.root.v = pd->pRootSignature;
+    stream.vs.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS; stream.vs.v = pd->VS;
+    stream.ps.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS; stream.ps.v = pd->PS;
+    stream.il.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT; stream.il.v = pd->InputLayout;
+    stream.topo.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY; stream.topo.v = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    stream.rtf.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS; stream.rtf.v.NumRenderTargets = 1; stream.rtf.v.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    stream.rs.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER; stream.rs.v = pd->RasterizerState;
+    D3D12_PIPELINE_STATE_STREAM_DESC sd = { sizeof stream, &stream };
+    ID3D12PipelineState* psoS = NULL;
+    check(dev2 && SUCCEEDED(ID3D12Device2_CreatePipelineState(dev2, &sd, &IID_ID3D12PipelineState, (void**)&psoS)) && psoS, "a pipeline from a stream");
+    if (psoS) {
+        begin79(t, psoS, vbv);
+        ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+        lit = end79(t, &c);
+        printf("D3D12TEST stream pipeline: lit %d, center %08x\n", lit, c);
+        check(lit > 500 && lit < 1500, "the stream's pipeline draws the triangle");
+    }
+
+    // 2. a heap, and a vertex buffer placed in it
+    D3D12_HEAP_DESC hdsc = { 65536, { D3D12_HEAP_TYPE_UPLOAD }, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+    ID3D12Heap* heap = NULL;
+    check(SUCCEEDED(ID3D12Device_CreateHeap(dev, &hdsc, &IID_ID3D12Heap, (void**)&heap)) && heap, "CreateHeap");
+    D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4096, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+    ID3D12Resource* placed = NULL;
+    check(heap && SUCCEEDED(ID3D12Device_CreatePlacedResource(dev, heap, 0, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&placed)) && placed,
+          "CreatePlacedResource");
+    if (placed) {
+        vtx_t* v = NULL;
+        ID3D12Resource_Map(placed, 0, NULL, (void**)&v);
+        if (v) triangle(v, 0);
+        D3D12_VERTEX_BUFFER_VIEW pv = { ID3D12Resource_GetGPUVirtualAddress(placed), sizeof(vtx_t) * 3, sizeof(vtx_t) };
+        begin79(t, pso, &pv);
+        ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+        lit = end79(t, &c);
+        printf("D3D12TEST placed buffer: lit %d\n", lit);
+        check(lit > 500 && lit < 1500, "a placed vertex buffer draws");
+    }
+
+    // 3. queries: two timestamps around an occlusion query
+    D3D12_QUERY_HEAP_DESC qtd = { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0 }, qod = { D3D12_QUERY_HEAP_TYPE_OCCLUSION, 1, 0 };
+    ID3D12QueryHeap *qts = NULL, *qocc = NULL;
+    check(SUCCEEDED(ID3D12Device_CreateQueryHeap(dev, &qtd, &IID_ID3D12QueryHeap, (void**)&qts)) && qts, "a timestamp query heap");
+    check(SUCCEEDED(ID3D12Device_CreateQueryHeap(dev, &qod, &IID_ID3D12QueryHeap, (void**)&qocc)) && qocc, "an occlusion query heap");
+    ID3D12Resource* qrb = make_buffer(D3D12_HEAP_TYPE_READBACK, 256);
+    if (qts && qocc && qrb) {
+        begin79(t, pso, vbv);
+        ID3D12GraphicsCommandList_EndQuery(list, qts, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        ID3D12GraphicsCommandList_BeginQuery(list, qocc, D3D12_QUERY_TYPE_OCCLUSION, 0);
+        ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+        ID3D12GraphicsCommandList_EndQuery(list, qocc, D3D12_QUERY_TYPE_OCCLUSION, 0);
+        ID3D12GraphicsCommandList_EndQuery(list, qts, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, qts, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, qrb, 0);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, qocc, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, qrb, 16);
+        lit = end79(t, &c);
+        UINT64* q = NULL;
+        D3D12_RANGE rr = { 0, 24 };
+        ID3D12Resource_Map(qrb, 0, &rr, (void**)&q);
+        UINT64 freq = 0;
+        ID3D12CommandQueue_GetTimestampFrequency(queue, &freq);
+        if (q) {
+            printf("D3D12TEST queries: samples %llu (lit %d), timestamps %llu .. %llu at %llu a second\n", (unsigned long long)q[2], lit,
+                   (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)freq);
+            check(q[2] > 500 && q[2] <= (UINT64)t->W * t->H, "the occlusion query counts the triangle's samples");
+            check(q[1] >= q[0] && q[0] > 0 && freq > 0, "timestamps go forward");
+            ID3D12Resource_Unmap(qrb, 0, NULL);
+        } else check(0, "Map the query results");
+    }
+
+    // 4. ExecuteIndirect: one draw, read by the GPU itself
+    D3D12_INDIRECT_ARGUMENT_DESC ad[2];
+    memset(ad, 0, sizeof ad);
+    ad[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    D3D12_COMMAND_SIGNATURE_DESC csd = { 16, 1, ad, 0 };
+    ID3D12CommandSignature* sigDraw = NULL;
+    check(SUCCEEDED(ID3D12Device_CreateCommandSignature(dev, &csd, NULL, &IID_ID3D12CommandSignature, (void**)&sigDraw)) && sigDraw, "a draw command signature");
+    ID3D12Resource* argb = make_buffer(D3D12_HEAP_TYPE_UPLOAD, 256);
+    UINT* args = NULL;
+    if (argb) ID3D12Resource_Map(argb, 0, NULL, (void**)&args);
+    if (sigDraw && args) {
+        UINT d[4] = { 3, 1, 0, 0 };
+        memcpy(args, d, sizeof d);
+        begin79(t, pso, vbv);
+        ID3D12GraphicsCommandList_ExecuteIndirect(list, sigDraw, 1, argb, 0, NULL, 0);
+        lit = end79(t, &c);
+        printf("D3D12TEST ExecuteIndirect draw: lit %d\n", lit);
+        check(lit > 500 && lit < 1500, "ExecuteIndirect draws the triangle");
+    }
+    // 5. root constants then a draw, with a count: played from the CPU
+    ad[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    ad[0].Constant.RootParameterIndex = 0;
+    ad[0].Constant.DestOffsetIn32BitValues = 0;
+    ad[0].Constant.Num32BitValuesToSet = 4;
+    ad[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    D3D12_COMMAND_SIGNATURE_DESC csd2 = { 32, 2, ad, 0 };
+    ID3D12CommandSignature* sigCd = NULL;
+    check(SUCCEEDED(ID3D12Device_CreateCommandSignature(dev, &csd2, t->root, &IID_ID3D12CommandSignature, (void**)&sigCd)) && sigCd,
+          "a constants-and-draw command signature");
+    if (sigCd && args) {
+        memcpy(args, cbColour, 16);
+        UINT d[4] = { 3, 1, 0, 0 };
+        memcpy(args + 4, d, sizeof d);
+        memset(args + 8, 0, 32);      // a second step with no vertices
+        args[48] = 1;                 // the count: one of the (up to) four steps
+        begin79(t, psoCb, vbv);
+        ID3D12GraphicsCommandList_ExecuteIndirect(list, sigCd, 4, argb, 0, argb, 192);
+        lit = end79(t, &c);
+        printf("D3D12TEST ExecuteIndirect constants + draw: lit %d, center %08x\n", lit, c);
+        check(lit > 500 && lit < 1500 && col_near(c, 64, 128, 191), "ExecuteIndirect sets root constants for its draw");
+    }
+
+    // 6. a render pass that clears, and WriteBufferImmediate
+    if (list4) {
+        ID3D12CommandAllocator_Reset(alloc);
+        ID3D12GraphicsCommandList_Reset(list, alloc, pso);
+        D3D12_RENDER_PASS_RENDER_TARGET_DESC rp;
+        memset(&rp, 0, sizeof rp);
+        rp.cpuDescriptor = t->rtv;
+        rp.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+        rp.BeginningAccess.Clear.ClearValue.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rp.BeginningAccess.Clear.ClearValue.Color[1] = 1.0f;
+        rp.BeginningAccess.Clear.ClearValue.Color[3] = 1.0f;
+        rp.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+        ID3D12GraphicsCommandList4_BeginRenderPass(list4, 1, &rp, NULL, D3D12_RENDER_PASS_FLAG_NONE);
+        ID3D12GraphicsCommandList4_EndRenderPass(list4);
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER wp = { ID3D12Resource_GetGPUVirtualAddress(qrb) + 64, 0x12345678 };
+        ID3D12GraphicsCommandList4_WriteBufferImmediate(list4, 1, &wp, NULL);
+        end79(t, &c);
+        printf("D3D12TEST render pass clear: center %08x\n", c);
+        check(col_near(c, 0, 255, 0), "BeginRenderPass clears to green");
+        UINT* q = NULL;
+        D3D12_RANGE rr = { 64, 68 };
+        ID3D12Resource_Map(qrb, 0, &rr, (void**)&q);
+        check(q && q[16] == 0x12345678, "WriteBufferImmediate writes its value");
+        if (q) ID3D12Resource_Unmap(qrb, 0, NULL);
+    }
+}
+
 int main(int argc, char** argv) {
     int frames = (argc > 2 && !strcmp(argv[1], "win")) ? atoi(argv[2]) : 0;
     HRESULT hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev);
@@ -291,6 +495,10 @@ int main(int argc, char** argv) {
                 ID3D12Resource_Unmap(rb, 0, NULL);
             }
         }
+        target_t t = { rt, rb, fp, total, rtvBase, root, W, H };
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd0 = pd;
+        pd0.PS.pShaderBytecode = psb; pd0.PS.BytecodeLength = psn;
+        stage79(&t, pso, psoCb, &pd0, &vbv, cbColour);
     } else {
         WNDCLASSA wc = { 0 };
         wc.lpfnWndProc = wproc;

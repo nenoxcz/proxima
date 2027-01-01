@@ -118,6 +118,47 @@ namespace dxvk {
     UINT64                m_va = 0;
   };
 
+  // ---------------------------------------------------------------- heaps (stage 79)
+  // A heap keeps its description; a resource placed in it gets memory of its own.
+  // D3D12 lets placed resources share memory (aliasing), and content is undefined
+  // whenever that happens, so a resource with its own memory behaves as allowed;
+  // it only uses more of it.
+  class D3D12Heap : public D3D12Child<ID3D12Heap> {
+  public:
+    D3D12Heap(D3D12Device* device, const D3D12_HEAP_DESC& desc) : D3D12Child(device), m_desc(desc) { }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv);
+    D3D12_HEAP_DESC* STDMETHODCALLTYPE GetDesc(D3D12_HEAP_DESC* ret) { *ret = m_desc; return ret; }
+    const D3D12_HEAP_DESC& desc() const { return m_desc; }
+  private:
+    D3D12_HEAP_DESC m_desc;
+  };
+
+  // A query heap is a row of DXVK queries (occlusion, timestamps, pipeline statistics).
+  class D3D12QueryHeap : public D3D12Child<ID3D12QueryHeap> {
+  public:
+    D3D12QueryHeap(D3D12Device* device, const D3D12_QUERY_HEAP_DESC& desc);
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv);
+    const D3D12_QUERY_HEAP_DESC& desc() const { return m_desc; }
+    Rc<DxvkGpuQuery> query(UINT i) const { return i < m_queries.size() ? m_queries[i] : nullptr; }
+    bool used(UINT i) const { return i < m_used.size() && m_used[i]; }
+    void markUsed(UINT i) { if (i < m_used.size()) m_used[i] = true; }
+  private:
+    D3D12_QUERY_HEAP_DESC          m_desc;
+    std::vector<Rc<DxvkGpuQuery>>  m_queries;
+    std::vector<bool>              m_used;
+  };
+
+  // A command signature: what ExecuteIndirect finds at each step of its buffer.
+  class D3D12CommandSignature : public D3D12Child<ID3D12CommandSignature> {
+  public:
+    D3D12CommandSignature(D3D12Device* device, const D3D12_COMMAND_SIGNATURE_DESC& desc);
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv);
+    UINT stride = 0;
+    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> args;
+    D3D12_INDIRECT_ARGUMENT_TYPE last = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    bool simple = false;      // one draw or dispatch and nothing else: the GPU can read it itself
+  };
+
   // ---------------------------------------------------------------- root signature
   struct D3D12RootRange {
     D3D12_DESCRIPTOR_RANGE_TYPE type;
@@ -199,7 +240,7 @@ namespace dxvk {
     D3D12_COMMAND_LIST_TYPE m_type;
   };
 
-  class D3D12CommandList : public D3D12Child<ID3D12GraphicsCommandList> {
+  class D3D12CommandList : public D3D12Child<ID3D12GraphicsCommandList4> {
   public:
     D3D12CommandList(D3D12Device* device, D3D12_COMMAND_LIST_TYPE type, ID3D12PipelineState* initial);
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv);
@@ -247,14 +288,32 @@ namespace dxvk {
     void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource*, const UINT Values[4], UINT, const D3D12_RECT*);
     void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource*, const FLOAT Values[4], UINT, const D3D12_RECT*);
     void STDMETHODCALLTYPE DiscardResource(ID3D12Resource*, const D3D12_DISCARD_REGION*) { }
-    void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT) { unsupported("BeginQuery"); }
-    void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT) { unsupported("EndQuery"); }
-    void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT, UINT, ID3D12Resource*, UINT64) { unsupported("ResolveQueryData"); }
+    void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap* pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index);
+    void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap* pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index);
+    void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap* pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, ID3D12Resource* pDestinationBuffer, UINT64 AlignedDestinationBufferOffset);
     void STDMETHODCALLTYPE SetPredication(ID3D12Resource*, UINT64, D3D12_PREDICATION_OP) { }
     void STDMETHODCALLTYPE SetMarker(UINT, const void*, UINT) { }
     void STDMETHODCALLTYPE BeginEvent(UINT, const void*, UINT) { }
     void STDMETHODCALLTYPE EndEvent() { }
-    void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64) { unsupported("ExecuteIndirect"); }
+    void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature* pCommandSignature, UINT MaxCommandCount, ID3D12Resource* pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource* pCountBuffer, UINT64 CountBufferOffset);
+    // ID3D12GraphicsCommandList1 .. 4 (stage 79)
+    void STDMETHODCALLTYPE AtomicCopyBufferUINT(ID3D12Resource* pDst, UINT64 DstOffset, ID3D12Resource* pSrc, UINT64 SrcOffset, UINT, ID3D12Resource* const*, const D3D12_SUBRESOURCE_RANGE_UINT64*) { CopyBufferRegion(pDst, DstOffset, pSrc, SrcOffset, 4); }
+    void STDMETHODCALLTYPE AtomicCopyBufferUINT64(ID3D12Resource* pDst, UINT64 DstOffset, ID3D12Resource* pSrc, UINT64 SrcOffset, UINT, ID3D12Resource* const*, const D3D12_SUBRESOURCE_RANGE_UINT64*) { CopyBufferRegion(pDst, DstOffset, pSrc, SrcOffset, 8); }
+    void STDMETHODCALLTYPE OMSetDepthBounds(FLOAT Min, FLOAT Max);
+    void STDMETHODCALLTYPE SetSamplePositions(UINT, UINT, D3D12_SAMPLE_POSITION*) { unsupported("SetSamplePositions"); }
+    void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource* pDst, UINT DstSub, UINT DstX, UINT DstY, ID3D12Resource* pSrc, UINT SrcSub, D3D12_RECT* pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE Mode);
+    void STDMETHODCALLTYPE SetViewInstanceMask(UINT) { }
+    void STDMETHODCALLTYPE WriteBufferImmediate(UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* pParams, const D3D12_WRITEBUFFERIMMEDIATE_MODE* pModes);
+    void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession*) { }
+    void STDMETHODCALLTYPE BeginRenderPass(UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC* pRenderTargets, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags);
+    void STDMETHODCALLTYPE EndRenderPass();
+    void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand*, const void*, SIZE_T) { unsupported("meta commands"); }
+    void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand*, const void*, SIZE_T) { unsupported("meta commands"); }
+    void STDMETHODCALLTYPE BuildRaytracingAccelerationStructure(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*, UINT, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*) { unsupported("ray tracing"); }
+    void STDMETHODCALLTYPE EmitRaytracingAccelerationStructurePostbuildInfo(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*, UINT, const D3D12_GPU_VIRTUAL_ADDRESS*) { unsupported("ray tracing"); }
+    void STDMETHODCALLTYPE CopyRaytracingAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) { unsupported("ray tracing"); }
+    void STDMETHODCALLTYPE SetPipelineState1(ID3D12StateObject*) { unsupported("ray tracing"); }
+    void STDMETHODCALLTYPE DispatchRays(const D3D12_DISPATCH_RAYS_DESC*) { unsupported("ray tracing"); }
 
     const std::vector<D3D12Cmd>& commands() const { return m_cmds; }
     bool closed() const { return m_closed; }
@@ -271,6 +330,8 @@ namespace dxvk {
     void setConstants(bool compute, UINT index, UINT count, const void* data, UINT offset);
     void setRootView(bool compute, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va, bool cbv);
     void unsupported(const char* what);
+    struct PendingResolve { Com<D3D12Resource, false> src, dst; UINT srcSub, dstSub; DXGI_FORMAT format; };
+    std::vector<PendingResolve> m_rpResolves;   // done when the render pass ends
   };
 
   // ---------------------------------------------------------------- queue
@@ -320,7 +381,7 @@ namespace dxvk {
   };
 
   // ---------------------------------------------------------------- device
-  class D3D12Device : public D3D12Object<ID3D12Device> {
+  class D3D12Device : public D3D12Object<ID3D12Device5> {
   public:
     D3D12Device(IDXGIAdapter* adapter, const Rc<DxvkInstance>& instance,
       const Rc<DxvkAdapter>& dxvkAdapter, const Rc<DxvkDevice>& device, D3D_FEATURE_LEVEL fl);
@@ -347,8 +408,8 @@ namespace dxvk {
     D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* ret, UINT visibleMask, UINT numResourceDescs, const D3D12_RESOURCE_DESC* pResourceDescs);
     D3D12_HEAP_PROPERTIES* STDMETHODCALLTYPE GetCustomHeapProperties(D3D12_HEAP_PROPERTIES* ret, UINT nodeMask, D3D12_HEAP_TYPE heapType);
     HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES* pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialResourceState, const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riidResource, void** ppvResource);
-    HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC*, REFIID, void**) { return notImpl("CreateHeap"); }
-    HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**) { return notImpl("CreatePlacedResource"); }
+    HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC* pDesc, REFIID riid, void** ppvHeap);
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap* pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid, void** ppvResource);
     HRESULT STDMETHODCALLTYPE CreateReservedResource(const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**) { return notImpl("CreateReservedResource"); }
     HRESULT STDMETHODCALLTYPE CreateSharedHandle(ID3D12DeviceChild*, const SECURITY_ATTRIBUTES*, DWORD, LPCWSTR, HANDLE*) { return notImpl("CreateSharedHandle"); }
     HRESULT STDMETHODCALLTYPE OpenSharedHandle(HANDLE, REFIID, void**) { return notImpl("OpenSharedHandle"); }
@@ -358,14 +419,38 @@ namespace dxvk {
     HRESULT STDMETHODCALLTYPE CreateFence(UINT64 InitialValue, D3D12_FENCE_FLAGS Flags, REFIID riid, void** ppFence);
     HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() { return m_dxvkDevice->getDeviceStatus() == VK_SUCCESS ? S_OK : DXGI_ERROR_DEVICE_HUNG; }
     void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC* pResourceDesc, UINT FirstSubresource, UINT NumSubresources, UINT64 BaseOffset, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* pLayouts, UINT* pNumRows, UINT64* pRowSizeInBytes, UINT64* pTotalBytes);
-    HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC*, REFIID, void**) { return notImpl("CreateQueryHeap"); }
+    HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC* pDesc, REFIID riid, void** ppvHeap);
     HRESULT STDMETHODCALLTYPE SetStablePowerState(BOOL) { return S_OK; }
-    HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**) { return notImpl("CreateCommandSignature"); }
+    HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC* pDesc, ID3D12RootSignature* pRootSignature, REFIID riid, void** ppvCommandSignature);
     void STDMETHODCALLTYPE GetResourceTiling(ID3D12Resource*, UINT* pNumTiles, D3D12_PACKED_MIP_INFO*, D3D12_TILE_SHAPE*, UINT* pNumSubresourceTilings, UINT, D3D12_SUBRESOURCE_TILING*) {
       if (pNumTiles) *pNumTiles = 0;
       if (pNumSubresourceTilings) *pNumSubresourceTilings = 0;
     }
     LUID* STDMETHODCALLTYPE GetAdapterLuid(LUID* ret);
+    // ID3D12Device1 .. 5 (stage 79)
+    HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(const void*, SIZE_T, REFIID, void** pp) { if (pp) *pp = nullptr; return DXGI_ERROR_UNSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(ID3D12Fence* const* ppFences, const UINT64* pFenceValues, UINT NumFences, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags, HANDLE hEvent);
+    HRESULT STDMETHODCALLTYPE SetResidencyPriority(UINT, ID3D12Pageable* const*, const D3D12_RESIDENCY_PRIORITY*) { return S_OK; }
+    HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc, REFIID riid, void** ppPipelineState);
+    HRESULT STDMETHODCALLTYPE OpenExistingHeapFromAddress(const void*, REFIID, void** pp) { if (pp) *pp = nullptr; return notImpl("OpenExistingHeapFromAddress"); }
+    HRESULT STDMETHODCALLTYPE OpenExistingHeapFromFileMapping(HANDLE, REFIID, void** pp) { if (pp) *pp = nullptr; return notImpl("OpenExistingHeapFromFileMapping"); }
+    HRESULT STDMETHODCALLTYPE EnqueueMakeResident(D3D12_RESIDENCY_FLAGS, UINT, ID3D12Pageable* const*, ID3D12Fence* pFence, UINT64 Value);
+    HRESULT STDMETHODCALLTYPE CreateCommandList1(UINT, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS, REFIID riid, void** ppCommandList);
+    HRESULT STDMETHODCALLTYPE CreateProtectedResourceSession(const D3D12_PROTECTED_RESOURCE_SESSION_DESC*, REFIID, void** pp) { if (pp) *pp = nullptr; return notImpl("protected sessions"); }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource1(const D3D12_HEAP_PROPERTIES* pHeap, D3D12_HEAP_FLAGS Flags, const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES State, const D3D12_CLEAR_VALUE* pClear, ID3D12ProtectedResourceSession*, REFIID riid, void** pp) {
+      return CreateCommittedResource(pHeap, Flags, pDesc, State, pClear, riid, pp);
+    }
+    HRESULT STDMETHODCALLTYPE CreateHeap1(const D3D12_HEAP_DESC* pDesc, ID3D12ProtectedResourceSession*, REFIID riid, void** pp) { return CreateHeap(pDesc, riid, pp); }
+    HRESULT STDMETHODCALLTYPE CreateReservedResource1(const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, ID3D12ProtectedResourceSession*, REFIID, void** pp) { if (pp) *pp = nullptr; return notImpl("CreateReservedResource1"); }
+    D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE GetResourceAllocationInfo1(D3D12_RESOURCE_ALLOCATION_INFO* ret, UINT visibleMask, UINT num, const D3D12_RESOURCE_DESC* pDescs, D3D12_RESOURCE_ALLOCATION_INFO1* pInfo1);
+    HRESULT STDMETHODCALLTYPE CreateLifetimeTracker(ID3D12LifetimeOwner*, REFIID, void** pp) { if (pp) *pp = nullptr; return notImpl("lifetime trackers"); }
+    void STDMETHODCALLTYPE RemoveDevice() { }
+    HRESULT STDMETHODCALLTYPE EnumerateMetaCommands(UINT* pNum, D3D12_META_COMMAND_DESC*) { if (pNum) *pNum = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE EnumerateMetaCommandParameters(REFGUID, D3D12_META_COMMAND_PARAMETER_STAGE, UINT*, UINT*, D3D12_META_COMMAND_PARAMETER_DESC*) { return E_INVALIDARG; }
+    HRESULT STDMETHODCALLTYPE CreateMetaCommand(REFGUID, UINT, const void*, SIZE_T, REFIID, void** pp) { if (pp) *pp = nullptr; return E_INVALIDARG; }
+    HRESULT STDMETHODCALLTYPE CreateStateObject(const D3D12_STATE_OBJECT_DESC*, REFIID, void** pp) { if (pp) *pp = nullptr; return notImpl("ray tracing state objects"); }
+    void STDMETHODCALLTYPE GetRaytracingAccelerationStructurePrebuildInfo(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS*, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO* pInfo) { if (pInfo) *pInfo = { }; }
+    D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE CheckDriverMatchingIdentifier(D3D12_SERIALIZED_DATA_TYPE, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER*) { return D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE; }
 
     // Our own helpers
     const Rc<DxvkDevice>& dxvk() const { return m_dxvkDevice; }
@@ -380,6 +465,8 @@ namespace dxvk {
     void flushInit();
     const DxbcOptions& dxbcOptions() const { return m_dxbcOptions; }
     Rc<DxvkSampler> createSampler(const D3D12_SAMPLER_DESC& desc);
+    uint64_t timestampFrequency() const;
+    bool indirectCount() const { return m_dxvkDevice->extensions().khrDrawIndirectCount; }
   private:
     Com<IDXGIAdapter>   m_adapter;
     Rc<DxvkInstance>    m_instance;
