@@ -199,6 +199,8 @@ process_t* spawn_elf_process(const char* path, const char* cwd);   // cwd may be
 process_t* spawn_pe_args(const char* path, const char* cwd, const char* args);
 process_t* spawn_pe_process(const char* path, const char* cwd);
 int pe_is_exe(const char* path);
+void handle_win_code(process_t* g, uint32_t code);          // stage 72
+long handle_win_code_of(process_t* g, long proc_handle);
 struct cpu;
 void fs_switch_late(struct cpu* c, process_t* next);
 struct regs;

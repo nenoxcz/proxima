@@ -46,6 +46,29 @@ static inline int64_t q2(int64_t n, int64_t a, int64_t b) {
 static inline int64_t q3(int64_t n, int64_t a, int64_t b, int64_t c) {
     int64_t r; __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory"); return r;
 }
+// stage 72: handle calls take a fourth argument in r10
+static inline int64_t q4(int64_t n, int64_t a, int64_t b, int64_t c, int64_t d) {
+    int64_t r;
+    register int64_t r10 __asm__("r10") = d;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+    return r;
+}
+enum { PXH_RESTRICT = 65, PXH_CLOSE = 66, PXH_INFO = 67, PXH_SPAWN = 70, PXH_START = 71, PXH_WAIT = 72,
+       PXH_KILL = 73, PXH_CHAN = 74, PXH_SEND = 75, PXH_RECV = 76 };
+#define PXH_R_READ 0x001
+#define PXH_R_WRITE 0x002
+#define PXH_R_TRANSFER 0x008
+#define PXH_R_DUP 0x010
+#define PXH_R_WAIT 0x040
+#define PXH_R_KILL 0x080
+#define PXH_KO_CHAN 3
+#define PXE_AGAIN 11
+#define PXE_PIPE 32
+#define PXE_TIMEDOUT 110
+typedef struct { uint32_t kind, rights; uint64_t ms_left; } pxh_info_t;
+typedef struct { uint64_t buf; uint32_t len, nh; uint64_t handles; } pxh_msg_t;
+typedef struct { uint32_t flags, caps; int32_t jail; uint32_t nh; int32_t handles[8]; uint32_t rights[8]; uint64_t args; } pxh_spawn_t;
+#define PXH_SPAWN_ARGS 0x2
 
 enum {
     PX_WRITE = 1, PX_EXIT = 2, PX_OPEN = 3, PX_READ = 4, PX_CLOSE = 5, PX_SLEEP = 6,
@@ -116,6 +139,11 @@ static inline void pxw_memcpy(void* d, const void* s, size_t n) {
 }
 static inline void pxw_memset(void* d, int c, size_t n) {
     __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
+}
+static inline int pxw_memcmp(const void* a, const void* b, size_t n) {
+    const uint8_t* x = (const uint8_t*)a; const uint8_t* y = (const uint8_t*)b;
+    for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] - y[i];
+    return 0;
 }
 static inline int pxw_up(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
 

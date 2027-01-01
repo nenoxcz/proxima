@@ -2901,9 +2901,45 @@ Microsoft의 STL 소스로 직접 빌드해 넣었다. llama.cpp의 윈도우 �
 - 속도: 70단계 이미지와 번갈아 6번 `cmp`, 72항목 중 70개 겹치고 2개 (1·4코어 4 MB 닫기)는 더 빠름. 기능 시험과 전원 끊기
   5521번 × 2는 70단계와 같고 깨짐 0.
 
+## 71단계와 72단계 사이: 사용자의 커밋 (9ae0290)
+
+1월 1일에 `desktop-apps-console` 브랜치에 직접 올리신 커밋 "Desktop apps, local music, Korean text and the kernel console"
+(71단계 08d2ec1 바로 위)을 그대로 이어받았다: 사진·메모·달력·계산기·시계·음악·브라우저 창, 한글 입력과 Proxima KR 글꼴,
+/WALLS 배경화면, 새 그래픽 콘솔, AC'97 소리 (`DESK_PCM_*`), `DESK_INPUT` (화살표·Home/End·Ctrl 단축키), `DESK_NET`.
+이 커밋부터 64 MB 디스크가 거의 차서 (DESKTOP.ELF 19 MB, 배경화면, 음악 자리: 빈 곳 약 0.7 MB) 시험과 `cmp`는
+`PX_DISK_MB=128` 이미지로 한다 (두 쪽 다).
+
+## 72단계: 프로그램이 프로그램을 띄우기 (Pipe Hop)
+
+1월 1일 요청: "스팀게임이나 그런거 돌아가도록 하게 해주셈. 다이렉트 12 / 11 지원. 더 해봐 작업은". 게임은 실행기,
+도우미, 충돌 보고기처럼 다른 프로그램을 띄우고 그 출력을 받는 일이 많아서, 그 길부터 열었다.
+
+- **커널** (작은 변경, 새 코드는 `.pxl_text5`):
+  - `SYS_H_SPAWN`이 윈도우 .exe도 띄움 (`spawn_any`). `SPAWN_ARGS` 플래그면 기록 뒤에 명령줄 (`px_spawn_args_t`).
+  - 윈도우 프로그램이 끝날 때 알린 종료 코드를 프로세스 핸들이 기억하고 (`proc.code`), `PXWIN_CODE`로 읽음.
+  - 서명 없는 프로그램도 자기 폴더 (`/APPS/UNSIGNED`) 안의 프로그램은 띄울 수 있음 (`CAP_SPAWN`). 띄운 프로그램도
+    같은 폴더에 갇히고, 부모가 가진 능력보다 많이 갖지 못함. 폴더 밖의 파일은 여전히 못 띄움.
+- **kernel32**: `CreateProcessA/W` (명령줄의 첫 낱말이나 앱 이름으로 프로그램을 찾고, `.exe`를 붙이고, 현재 폴더와 exe의
+  폴더에서 찾음, `lpCurrentDirectory`), `STARTUPINFO`의 표준 핸들, `WaitForSingleObject`·`WaitForMultipleObjects`,
+  `GetExitCodeProcess` (`STILL_ACTIVE`), `TerminateProcess`, `GetProcessId`, `CreatePipe`, `PeekNamedPipe`,
+  파이프의 `ReadFile`·`WriteFile` (`GetFileType`은 FILE_TYPE_PIPE, 쓰는 쪽이 닫히면 `ERROR_BROKEN_PIPE`),
+  `SetStdHandle`.
+  - 파이프는 커널 채널: 쓰기는 4 KB까지의 메시지로, 읽기는 메시지 하나를 받아 남는 것을 둠. 채널이 차면 (64개) 쓰는 쪽이
+    1 ms씩 기다림.
+  - 자식의 표준 핸들: 부모가 채널 하나를 자식의 첫 시작 핸들로 주고, 그 안에 "PXSTD1" 메시지 하나로 파이프 핸들들을 넣음.
+    자식의 kernel32가 시작할 때 꺼냄. 없으면 예전처럼 콘솔.
+- **msvcrt**: `system()`, `_popen`·`_pclose`, `_spawnv`·`_spawnvp`·`_spawnl`, `_cwait`, `_execv`. cmd.exe는 없어서
+  명령의 첫 낱말이 프로그램, 나머지가 그 명령줄.
+- 시험 `win/tests/ptest.c` (mingw): 1 MB를 파이프로 받아 순서 확인, 종료 코드, 양쪽 파이프 (stdin으로 보내고 대문자로
+  받음), 인자, 끝나지 않는 자식을 기다리다 시간 초과와 `TerminateProcess`, `_popen`·`system`·`_spawnv`. 1·4코어에서
+  19개 모두 통과 (전에는 17개 실패). 1 MB가 자식 띄우기를 합쳐 61~89 ms. hello, wtest, wcs, jq, ripgrep, ehtest는
+  전과 같은 종료 코드.
+- 아직: 콘솔 키보드를 프로그램의 stdin으로 (파이프가 아닌 stdin은 아직 끝), 이름 있는 파이프, 겹친 입출력 (OVERLAPPED),
+  ELF 프로그램의 명령줄.
+
 ## 다음 단계
 
-1. 윈도우 층 (69단계 다음): `CreateProcess`와 파이프, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+1. 윈도우 층 (72단계 다음): 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
    우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,

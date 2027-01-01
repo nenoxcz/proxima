@@ -110,6 +110,7 @@ typedef struct {
 
 #define SPAWN_MAX_H   8
 #define SPAWN_JAIL    0x1   // jail: handles[jail] is a folder the child is kept inside
+#define SPAWN_ARGS    0x2   // stage 72: the record goes on with px_spawn_args_t (a Windows program's command line)
 
 typedef struct {
     uint32_t flags;
@@ -119,6 +120,10 @@ typedef struct {
     int32_t  handles[SPAWN_MAX_H];   // copied to the child (need H_TRANSFER)
     uint32_t rights[SPAWN_MAX_H];    // and narrowed to these
 } px_spawn_t;
+typedef struct {
+    px_spawn_t o;
+    uint64_t args;           // with SPAWN_ARGS: the command line (UTF-8, at most 511 bytes)
+} px_spawn_args_t;
 
 #define MSG_MAX_BYTES 4096
 #define MSG_MAX_H     8

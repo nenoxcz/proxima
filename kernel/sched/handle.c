@@ -62,7 +62,7 @@ typedef struct kobj {
     uint32_t gen;               // moved on by revoke
     union {
         struct { int len; char path[FS_PATH_MAX]; } dir;   // "/A/B" without the last '/', "" the root
-        struct { int pid; int state; } proc;              // 0 running, 1 exited, 2 killed
+        struct { int pid; int state; int code; } proc;    // 0 running, 1 exited, 2 killed; code: a Windows program's exit code (stage 72)
         struct { struct chan* c; int side; } chan;
         struct hrel* rel;                                 // KO_FD, KO_TCP: what it carries, NULL once taken
         struct { uint32_t bits; } cap;                    // KO_CAP: the abilities it lends
@@ -475,13 +475,15 @@ PX_SIDE void handle_process_gone(process_t* p) {
 
 // Stage 44: what c may do now that we know who it is (app.h). Its abilities
 // are cut to its entitlements (an unsigned program keeps only reading and
-// writing files). Unless its parent already keeps it in a folder, or it is a
+// writing files, and since stage 72 starting programs beside it). Unless its parent already keeps it in a folder, or it is a
 // system tool (APP_ENT_FS_ALL), it is kept in its own: /APPS/<id> (made on
 // its first run), or /APPS/UNSIGNED, which it also starts in. Call before
 // c runs.
 PX_SIDE void app_finish(process_t* c) {
     appid_t* a = app_of(c);
-    c->caps &= a ? (a->ent & APP_ENT_CAPS) : (uint32_t)(CAP_FS_READ | CAP_FS_WRITE);
+    // stage 72: an unsigned program may also start programs, only ones in its
+    // own folder (the jail below), and they are kept there with it
+    c->caps &= a ? (a->ent & APP_ENT_CAPS) : (uint32_t)(CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN);
     // stage 55: an app (not a system tool) starts without the network until
     // the person says yes once (its first network call asks), or always
     uint32_t ask = 0;
@@ -536,111 +538,14 @@ PX_SIDE void app_finish(process_t* c) {
     write_serial(PX_STR("\n"));
 }
 
+PX_LATE5 static process_t* spawn_any(const char* path, const char* cwd, const px_spawn_t* o, uint64_t uopts);
+PX_LATE5 static long h_spawn_body(process_t* g, uint64_t up, uint64_t uopts);
+// Stage 72: the body moved (.pxl_text5, h_spawn_body, with Windows programs
+// and their command lines); this stub keeps h_spawn's old size, so the cold
+// code after it (the homes' code among it) stays where stage 71 had it
 PX_SIDE static long h_spawn(process_t* g, uint64_t up, uint64_t uopts) {
-    // stage 51: a lent CAP_SPAWN starts programs too (px_gate_more counts a
-    // refusal); the child gets only the parent's own abilities, never lent ones
-    if (!(g->caps & CAP_SPAWN) && !px_gate_more(g, CAP_SPAWN)) return -PX_EPERM;
-    px_spawn_t o;
-    if (copy_in(&o, uopts, sizeof o)) return -PX_EINVAL;
-    if (o.nh > SPAWN_MAX_H || ((o.flags & SPAWN_JAIL) && (o.jail < 0 || (uint32_t)o.jail >= o.nh))) return -PX_EINVAL;
-    char path[FS_PATH_MAX];
-    long e = full_path(g, up, path);
-    if (e) return e;
-
-    // What the child gets: references taken now, so a revoke or close in
-    // between can't hand it something stale
-    kobj_t* ho[SPAWN_MAX_H] = {0};
-    uint32_t hr[SPAWN_MAX_H];
-    uint64_t hd[SPAWN_MAX_H];
-    long ret = 0;
-    uint64_t fl = spin_lock_irqsave(&h_lock);
-    for (uint32_t i = 0; i < o.nh; i++) {
-        hent_t* s = slot_get_locked(g->ht, o.handles[i], &ret);
-        if (!s) break;
-        if ((s->rights & (H_TRANSFER | H_DUP)) != (H_TRANSFER | H_DUP)) { ret = -PX_EPERM; break; }
-        ho[i] = s->o;
-        s->o->refs++;
-        hr[i] = s->rights & o.rights[i];
-        hd[i] = s->deadline;
-        ret = 0;
-    }
-    spin_unlock_irqrestore(&h_lock, fl);
-    kobj_t* jail = NULL;
-    uint32_t jrights = 0;
-    if (!ret && (o.flags & SPAWN_JAIL)) {
-        jail = ho[o.jail];
-        jrights = hr[o.jail];
-        if (jail->kind != KO_DIR || !(jrights & H_READ)) ret = -PX_EINVAL;
-    }
-    struct pgate* pg = NULL;
-    htab_t* t = NULL;
-    kobj_t* po = obj_new(KO_PROC);
-    process_t* c = NULL;
-    if (!ret) {
-        t = table_new();
-        if (jail || g->pg) pg = (struct pgate*)kmalloc(sizeof *pg);
-        if (!po || !t || ((jail || g->pg) && !pg)) ret = -PX_ENOMEM;
-    }
-    if (!ret) {
-        // Its working folder: the jail, else where the parent is
-        char cwd[FS_PATH_MAX];
-        const char* cw = g->cwd;
-        if (jail) {
-            memcpy(cwd, jail->dir.path, (size_t)jail->dir.len + 1);
-            cw = cwd;
-        }
-        c = spawn_elf_process(path, cw);
-        if (!c) ret = -PX_ENOENT;
-    }
-    if (ret) {
-        fl = spin_lock_irqsave(&h_lock);
-        for (uint32_t i = 0; i < o.nh; i++) obj_put_locked(ho[i]);
-        obj_put_locked(po);
-        spin_unlock_irqrestore(&h_lock, fl);
-        kfree(t);
-        kfree(pg);
-        return ret;
-    }
-
-    c->uid = g->uid;
-    c->caps = g->caps & o.caps;
-    fl = spin_lock_irqsave(&h_lock);
-    if (jail) {
-        // file abilities follow the folder's rights
-        uint32_t keep = ~(uint32_t)(CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN);
-        if (jrights & H_READ) keep |= CAP_FS_READ;
-        if (jrights & H_WRITE) keep |= CAP_FS_WRITE;
-        if (jrights & H_EXEC) keep |= CAP_SPAWN;
-        c->caps &= keep;
-        pg->jail = jail;
-        jail->refs++;
-        pg->ogen = jail->gen;
-        pg->rights = jrights;
-        c->pg = pg;
-    } else if (g->pg) {
-        // a jailed parent's children stay in its jail
-        *pg = *g->pg;
-        pg->jail->refs++;
-        c->pg = pg;
-    }
-    for (uint32_t i = 0; i < o.nh; i++) {
-        hent_t* s = &t->e[i];
-        do s->gen = (s->gen + 1) & GEN_MASK; while (!s->gen || !h_value(t, (int)i));
-        s->o = ho[i];
-        s->rights = hr[i];
-        s->ogen = ho[i]->gen;
-        s->deadline = hd[i];
-    }
-    t->nstart = o.nh;
-    c->ht = t;
-    po->proc.pid = c->id;
-    po->refs++;                 // one for the child, one for the parent's handle
-    c->pobj = po;
-    spin_unlock_irqrestore(&h_lock, fl);
-    app_finish(c);
-    kstack_set_owner(c->kernel_stack, c);   // the reaper lets its handles go
-    sched_add(c);
-    return h_add(g, po, H_WAIT | H_KILL | H_TRANSFER | H_DUP, 0);
+    PX_FILL(1345);
+    return h_spawn_body(g, up, uopts);
 }
 
 // Sleep a little while waiting on something another core changes. Returns
@@ -1788,4 +1693,153 @@ PX_LATE5 static long sys_desk(struct regs* r) {
 PX_LATE5 static void sys_other_late5(struct regs* r) {
     if (r->rax == SYS_DESK) { r->rax = (uint64_t)sys_desk(r); return; }
     sys_other_late(r);
+}
+
+// --- Stage 72 (Pipe Hop): Windows programs started by a program ------------------------
+// SYS_H_SPAWN starts a Windows .exe too, with the command line that follows
+// the record when SPAWN_ARGS is set; an ELF program ignores it.
+PX_LATE5 static process_t* spawn_any(const char* path, const char* cwd, const px_spawn_t* o, uint64_t uopts) {
+    if (!pe_is_exe(path)) return spawn_elf_process(path, cwd);
+    char args[512];
+    args[0] = 0;
+    if (o->flags & SPAWN_ARGS) {
+        uint64_t ua;
+        if (copy_in(&ua, uopts + offsetof(px_spawn_args_t, args), sizeof ua)) return NULL;
+        if (ua) {
+            int n = 0;
+            for (; n < (int)sizeof args - 1; n++) {
+                char ch;
+                if (copy_in(&ch, ua + (uint64_t)n, 1)) return NULL;
+                if (!ch) break;
+                args[n] = ch;
+            }
+            args[n] = 0;
+        }
+    }
+    return spawn_pe_args(path, cwd, args[0] ? args : NULL);
+}
+
+// A Windows program told the kernel its exit code (PXWIN_EXIT): the handle
+// to it can read the code afterwards
+PX_LATE5 void handle_win_code(process_t* g, uint32_t code) {
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    if (g->pobj) g->pobj->proc.code = (int)code;
+    spin_unlock_irqrestore(&h_lock, fl);
+}
+PX_LATE5 long handle_win_code_of(process_t* g, long hv) {
+    long err;
+    kobj_t* o = h_get(g, hv, KO_PROC, H_WAIT, NULL, &err);
+    if (!o) return err;
+    int st = __atomic_load_n(&o->proc.state, __ATOMIC_ACQUIRE);
+    long r = !st ? -PX_EAGAIN : st == 2 ? 1 : (long)(uint32_t)o->proc.code;
+    obj_put(o);
+    return r;
+}
+
+// --- Stage 72: h_spawn's body -----------------------------------------------------------
+PX_LATE5 static long h_spawn_body(process_t* g, uint64_t up, uint64_t uopts) {
+    // stage 51: a lent CAP_SPAWN starts programs too (px_gate_more counts a
+    // refusal); the child gets only the parent's own abilities, never lent ones
+    if (!(g->caps & CAP_SPAWN) && !px_gate_more(g, CAP_SPAWN)) return -PX_EPERM;
+    px_spawn_t o;
+    if (copy_in(&o, uopts, sizeof o)) return -PX_EINVAL;
+    if (o.nh > SPAWN_MAX_H || ((o.flags & SPAWN_JAIL) && (o.jail < 0 || (uint32_t)o.jail >= o.nh))) return -PX_EINVAL;
+    char path[FS_PATH_MAX];
+    long e = full_path(g, up, path);
+    if (e) return e;
+
+    // What the child gets: references taken now, so a revoke or close in
+    // between can't hand it something stale
+    kobj_t* ho[SPAWN_MAX_H] = {0};
+    uint32_t hr[SPAWN_MAX_H];
+    uint64_t hd[SPAWN_MAX_H];
+    long ret = 0;
+    uint64_t fl = spin_lock_irqsave(&h_lock);
+    for (uint32_t i = 0; i < o.nh; i++) {
+        hent_t* s = slot_get_locked(g->ht, o.handles[i], &ret);
+        if (!s) break;
+        if ((s->rights & (H_TRANSFER | H_DUP)) != (H_TRANSFER | H_DUP)) { ret = -PX_EPERM; break; }
+        ho[i] = s->o;
+        s->o->refs++;
+        hr[i] = s->rights & o.rights[i];
+        hd[i] = s->deadline;
+        ret = 0;
+    }
+    spin_unlock_irqrestore(&h_lock, fl);
+    kobj_t* jail = NULL;
+    uint32_t jrights = 0;
+    if (!ret && (o.flags & SPAWN_JAIL)) {
+        jail = ho[o.jail];
+        jrights = hr[o.jail];
+        if (jail->kind != KO_DIR || !(jrights & H_READ)) ret = -PX_EINVAL;
+    }
+    struct pgate* pg = NULL;
+    htab_t* t = NULL;
+    kobj_t* po = obj_new(KO_PROC);
+    process_t* c = NULL;
+    if (!ret) {
+        t = table_new();
+        if (jail || g->pg) pg = (struct pgate*)kmalloc(sizeof *pg);
+        if (!po || !t || ((jail || g->pg) && !pg)) ret = -PX_ENOMEM;
+    }
+    if (!ret) {
+        // Its working folder: the jail, else where the parent is
+        char cwd[FS_PATH_MAX];
+        const char* cw = g->cwd;
+        if (jail) {
+            memcpy(cwd, jail->dir.path, (size_t)jail->dir.len + 1);
+            cw = cwd;
+        }
+        c = spawn_any(path, cw, &o, uopts);
+        if (!c) ret = -PX_ENOENT;
+    }
+    if (ret) {
+        fl = spin_lock_irqsave(&h_lock);
+        for (uint32_t i = 0; i < o.nh; i++) obj_put_locked(ho[i]);
+        obj_put_locked(po);
+        spin_unlock_irqrestore(&h_lock, fl);
+        kfree(t);
+        kfree(pg);
+        return ret;
+    }
+
+    c->uid = g->uid;
+    c->caps = g->caps & o.caps;
+    fl = spin_lock_irqsave(&h_lock);
+    if (jail) {
+        // file abilities follow the folder's rights
+        uint32_t keep = ~(uint32_t)(CAP_FS_READ | CAP_FS_WRITE | CAP_SPAWN);
+        if (jrights & H_READ) keep |= CAP_FS_READ;
+        if (jrights & H_WRITE) keep |= CAP_FS_WRITE;
+        if (jrights & H_EXEC) keep |= CAP_SPAWN;
+        c->caps &= keep;
+        pg->jail = jail;
+        jail->refs++;
+        pg->ogen = jail->gen;
+        pg->rights = jrights;
+        c->pg = pg;
+    } else if (g->pg) {
+        // a jailed parent's children stay in its jail
+        *pg = *g->pg;
+        pg->jail->refs++;
+        c->pg = pg;
+    }
+    for (uint32_t i = 0; i < o.nh; i++) {
+        hent_t* s = &t->e[i];
+        do s->gen = (s->gen + 1) & GEN_MASK; while (!s->gen || !h_value(t, (int)i));
+        s->o = ho[i];
+        s->rights = hr[i];
+        s->ogen = ho[i]->gen;
+        s->deadline = hd[i];
+    }
+    t->nstart = o.nh;
+    c->ht = t;
+    po->proc.pid = c->id;
+    po->refs++;                 // one for the child, one for the parent's handle
+    c->pobj = po;
+    spin_unlock_irqrestore(&h_lock, fl);
+    app_finish(c);
+    kstack_set_owner(c->kernel_stack, c);   // the reaper lets its handles go
+    sched_add(c);
+    return h_add(g, po, H_WAIT | H_KILL | H_TRANSFER | H_DUP, 0);
 }

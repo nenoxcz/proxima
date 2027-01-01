@@ -48,6 +48,10 @@ K32 void Sleep(DWORD);
 K32 DWORD GetCurrentProcessId(void);
 K32 DWORD GetCurrentThreadId(void);
 K32 HANDLE CreateThread(void*, SIZE_T, DWORD (*)(void*), void*, DWORD, DWORD*);
+K32 BOOL CreateProcessA(const char*, char*, void*, void*, BOOL, DWORD, void*, const char*, void*, void*);   // stage 72
+K32 BOOL CreatePipe(HANDLE*, HANDLE*, void*, DWORD);
+K32 DWORD WaitForSingleObject(HANDLE, DWORD);
+K32 BOOL GetExitCodeProcess(HANDLE, DWORD*);
 K32 void ExitThread(DWORD) __attribute__((noreturn));
 K32 DWORD TlsAlloc(void);
 K32 LPVOID TlsGetValue(DWORD);
@@ -2141,17 +2145,125 @@ EXPORT int _putenv_s(const char* name, const char* v) {
     return r ? EINVAL : 0;
 }
 EXPORT int _wputenv(const wchar_t* s) { char* u = w2u(s); int r = u ? _putenv(u) : -1; free(u); return r; }
-EXPORT int system(const char* cmd) { if (!cmd) return 0; seterr(ENOENT); return -1; }
-EXPORT int _wsystem(const wchar_t* cmd) { if (!cmd) return 0; seterr(ENOENT); return -1; }
+// ---------------------------------------------------------------- programs (stage 72)
+// There is no cmd.exe: system() and _popen() start the program the command
+// names, with the rest as its command line.
+typedef struct { uint32_t cb, pad; void* r1; void* desk; void* title; DWORD x, y, w, h, cx, cy, fill, flags;
+                 uint16_t show, cbr2; uint32_t pad2; void* r2; HANDLE in, out, err; } STARTINFO_T;
+typedef struct { HANDLE proc, thread; DWORD pid, tid; } PROCINFO_T;
+static int run_wait(HANDLE p) {
+    DWORD code = 0;
+    WaitForSingleObject(p, 0xFFFFFFFFu);
+    GetExitCodeProcess(p, &code);
+    CloseHandle(p);
+    return (int)code;
+}
+static HANDLE start_cmd(const char* cmd, STARTINFO_T* si) {
+    size_t n = strlen(cmd);
+    char* c = (char*)malloc(n + 1);
+    if (!c) { seterr(ENOMEM); return 0; }
+    memcpy(c, cmd, n + 1);
+    PROCINFO_T pi;
+    BOOL ok = CreateProcessA(0, c, 0, 0, 1, 0, 0, 0, si, &pi);
+    free(c);
+    if (!ok) { seterr(ENOENT); return 0; }
+    CloseHandle(pi.thread);
+    return pi.proc;
+}
+EXPORT int system(const char* cmd) {
+    if (!cmd) return 1;
+    fflush(0);
+    HANDLE p = start_cmd(cmd, 0);
+    return p ? run_wait(p) : -1;
+}
+EXPORT int _wsystem(const wchar_t* cmd) { if (!cmd) return 1; char* u = w2u(cmd); int r = u ? system(u) : -1; free(u); return r; }
 EXPORT int _getpid(void) { return (int)GetCurrentProcessId(); }
 EXPORT void _sleep(unsigned long ms) { Sleep((DWORD)ms); }
-EXPORT intptr_t _spawnl(int m, const char* p, ...) { (void)m; (void)p; seterr(ENOENT); return -1; }
-EXPORT intptr_t _spawnv(int m, const char* p, const char* const* a) { (void)m; (void)p; (void)a; seterr(ENOENT); return -1; }
-EXPORT intptr_t _spawnvp(int m, const char* p, const char* const* a) { (void)m; (void)p; (void)a; seterr(ENOENT); return -1; }
-EXPORT intptr_t _execv(const char* p, const char* const* a) { (void)p; (void)a; seterr(ENOENT); return -1; }
-EXPORT intptr_t _execvp(const char* p, const char* const* a) { (void)p; (void)a; seterr(ENOENT); return -1; }
-EXPORT MSFILE* _popen(const char* c, const char* m) { (void)c; (void)m; seterr(ENOENT); return 0; }
-EXPORT int _pclose(MSFILE* f) { (void)f; return -1; }
+// argv -> one command line, each argument quoted when it has spaces
+static char* join_args(const char* p, const char* const* a) {
+    size_t n = strlen(p) + 3;
+    for (int i = 1; a && a[i]; i++) n += strlen(a[i]) * 2 + 3;
+    char* c = (char*)malloc(n);
+    if (!c) return 0;
+    size_t k = 0;
+    c[k++] = '"'; memcpy(c + k, p, strlen(p)); k += strlen(p); c[k++] = '"';
+    for (int i = 1; a && a[i]; i++) {
+        int q = !a[i][0] || strchr(a[i], ' ') || strchr(a[i], '\t');
+        c[k++] = ' ';
+        if (q) c[k++] = '"';
+        for (const char* s2 = a[i]; *s2; s2++) { if (*s2 == '"') c[k++] = '\\'; c[k++] = *s2; }
+        if (q) c[k++] = '"';
+    }
+    c[k] = 0;
+    return c;
+}
+EXPORT intptr_t _spawnv(int m, const char* p, const char* const* a) {
+    char* c = join_args(p, a);
+    if (!c) return seterr(ENOMEM);
+    HANDLE h = start_cmd(c, 0);
+    free(c);
+    if (!h) return -1;
+    return m == 0 ? run_wait(h) : (intptr_t)h;           // _P_WAIT, else the process handle
+}
+EXPORT intptr_t _spawnvp(int m, const char* p, const char* const* a) { return _spawnv(m, p, a); }
+EXPORT intptr_t _spawnl(int m, const char* p, ...) {
+    const char* a[32];
+    va_list ap;
+    va_start(ap, p);
+    int n = 0;
+    while (n < 31 && (a[n] = va_arg(ap, const char*))) n++;
+    a[n] = 0;
+    va_end(ap);
+    return _spawnv(m, p, a);
+}
+EXPORT intptr_t _cwait(int* code, intptr_t h, int action) {
+    (void)action;
+    int c = run_wait((HANDLE)h);
+    if (code) *code = c;
+    return h;
+}
+EXPORT intptr_t _execv(const char* p, const char* const* a) { intptr_t r = _spawnv(0, p, a); if (r >= 0) exit((int)r); return -1; }
+EXPORT intptr_t _execvp(const char* p, const char* const* a) { return _execv(p, a); }
+static struct { MSFILE* f; HANDLE p; } popen_t[16];
+EXPORT MSFILE* _popen(const char* cmd, const char* mode) {
+    int rd = mode && mode[0] == 'r';
+    if (!cmd || !mode || (!rd && mode[0] != 'w')) { seterr(EINVAL); return 0; }
+    HANDLE r, w;
+    if (!CreatePipe(&r, &w, 0, 0)) { seterr(EMFILE); return 0; }
+    STARTINFO_T si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.flags = 0x100;                                    // STARTF_USESTDHANDLES
+    si.in = rd ? GetStdHandle((DWORD)-10) : r;
+    si.out = rd ? w : GetStdHandle((DWORD)-11);
+    si.err = GetStdHandle((DWORD)-12);
+    fflush(0);
+    HANDLE p = start_cmd(cmd, &si);
+    CloseHandle(rd ? w : r);                             // the child's end: ours goes
+    if (!p) { CloseHandle(rd ? r : w); return 0; }
+    int fd = _open_osfhandle((intptr_t)(rd ? r : w), (rd ? O_RDONLY : O_WRONLY) | (strchr(mode, 'b') ? O_BINARY : O_TEXT));
+    MSFILE* f = fd >= 0 ? _fdopen(fd, rd ? "r" : "w") : 0;
+    if (!f) { run_wait(p); return 0; }
+    for (int i = 0; i < 16; i++) if (!popen_t[i].f) { popen_t[i].f = f; popen_t[i].p = p; return f; }
+    CloseHandle(p);
+    return f;
+}
+EXPORT int _pclose(MSFILE* f) {
+    for (int i = 0; i < 16; i++) {
+        if (popen_t[i].f != f) continue;
+        HANDLE p = popen_t[i].p;
+        popen_t[i].f = 0;
+        fclose(f);
+        return run_wait(p);
+    }
+    return seterr(EINVAL);
+}
+EXPORT MSFILE* _wpopen(const wchar_t* c, const wchar_t* m) {
+    char* u = w2u(c); char mm[8]; w2n(mm, sizeof mm, m);
+    MSFILE* f = u ? _popen(u, mm) : 0;
+    free(u);
+    return f;
+}
 
 // ---------------------------------------------------------------- threads
 EXPORT uintptr_t _beginthreadex(void* sec, unsigned stack, unsigned (*fn)(void*), void* arg, unsigned flags, unsigned* tid) {

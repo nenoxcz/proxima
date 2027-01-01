@@ -9,7 +9,8 @@
 // Before a program runs, spawn_elf_process hands the file to app_verify:
 //
 //  - no block: it runs, but unsigned: kept in /APPS/UNSIGNED with nothing
-//    but reading and writing files there (handle.c, app_finish);
+//    but reading and writing files there and starting the programs there
+//    (stage 72; handle.c, app_finish);
 //  - a block that doesn't check out (any byte of the file changed, the block
 //    changed, an unknown signer): it does not run at all;
 //  - a good block: it runs as that app, with at most its entitlements, in

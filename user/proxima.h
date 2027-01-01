@@ -233,6 +233,8 @@ static inline long px_hcall(long n, long a, long b, long c, long d) {
 #define PX_SPAWN_JAIL 0x1
 typedef struct { unsigned kind, rights; unsigned long ms_left; } px_hinfo_t;
 typedef struct { unsigned flags, caps; int jail; unsigned nh; int handles[8]; unsigned rights[8]; } px_spawn_t;
+#define PX_SPAWN_ARGS 0x2   /* stage 72: px_spawn_args_t, a Windows program's command line */
+typedef struct { px_spawn_t o; unsigned long args; } px_spawn_args_t;
 typedef struct { unsigned long buf; unsigned len, nh; unsigned long handles; } px_msg_t;
 static inline long px_h_dir(const char* path, long rights) { return px_hcall(64, (long)path, rights, 0, 0); }
 static inline long px_h_restrict(long h, long rights, long ttl_ms) { return px_hcall(65, h, rights, ttl_ms, 0); }

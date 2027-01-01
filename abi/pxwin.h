@@ -13,6 +13,7 @@
 // takes the write bit off the pages whose sections are read-only.
 #define PXWIN_MAP        4        // rsi: name or full path (UTF-8), rdx: pxwin_mod_t out; 0 or -error
 #define PXWIN_SEAL       5        // rsi: its base
+#define PXWIN_CODE       6        // rsi: process handle: its exit code once it ended, else -PX_EAGAIN (stage 72)
 
 #define PXWIN_MAGIC      0x4E495758u   // "XWIN"
 #define PXWIN_MAX_MOD    48       // at start (stage 67: 16 -> 48, the boot block is two pages)

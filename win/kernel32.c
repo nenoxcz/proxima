@@ -20,6 +20,9 @@
 #define ERROR_PROC_NOT_FOUND 127
 #define ERROR_ALREADY_EXISTS 183
 #define ERROR_ENVVAR_NOT_FOUND 203
+#define ERROR_BROKEN_PIPE 109
+#define ERROR_NO_DATA 232
+#define STILL_ACTIVE 259
 #define WAIT_OBJECT_0 0
 #define WAIT_TIMEOUT 258
 #define WAIT_FAILED 0xFFFFFFFFu
@@ -33,7 +36,7 @@ static void* zalloc(size_t n) { return PxHeapAlloc(n, 1); }
 
 // --- Objects behind handles -------------------------------------------------------
 
-enum { K_FILE = 1, K_CONSOLE, K_EVENT, K_MUTEX, K_SEM, K_THREAD, K_FIND, K_PROCESS };
+enum { K_FILE = 1, K_CONSOLE, K_EVENT, K_MUTEX, K_SEM, K_THREAD, K_FIND, K_PROCESS, K_PIPE };   // K_PIPE: stage 72
 typedef struct kobj {
     uint32_t magic, kind;
     int64_t fd;                // files
@@ -73,12 +76,19 @@ static kobj_t* new_obj(uint32_t kind) {
     return o;
 }
 
+// stage 72: a program started by another can have pipes for these
+static HANDLE std_h[3] = { &std_obj[0], &std_obj[1], &std_obj[2] };
 EXPORT HANDLE GetStdHandle(DWORD which) {
     int i = (int)(-(int32_t)which) - 10;           // STD_INPUT_HANDLE -10, OUTPUT -11, ERROR -12
     if (i < 0 || i > 2) return INVALID_HANDLE_VALUE;
-    return &std_obj[i];
+    return std_h[i];
 }
-EXPORT BOOL SetStdHandle(DWORD which, HANDLE h) { (void)which; (void)h; return TRUE; }
+EXPORT BOOL SetStdHandle(DWORD which, HANDLE h) {
+    int i = (int)(-(int32_t)which) - 10;
+    if (i < 0 || i > 2) return fail(ERROR_INVALID_PARAMETER);
+    std_h[i] = h;
+    return TRUE;
+}
 
 #define FMAP_MAGIC_ 0x50414D46u
 EXPORT BOOL CloseHandle(HANDLE h) {
@@ -91,6 +101,7 @@ EXPORT BOOL CloseHandle(HANDLE h) {
     kobj_t* o = obj(h);
     if (!o) return fail(ERROR_INVALID_HANDLE);
     if (o >= std_obj && o < std_obj + 3) return TRUE;
+    if (o->kind == K_PIPE || o->kind == K_PROCESS) { if (o->fd >= 0) q1(PXH_CLOSE, o->fd); o->fd = -1; }
     if (o->fd >= 0) q1(PX_CLOSE, o->fd);
     if (o->dirfd >= 0) q1(PX_CLOSE, o->dirfd);
     if (o->dbuf) PxHeapFree(o->dbuf);
@@ -207,6 +218,48 @@ static void console_out(const char* s, DWORD n) {
     __atomic_store_n(&con_lock, 0, __ATOMIC_RELEASE);
 }
 
+// --- Pipes (stage 72) ------------------------------------------------------------------
+// An anonymous pipe is a kernel channel: each write goes as messages of up to
+// 4 KB, a read takes one message and keeps what the reader had no room for.
+// The writer's end gone (closed, or its program ended) is the end of the pipe.
+#define PIPE_MSG 4096
+static BOOL pipe_write(kobj_t* o, const uint8_t* b, DWORD n, DWORD* done) {
+    DWORD sent = 0;
+    while (sent < n) {
+        uint32_t k = n - sent > PIPE_MSG ? PIPE_MSG : n - sent;
+        pxh_msg_t m = { (uint64_t)(b + sent), k, 0, 0 };
+        int64_t r = q4(PXH_SEND, o->fd, (int64_t)&m, 0, 0);
+        if (r == -PXE_AGAIN) { q1(PX_SLEEP, 1); continue; }   // the reader is behind: wait for room
+        if (r < 0) { if (done) *done = sent; return fail(r == -PXE_PIPE ? ERROR_NO_DATA : ERROR_INVALID_HANDLE); }
+        sent += k;
+    }
+    if (done) *done = sent;
+    return TRUE;
+}
+// got: 0 waits for a message, else only looks (timeout 1 ms)
+static int64_t pipe_fill(kobj_t* o, int look) {
+    if (o->dpos < o->dlen) return o->dlen - o->dpos;
+    if (!o->dbuf && !(o->dbuf = (uint8_t*)PxHeapAlloc(PIPE_MSG, 0))) return -PXE_AGAIN;
+    pxh_msg_t m = { (uint64_t)o->dbuf, PIPE_MSG, 0, 0 };
+    int64_t r = q4(PXH_RECV, o->fd, (int64_t)&m, look ? 1 : 0, 0);
+    if (r < 0) return r;
+    o->dpos = 0;
+    o->dlen = (int32_t)r;
+    return r;
+}
+static BOOL pipe_read(kobj_t* o, uint8_t* b, DWORD n, DWORD* done) {
+    if (!n) return TRUE;
+    int64_t r;
+    do r = pipe_fill(o, 0); while (r == 0);             // (an empty message is not the end)
+    if (r == -PXE_PIPE) return fail(ERROR_BROKEN_PIPE);
+    if (r < 0) return fail(ERROR_INVALID_HANDLE);
+    DWORD k = (DWORD)(o->dlen - o->dpos) < n ? (DWORD)(o->dlen - o->dpos) : n;
+    pxw_memcpy(b, o->dbuf + o->dpos, k);
+    o->dpos += (int32_t)k;
+    if (done) *done = k;
+    return TRUE;
+}
+
 EXPORT BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD n, DWORD* done, void* ovl) {
     (void)ovl;
     kobj_t* o = obj(h);
@@ -217,6 +270,7 @@ EXPORT BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD n, DWORD* done, void* ovl) {
         if (done) *done = n;
         return TRUE;
     }
+    if (o->kind == K_PIPE) return pipe_write(o, (const uint8_t*)buf, n, done);
     if (o->kind != K_FILE || !o->write) return fail(ERROR_ACCESS_DENIED);
     int64_t r = q3(PX_FWRITE, o->fd, (int64_t)buf, n);
     if (r < 0) return fail(ERROR_ACCESS_DENIED);
@@ -230,6 +284,7 @@ EXPORT BOOL ReadFile(HANDLE h, LPVOID buf, DWORD n, DWORD* done, void* ovl) {
     if (done) *done = 0;
     if (!o) return fail(ERROR_INVALID_HANDLE);
     if (o >= std_obj && o < std_obj + 3) return TRUE;      // no keyboard input for programs yet: end of file
+    if (o->kind == K_PIPE) return pipe_read(o, (uint8_t*)buf, n, done);
     if (o->kind != K_FILE || o->write) return fail(ERROR_ACCESS_DENIED);
     int64_t r = q3(PX_READ, o->fd, (int64_t)buf, n);
     if (r < 0) return fail(ERROR_ACCESS_DENIED);
@@ -247,6 +302,7 @@ EXPORT BOOL FlushFileBuffers(HANDLE h) {
 EXPORT DWORD GetFileType(HANDLE h) {
     kobj_t* o = obj(h);
     if (!o) { SetLastError(ERROR_INVALID_HANDLE); return 0; }
+    if (o->kind == K_PIPE) return 3;                         // FILE_TYPE_PIPE
     return (o >= std_obj && o < std_obj + 3) ? 2 : 1;      // FILE_TYPE_CHAR, FILE_TYPE_DISK
 }
 
@@ -615,13 +671,38 @@ EXPORT HANDLE GlobalFree(HANDLE p) { PxHeapFree(p); return NULL; }
 EXPORT __attribute__((noreturn)) void ExitProcess(UINT code) { PxExit(code); }
 EXPORT BOOL TerminateProcess(HANDLE h, UINT code) {
     if (h == (HANDLE)(intptr_t)-1) PxExit(code);
-    return fail(ERROR_ACCESS_DENIED);
+    kobj_t* o = obj(h);
+    if (!o || o->kind != K_PROCESS) return fail(ERROR_INVALID_HANDLE);
+    if (q1(PXH_KILL, o->fd) < 0) return fail(ERROR_ACCESS_DENIED);
+    o->exit_code = code;
+    o->word = 2;
+    return TRUE;
 }
 EXPORT HANDLE GetCurrentProcess(void) { return (HANDLE)(intptr_t)-1; }
 EXPORT HANDLE GetCurrentThread(void) { return (HANDLE)(intptr_t)-2; }
 EXPORT DWORD GetCurrentProcessId(void) { return (DWORD)*(uint64_t*)(pxw_teb() + TEB_PID); }
 EXPORT DWORD GetCurrentThreadId(void) { return (DWORD)*(uint64_t*)(pxw_teb() + TEB_TID); }
-EXPORT BOOL GetExitCodeProcess(HANDLE h, DWORD* c) { (void)h; if (c) *c = 259; return TRUE; }   // STILL_ACTIVE
+// 1 once the program behind o ended (its code in o->exit_code)
+static int proc_done(kobj_t* o) {
+    if (o->word) return 1;
+    int64_t r = q2(SYS_WIN, PXWIN_CODE, o->fd);
+    if (r == -PXE_AGAIN) return 0;
+    if (o->word) return 1;                              // (killed here meanwhile: keep that code)
+    o->exit_code = r < 0 ? 1 : (uint32_t)r;
+    o->word = 1;
+    return 1;
+}
+EXPORT BOOL GetExitCodeProcess(HANDLE h, DWORD* c) {
+    kobj_t* o = obj(h);
+    if (h == (HANDLE)(intptr_t)-1 || !o || o->kind != K_PROCESS) { if (c) *c = STILL_ACTIVE; return TRUE; }
+    if (c) *c = proc_done(o) ? o->exit_code : STILL_ACTIVE;
+    return TRUE;
+}
+EXPORT DWORD GetProcessId(HANDLE h) {
+    kobj_t* o = obj(h);
+    if (h == (HANDLE)(intptr_t)-1 || !o || o->kind != K_PROCESS) return GetCurrentProcessId();
+    return o->tid;
+}
 
 static char cmd_a[512];
 static WCHAR cmd_w[512];
@@ -992,6 +1073,8 @@ static int take(kobj_t* o) {
         if (o->manual) return __atomic_load_n(&o->word, __ATOMIC_ACQUIRE) != 0;
         { int32_t one = 1; return __atomic_compare_exchange_n(&o->word, &one, 0, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); }
     case K_THREAD: return __atomic_load_n(&o->word, __ATOMIC_ACQUIRE) != 0;
+    case K_PROCESS: return proc_done(o);
+    case K_PIPE: return pipe_fill(o, 1) != 0;
     case K_MUTEX: {
         uint32_t me = GetCurrentThreadId();
         if (o->owner == me) { o->depth++; return 1; }
@@ -1014,6 +1097,14 @@ EXPORT DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
     kobj_t* o = obj(h);
     if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     if (o >= std_obj && o < std_obj + 3) return WAIT_OBJECT_0;
+    if (o->kind == K_PROCESS) {                          // stage 72: the kernel waits for it
+        if (proc_done(o)) return WAIT_OBJECT_0;
+        if (!ms) return WAIT_TIMEOUT;
+        int64_t r = q2(PXH_WAIT, o->fd, ms == INFINITE ? 0 : ms);
+        if (r == -PXE_TIMEDOUT) return WAIT_TIMEOUT;
+        proc_done(o);
+        return WAIT_OBJECT_0;
+    }
     uint64_t start = (uint64_t)q0(PX_UPTIME_MS);
     for (;;) {
         if (take(o)) return WAIT_OBJECT_0;
@@ -1392,6 +1483,26 @@ EXPORT BOOL DllMain(void* inst, DWORD reason, void* reserved) {
     if (reason == 1) {
         for (int i = 0; i < 3; i++) { std_obj[i].magic = KMAGIC; std_obj[i].kind = K_CONSOLE; std_obj[i].fd = -1; std_obj[i].dirfd = -1; }
         std_obj[1].write = std_obj[2].write = 1;
+        // stage 72: started by another program with pipes for the standard handles
+        int64_t h0 = q1(PXH_START, 0);
+        pxh_info_t hi;
+        if (h0 >= 0 && q2(PXH_INFO, h0, (int64_t)&hi) >= 0 && hi.kind == PXH_KO_CHAN) {
+            uint8_t msg[8];
+            int32_t hs[3];
+            pxh_msg_t m = { (uint64_t)msg, sizeof msg, 3, (uint64_t)hs };
+            if (q4(PXH_RECV, h0, (int64_t)&m, 1, 0) == 8 && !pxw_memcmp(msg, "PXSTD1", 6)) {
+                uint32_t k = 0;
+                for (int i = 0; i < 3 && k < m.nh; i++) {
+                    if (!(msg[6] & (1 << i))) continue;
+                    kobj_t* p = new_obj(K_PIPE);
+                    if (!p) break;
+                    p->fd = hs[k++];
+                    p->write = i > 0;
+                    std_h[i] = p;
+                }
+            }
+            q1(PXH_CLOSE, h0);
+        }
         const pxwin_boot_t* b = pxw_boot();
         size_t n = pxw_strlen(b->cmdline);
         if (n > sizeof cmd_a - 1) n = sizeof cmd_a - 1;
@@ -1636,13 +1747,125 @@ EXPORT BOOL GetThreadContext(HANDLE h, void* ctx) { (void)h; (void)ctx; return f
 EXPORT BOOL SetThreadContext(HANDLE h, const void* ctx) { (void)h; (void)ctx; return fail(ERROR_NOT_SUPPORTED); }
 EXPORT DWORD SuspendThread(HANDLE h) { (void)h; SetLastError(ERROR_NOT_SUPPORTED); return 0xFFFFFFFFu; }
 EXPORT BOOL SetThreadStackGuarantee(ULONG* size) { if (size) *size = 0; return TRUE; }
-EXPORT BOOL CreateProcessW(LPCWSTR app, LPWSTR cmd, void* pa, void* ta, BOOL inh, DWORD fl, void* env, LPCWSTR dir, void* si, void* pi) {
-    (void)app; (void)cmd; (void)pa; (void)ta; (void)inh; (void)fl; (void)env; (void)dir; (void)si; (void)pi;
-    return fail(ERROR_NOT_SUPPORTED);
+// --- Starting programs (stage 72) ------------------------------------------------------
+// The kernel starts the program (SYS_H_SPAWN: a Windows .exe or a Proxima
+// program) and hands back a handle to wait for it, read its exit code and
+// stop it. The child's standard handles that are pipes travel in its first
+// start handle, a channel holding one "PXSTD1" message with them; without it
+// the child writes to the console as before.
+static int has_ext(const char* p) {
+    const char* dot = 0;
+    for (; *p; p++) { if (*p == '.') dot = p; else if (*p == '/') dot = 0; }
+    return dot != 0;
+}
+static int file_there(const char* p) { px_stat_t st; return q2(PX_STAT, (int64_t)p, (int64_t)&st) >= 0 && st.kind != 3; }
+// name (Windows spelling) -> a Proxima path to an existing program: as given
+// (beside the current folder), else in the program's own folder
+static int find_program(const char* name, char* out, size_t cap) {
+    char p[300], q[300];
+    if (!px_path(name, p, sizeof p - 5)) return 0;
+    if (!has_ext(p)) { size_t k = pxw_strlen(p); pxw_memcpy(p + k, ".exe", 5); }
+    if (file_there(p)) { size_t k = pxw_strlen(p); if (k >= cap) return 0; pxw_memcpy(out, p, k + 1); return 1; }
+    if (p[0] != '/') {
+        const char* ep = pxw_boot()->exe_path;
+        size_t k = pxw_strlen(ep);
+        while (k && ep[k - 1] != '/') k--;
+        size_t n = pxw_strlen(p);
+        if (k + n + 1 > sizeof q) return 0;
+        pxw_memcpy(q, ep, k);
+        pxw_memcpy(q + k, p, n + 1);
+        if (file_there(q)) { if (k + n >= cap) return 0; pxw_memcpy(out, q, k + n + 1); return 1; }
+    }
+    return 0;
+}
+static kobj_t* pipe_of(HANDLE h) { kobj_t* o = obj(h); return o && o->kind == K_PIPE ? o : NULL; }
+static BOOL start_program(const char* app, const char* cmd, BOOL inherit, DWORD flags, const char* dir, const uint8_t* si, uint8_t* pi) {
+    (void)flags;
+    if (!cmd && !app) return fail(ERROR_INVALID_PARAMETER);
+    // the program: app, else the command line's first word (quoted or not)
+    char first[300];
+    const char* rest = "";
+    if (cmd) {
+        const char* c = cmd;
+        while (*c == ' ' || *c == '\t') c++;
+        size_t k = 0;
+        if (*c == '"') { c++; while (*c && *c != '"' && k < sizeof first - 1) first[k++] = *c++; if (*c == '"') c++; }
+        else while (*c && *c != ' ' && *c != '\t' && k < sizeof first - 1) first[k++] = *c++;
+        first[k] = 0;
+        while (*c == ' ' || *c == '\t') c++;
+        rest = c;
+    }
+    char path[300];
+    if (!find_program(app ? app : first, path, sizeof path)) return fail(ERROR_FILE_NOT_FOUND);
+    // the standard handles that are pipes
+    HANDLE sh[3] = { std_h[0], std_h[1], std_h[2] };
+    if (si && (*(const DWORD*)(si + 60) & 0x100)) {    // STARTF_USESTDHANDLES
+        for (int i = 0; i < 3; i++) sh[i] = *(HANDLE const*)(si + 80 + 8 * i);
+    } else if (!inherit) {
+        sh[0] = sh[1] = sh[2] = 0;                       // (the console ones go anyway)
+    }
+    int32_t ends[2];
+    if (q1(PXH_CHAN, (int64_t)ends) < 0) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    int32_t hs[3];
+    uint8_t msg[8] = { 'P', 'X', 'S', 'T', 'D', '1', 0, 0 };
+    uint32_t nh = 0;
+    for (int i = 0; i < 3; i++) {
+        kobj_t* p = pipe_of(sh[i]);
+        if (!p) continue;
+        int64_t d = q3(PXH_RESTRICT, p->fd, PXH_R_READ | PXH_R_WRITE | PXH_R_TRANSFER | PXH_R_DUP, 0);
+        if (d < 0) continue;
+        hs[nh++] = (int32_t)d;
+        msg[6] |= (uint8_t)(1 << i);
+    }
+    pxh_msg_t m = { (uint64_t)msg, 8, nh, (uint64_t)hs };
+    q4(PXH_SEND, ends[0], (int64_t)&m, 0, 0);          // waits in the channel for the child
+    pxh_spawn_t o;
+    pxw_memset(&o, 0, sizeof o);
+    o.flags = PXH_SPAWN_ARGS;
+    o.caps = 0xFFFFFFFFu;                              // (the kernel keeps only the parent's own)
+    o.nh = 1;
+    o.handles[0] = ends[1];
+    o.rights[0] = PXH_R_READ | PXH_R_WRITE;
+    o.args = (uint64_t)rest;
+    // the folder it starts in: the one asked for, else ours
+    char here[300], there[300];
+    int moved = 0;
+    if (dir && px_path(dir, there, sizeof there) && q2(PX_GETCWD, (int64_t)here, sizeof here) >= 0) moved = q1(PX_CHDIR, (int64_t)there) >= 0;
+    int64_t ph = q2(PXH_SPAWN, (int64_t)path, (int64_t)&o);
+    if (moved) q1(PX_CHDIR, (int64_t)here);
+    q1(PXH_CLOSE, ends[1]);
+    q1(PXH_CLOSE, ends[0]);                            // (the message stays queued for the child)
+    if (ph < 0) return fail(ph == -13 ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND);
+    kobj_t* po = new_obj(K_PROCESS);
+    kobj_t* to = new_obj(K_PROCESS);
+    int64_t th = q3(PXH_RESTRICT, ph, PXH_R_WAIT | PXH_R_KILL | PXH_R_DUP | PXH_R_TRANSFER, 0);
+    if (!po || !to) { q1(PXH_KILL, ph); q1(PXH_CLOSE, ph); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    static volatile int32_t next_id = 1000;
+    DWORD id = (DWORD)__atomic_add_fetch(&next_id, 4, __ATOMIC_RELAXED);
+    po->fd = ph; po->tid = id;
+    to->fd = th; to->tid = id;
+    if (pi) {
+        *(HANDLE*)(pi + 0) = po;
+        *(HANDLE*)(pi + 8) = to;                          // the "main thread": the same program
+        *(DWORD*)(pi + 16) = id;
+        *(DWORD*)(pi + 20) = id + 1;
+    } else {
+        CloseHandle(po);
+        CloseHandle(to);
+    }
+    return TRUE;
 }
 EXPORT BOOL CreateProcessA(LPCSTR app, LPSTR cmd, void* pa, void* ta, BOOL inh, DWORD fl, void* env, LPCSTR dir, void* si, void* pi) {
-    (void)app; (void)cmd; (void)pa; (void)ta; (void)inh; (void)fl; (void)env; (void)dir; (void)si; (void)pi;
-    return fail(ERROR_NOT_SUPPORTED);
+    (void)pa; (void)ta; (void)env;
+    return start_program(app, cmd, inh, fl, dir, (const uint8_t*)si, (uint8_t*)pi);
+}
+EXPORT BOOL CreateProcessW(LPCWSTR app, LPWSTR cmd, void* pa, void* ta, BOOL inh, DWORD fl, void* env, LPCWSTR dir, void* si, void* pi) {
+    (void)pa; (void)ta; (void)env;
+    char a[300], c[1024], d[300];
+    if (app && !utf8_from_w(app, a, sizeof a)) return fail(ERROR_INVALID_PARAMETER);
+    if (cmd && !utf8_from_w(cmd, c, sizeof c)) return fail(ERROR_INVALID_PARAMETER);
+    if (dir && !utf8_from_w(dir, d, sizeof d)) return fail(ERROR_INVALID_PARAMETER);
+    return start_program(app ? a : 0, cmd ? c : 0, inh, fl, dir ? d : 0, (const uint8_t*)si, (uint8_t*)pi);
 }
 EXPORT BOOL InitializeProcThreadAttributeList(void* l, DWORD n, DWORD f, SIZE_T* size) {
     (void)f;
@@ -1660,7 +1883,20 @@ EXPORT HANDLE CreateNamedPipeW(LPCWSTR n, DWORD om, DWORD pm, DWORD mi, DWORD ob
     SetLastError(ERROR_NOT_SUPPORTED);
     return INVALID_HANDLE_VALUE;
 }
-EXPORT BOOL CreatePipe(HANDLE* r, HANDLE* w, void* sa, DWORD n) { (void)r; (void)w; (void)sa; (void)n; return fail(ERROR_NOT_SUPPORTED); }
+EXPORT BOOL CreatePipe(HANDLE* r, HANDLE* w, void* sa, DWORD n) {
+    (void)sa; (void)n;
+    int32_t ends[2];
+    if (!r || !w) return fail(ERROR_INVALID_PARAMETER);
+    if (q1(PXH_CHAN, (int64_t)ends) < 0) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    kobj_t* a = new_obj(K_PIPE);
+    kobj_t* b = new_obj(K_PIPE);
+    if (!a || !b) { q1(PXH_CLOSE, ends[0]); q1(PXH_CLOSE, ends[1]); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    a->fd = ends[0];
+    b->fd = ends[1]; b->write = 1;
+    *r = a;
+    *w = b;
+    return TRUE;
+}
 EXPORT BOOL ReadFileEx(HANDLE h, LPVOID b, DWORD n, void* o, void* cb) { (void)h; (void)b; (void)n; (void)o; (void)cb; return fail(ERROR_NOT_SUPPORTED); }
 EXPORT BOOL WriteFileEx(HANDLE h, LPCVOID b, DWORD n, void* o, void* cb) { (void)h; (void)b; (void)n; (void)o; (void)cb; return fail(ERROR_NOT_SUPPORTED); }
 EXPORT BOOL GetOverlappedResult(HANDLE h, void* o, DWORD* n, BOOL w) { (void)h; (void)o; (void)n; (void)w; return fail(ERROR_NOT_SUPPORTED); }
@@ -2351,7 +2587,19 @@ EXPORT HANDLE CreateNamedPipeA(LPCSTR n, DWORD o, DWORD m, DWORD mi, DWORD ob, D
     (void)n; (void)o; (void)m; (void)mi; (void)ob; (void)ib; (void)to; (void)sa;
     SetLastError(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE;
 }
-EXPORT BOOL PeekNamedPipe(HANDLE h, void* b, DWORD n, DWORD* r, DWORD* a, DWORD* l) { (void)h; (void)b; (void)n; (void)r; (void)a; (void)l; return fail(ERROR_INVALID_HANDLE); }
+EXPORT BOOL PeekNamedPipe(HANDLE h, void* b, DWORD n, DWORD* r, DWORD* a, DWORD* l) {
+    kobj_t* o = obj(h);
+    if (r) *r = 0;
+    if (a) *a = 0;
+    if (l) *l = 0;
+    if (!o || o->kind != K_PIPE) return fail(ERROR_INVALID_HANDLE);
+    int64_t got = pipe_fill(o, 1);
+    if (got == -PXE_PIPE) return fail(ERROR_BROKEN_PIPE);
+    DWORD have = got > 0 ? (DWORD)got : 0;
+    if (b && n) { DWORD k = have < n ? have : n; pxw_memcpy(b, o->dbuf + o->dpos, k); if (r) *r = k; }
+    if (a) *a = have;
+    return TRUE;
+}
 EXPORT BOOL SetNamedPipeHandleState(HANDLE h, DWORD* m, DWORD* c, DWORD* t) { (void)h; (void)m; (void)c; (void)t; return fail(ERROR_INVALID_HANDLE); }
 EXPORT DWORD GetLogicalDrives(void) { return 1u << 2; }                 // C:
 EXPORT DWORD QueryDosDeviceW(LPCWSTR d, LPWSTR o, DWORD n) { (void)d; (void)o; (void)n; SetLastError(ERROR_FILE_NOT_FOUND); return 0; }

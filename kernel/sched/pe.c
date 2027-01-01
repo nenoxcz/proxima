@@ -1004,7 +1004,10 @@ PX_LATE4 long sys_win(struct regs* r) {
         write_serial(PX_STRL4(" exit code "));
         write_serial_hex(r->rsi & 0xFFFFFFFFULL);
         write_serial(PX_STRL4("\n"));
+        handle_win_code(proc_group(me), (uint32_t)r->rsi);
         return 0;
     }
+    __asm__ volatile("" : "+r"(op));
+    if (op == PXWIN_CODE) return handle_win_code_of(proc_group(me), (long)r->rsi);
     return -PX_EINVAL;
 }
