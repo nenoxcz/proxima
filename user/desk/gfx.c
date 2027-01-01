@@ -875,3 +875,164 @@ void fade_from(uint32_t* kept, rect_t r, float t) {
     }
     free(kept);
 }
+
+// --- Liquid glass (stage 78) ---------------------------------------------------------------
+// A pane of thick clear glass over what is already drawn: what is behind shows
+// through lightly blurred, the edge bends it like a lens (red and blue bend a
+// little differently there), a thin rim catches the light from the top left and
+// a fainter one the bottom. The glass is dimmed just enough that its text stays
+// readable: dark glass with white text over most pictures, light glass with dark
+// text over bright ones (Apple's guidance for its clear glass: a dark layer of
+// about 35 % over bright backgrounds). *mode keeps the choice between frames
+// (it changes only well past the middle, so it does not flicker).
+static uint8_t* lg_src;      // what was behind, as it was read
+static uint8_t* lg_blur;     // and blurred
+static size_t lg_cap;
+static rect_t lg_at;
+static int lg_rad;
+
+static void lg_box(uint8_t* m, int w, int h, int stride, int r) {
+    if (r < 1) return;
+    uint8_t* t = malloc((size_t)(w > h ? w : h));
+    for (int pass = 0; pass < 3; pass++) {
+        for (int y = 0; y < h; y++) {
+            uint8_t* row = m + (size_t)y * w * 3;
+            for (int c = 0; c < 3; c++) {
+                int s = 0;
+                for (int i = -r; i <= r; i++) s += row[(i < 0 ? 0 : i >= w ? w - 1 : i) * 3 + c];
+                for (int x = 0; x < w; x++) {
+                    t[x] = (uint8_t)(s / (2 * r + 1));
+                    int a = x - r, b = x + r + 1;
+                    s += row[(b >= w ? w - 1 : b) * 3 + c] - row[(a < 0 ? 0 : a) * 3 + c];
+                }
+                for (int x = 0; x < w; x++) row[x * 3 + c] = t[x];
+            }
+        }
+        for (int x = 0; x < w; x++)
+            for (int c = 0; c < 3; c++) {
+                int s = 0;
+                for (int i = -r; i <= r; i++) s += m[((size_t)(i < 0 ? 0 : i >= h ? h - 1 : i) * w + x) * 3 + c];
+                for (int y = 0; y < h; y++) {
+                    t[y] = (uint8_t)(s / (2 * r + 1));
+                    int a = y - r, b = y + r + 1;
+                    s += m[((size_t)(b >= h ? h - 1 : b) * w + x) * 3 + c] - m[((size_t)(a < 0 ? 0 : a) * w + x) * 3 + c];
+                }
+                for (int y = 0; y < h; y++) m[((size_t)y * w + x) * 3 + c] = t[y];
+            }
+    }
+    (void)stride;
+    free(t);
+}
+
+static inline float lg_lin(float v) { v /= 255.f; return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
+static inline float lg_clamp(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
+
+int liquid_glass(float x, float y, float w, float h, float r, float alpha, int* mode) {
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    rect_t B = rect_and(R((int)floorf(x), (int)floorf(y), (int)ceilf(x + w) - (int)floorf(x), (int)ceilf(y + h) - (int)floorf(y)), clip);
+    int light = mode ? *mode : 0;
+    if (rect_empty(B) || alpha <= 0.01f) return light;
+    float thick = fminf(fminf(w, h) * 0.5f, 18.f);      // how far in from the edge the glass bends
+    float bend = fminf(thick * 0.9f, 14.f);             // at most this many pixels
+    int rad = h < 40 ? 3 : 5;                          // a light blur: the glass is clear
+    int M = (int)bend + rad * 3 + 2;
+    rect_t S = rect_and(R(B.x - M, B.y - M, B.w + 2 * M, B.h + 2 * M), rect_and(clip, R(0, 0, SW, SH)));
+    size_t n = (size_t)S.w * S.h * 3;
+    if (n > lg_cap) { free(lg_src); free(lg_blur); lg_src = malloc(n); lg_blur = malloc(n); lg_cap = n; lg_at = R(0, 0, 0, 0); }
+    // read what is behind; blur it again only when it changed
+    int same = lg_at.x == S.x && lg_at.y == S.y && lg_at.w == S.w && lg_at.h == S.h && lg_rad == rad;
+    uint8_t* o = lg_src;
+    for (int yy = S.y; yy < S.y + S.h; yy++) {
+        const uint32_t* row = fb + (size_t)yy * SW + S.x;
+        for (int xx = 0; xx < S.w; xx++) {
+            uint32_t p = row[xx];
+            uint8_t rr = (uint8_t)(p >> 16), gg = (uint8_t)(p >> 8), bb = (uint8_t)p;
+            if (same && (o[0] != rr || o[1] != gg || o[2] != bb)) same = 0;
+            o[0] = rr; o[1] = gg; o[2] = bb; o += 3;
+        }
+    }
+    if (!same) {
+        memcpy(lg_blur, lg_src, n);
+        lg_box(lg_blur, S.w, S.h, S.w, rad);
+        lg_at = S; lg_rad = rad;
+    }
+    // how bright it is behind: a high share of the pixels (text must hold over the bright parts)
+    int hist[32] = { 0 }, cnt = 0;
+    for (int yy = B.y; yy < B.y + B.h; yy += 3)
+        for (int xx = B.x; xx < B.x + B.w; xx += 3) {
+            const uint8_t* q = lg_blur + ((size_t)(yy - S.y) * S.w + (xx - S.x)) * 3;
+            float Y = 0.2126f * lg_lin(q[0]) + 0.7152f * lg_lin(q[1]) + 0.0722f * lg_lin(q[2]);
+            hist[(int)(Y * 31.99f)]++; cnt++;
+        }
+    float Y85 = 0;
+    for (int i = 0, acc = 0; i < 32; i++) { acc += hist[i]; if (acc >= cnt * 85 / 100) { Y85 = (i + 0.5f) / 32.f; break; } }
+    if (light ? Y85 < 0.34f : Y85 > 0.52f) light = !light;
+    if (mode) *mode = light;
+    // the dimming: white text wants the glass at or under 12 % luminance, dark text at or over 40 %
+    float tint = light ? lg_clamp((0.40f - Y85) / (1 - Y85 + 1e-3f), 0.16f, 0.75f)
+                       : lg_clamp(1 - 0.18f / (Y85 + 1e-3f), 0.14f, 0.62f);
+    float tc = light ? 255.f : 0.f;
+    float cx = x + w / 2, cy = y + h / 2, hx = w / 2 - r, hy = h / 2 - r;
+    for (int yy = B.y; yy < B.y + B.h; yy++) {
+        uint32_t* d = fb + (size_t)yy * SW;
+        float py = yy + 0.5f - cy;
+        for (int xx = B.x; xx < B.x + B.w; xx++) {
+            float px = xx + 0.5f - cx;
+            float qx = fabsf(px) - hx, qy = fabsf(py) - hy;
+            float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+            float out = sqrtf(ox * ox + oy * oy);
+            float dist = out + fminf(fmaxf(qx, qy), 0) - r;          // < 0 inside
+            float cov = lg_clamp(0.5f - dist, 0, 1) * alpha;
+            if (cov <= 0) continue;
+            // the edge's outward direction
+            float nx, ny;
+            if (out > 1e-4f) { nx = ox / out; ny = oy / out; }
+            else if (qx > qy) { nx = 1; ny = 0; } else { nx = 0; ny = 1; }
+            if (px < 0) nx = -nx;
+            if (py < 0) ny = -ny;
+            float u = -dist;                                          // how deep inside
+            float e = u < thick ? 1 - u / thick : 0;                  // 1 at the edge
+            float disp = bend * e * e;
+            float col[3];
+            for (int c = 0; c < 3; c++) {
+                float k = c == 0 ? 1.10f : c == 2 ? 0.90f : 1.f;      // a faint colour fringe
+                int sx = (int)lg_clamp(xx - nx * disp * k, (float)S.x, (float)(S.x + S.w - 1));
+                int sy = (int)lg_clamp(yy - ny * disp * k, (float)S.y, (float)(S.y + S.h - 1));
+                col[c] = lg_blur[((size_t)(sy - S.y) * S.w + (sx - S.x)) * 3 + c];
+            }
+            float L = 0.2126f * col[0] + 0.7152f * col[1] + 0.0722f * col[2];
+            for (int c = 0; c < 3; c++) {
+                float v = L + (col[c] - L) * 1.25f;                    // a little more colour, as glass shows it
+                col[c] = v + (tc - v) * tint;
+            }
+            // the rim: bright where the edge faces the light (top left), faint at the bottom
+            float face = -(nx * 0.55f + ny * 0.83f);
+            float thin = lg_clamp(1.6f - u, 0, 1);
+            float soft = e * e;
+            float add = thin * (face > 0 ? 0.22f + 0.50f * face : 0.10f + 0.18f * -face) + soft * 0.10f * (face > 0 ? face : 0);
+            // a soft sheen over the top, as light lies on curved glass
+            float top = (yy + 0.5f - y) / (h < 60 ? h : 60);
+            if (top < 1) add += 0.07f * (1 - top) * (1 - top);
+            float sub = soft * 0.10f * (face < 0 ? -face : 0) * (light ? 0.6f : 1.f);
+            uint32_t p = d[xx];
+            float bg[3] = { (float)((p >> 16) & 255), (float)((p >> 8) & 255), (float)(p & 255) };
+            uint32_t res = 0xFF000000u;
+            for (int c = 0; c < 3; c++) {
+                float v = col[c] + (255 - col[c]) * add - col[c] * sub;
+                v = bg[c] + (v - bg[c]) * cov;
+                res |= (uint32_t)lg_clamp(v + 0.5f, 0, 255) << (16 - 8 * c);
+            }
+            d[xx] = res;
+        }
+    }
+    return light;
+}
+
+// text on the glass: 0 main, 1 quieter, 2 faint lines and button fills
+col_t glass_ink(int light, int which) {
+    if (light) return which == 0 ? HEX(0x141418) : which == 1 ? HEX(0x3c3c44) : RGBA(0, 0, 0, 40);
+    return which == 0 ? HEX(0xFFFFFF) : which == 1 ? RGBA(255, 255, 255, 190) : RGBA(255, 255, 255, 38);
+}
+// a colour that still reads on light glass
+col_t glass_accent(int light, col_t c) { return light ? mix(c, HEX(0x000000), 0.38f) : c; }

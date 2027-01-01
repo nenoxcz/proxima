@@ -163,7 +163,7 @@ $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2) $(PXCRYP
 # FreeType's rasterizer under the FreeType License) draws the shapes,
 # stb_truetype (public domain / MIT) the text, in Inter and JetBrains Mono
 # (SIL OFL 1.1, third_party/fonts).
-DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c browser.c lock.c player.c music_decode.c music_cover.c music_mix.c youtube.c notes.c planner.c calc.c photos.c clock.c progwin.c)
+DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c browser.c lock.c player.c music_decode.c music_cover.c music_mix.c youtube.c notes.c planner.c calc.c photos.c clock.c progwin.c shelf.c)
 PLUTOVG_SRCS := $(wildcard third_party/plutovg/source/*.c)
 DESK_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(DESK_SRCS)) $(patsubst third_party/plutovg/source/%.c,$(BUILD)/plutovg/%.o,$(PLUTOVG_SRCS)) $(BUILD)/user/desk/assets.o
 WEBP_SRCS := $(wildcard third_party/libwebp/src/*/*.c)
@@ -174,6 +174,7 @@ $(BUILD)/user/desk/pcm_x64.o: user/desk/pcm_x64.S
 $(BUILD)/user/desk/music_decode.o: user/desk/music_decode.h third_party/dr_libs/dr_wav.h third_party/dr_libs/dr_mp3.h
 $(BUILD)/user/desk/player.o: user/desk/music_decode.h user/desk/music_cover.h user/desk/music_mix.h
 $(BUILD)/user/desk/music_mix.o: user/desk/music_mix.h
+$(BUILD)/user/desk/shell.o $(BUILD)/user/desk/apps.o $(BUILD)/user/desk/shelf.o: user/desk/shelf.h user/desk/desk.h
 $(BUILD)/user/desk/notes.o $(BUILD)/user/desk/planner.o: user/desk/korean.h
 $(BUILD)/user/desk/music_cover.o: user/desk/music_cover.h
 JPEG_SRCS := $(addprefix third_party/jpeg/,$(shell cat third_party/jpeg/sources.txt))

@@ -58,6 +58,9 @@ void dim_rect(rect_t r, float a);
 void spark(rect_t r, const float* v, int n, col_t c);
 void round_clip(rect_t r, float radius);   // fill_rect keeps inside the rounded box
 void round_clip_off(void);
+int liquid_glass(float x, float y, float w, float h, float r, float alpha, int* mode);  // 1: light glass (stage 78)
+col_t glass_ink(int light, int which);    // 0 text, 1 quieter, 2 faint
+col_t glass_accent(int light, col_t c);
 void shadow_fit(float x, float y, float w, float h, int w0, int h0, float r, float dy, float blur, float spread, col_t c, float k);
 plutovg_surface_t* snap_rect(rect_t r, float radius);
 void draw_fit(plutovg_surface_t* s, float x, float y, float w, float h, float k);
@@ -117,6 +120,10 @@ int sys_ptr(px_ptr_ev_t* out, int max);
 void sys_text_pull(void);            // new console lines into the terminal scrollback
 void sys_cur_line(char* out, int cap);
 uint64_t now_ms(void);
+void fmt_size(uint64_t b, char* out, int cap);
+void finder_refresh(void);   // File Explorer reads its folder again (stage 78)
+struct win;
+int finder_drop_dir(struct win* w, rect_t body, int x, int y, char* out, int cap);
 void local_time(int* y, int* mo, int* d, int* wd, int* h, int* mi);
 
 // --- the console scrollback (Terminal) -------------------------------------------

@@ -11,6 +11,8 @@
 #include "desk.h"
 #include "../proxima.h"
 #include "lock.h"
+#include "shelf.h"
+static void drag_chip_draw(void);
 
 float text_tnum(int f, float size, float x, float y, col_t c, const char* s, float ls);
 float text_tnum_w(int f, float size, const char* s, float ls);
@@ -370,6 +372,9 @@ void open_app(int app) {
     w->z = ++ztop;
     nwin++;
     if (app == A_FINDER) strcpy(w->path, "/");
+#ifdef DESK_HOST
+    if (app == A_FINDER && getenv("FINDER_START")) snprintf(w->path, sizeof w->path, "%s", getenv("FINDER_START"));
+#endif
     if (app == A_MUSIC) player_init();
     overlay = OV_NONE;
     dk_bounce[app] = P.motion ? 0 : now_ms();
@@ -1633,7 +1638,7 @@ uint32_t frame_us;            // the last frame's drawing time (System Monitor s
 // once and costs nothing; it opens while the pointer is on it or on a click,
 // and a click on a row opens that row's app. The lock screen shows the same
 // things in a row under the clock.
-enum { LV_TIMER, LV_ASK, LV_PROG, LV_NET, LV_MUSIC, LV_DONE, LV_NOTE };
+enum { LV_TIMER, LV_ASK, LV_PROG, LV_NET, LV_MUSIC, LV_DONE, LV_NOTE, LV_COPY };
 typedef struct { int kind, app; char title[48], sub[96], val[24]; float prog; } live_t;
 #define NLIVE 6
 static live_t lv[NLIVE];
@@ -1641,6 +1646,8 @@ static int nlv, lv_progs;               // rows; programs of the user's running
 static char lv_sig[512];                // what the rows said last time
 static uint64_t tm_end, tm_len, tm_done;   // the timer: when it ends, how long, when it rang
 static float isl_k, isl_kt;             // open: now, where it is going
+static int isl_mode, ball_mode;         // light or dark glass (stage 78)
+static int shelf_off, shelf_pend = -1;   // the shelf's first tile shown; a tile pressed (stage 78)
 static uint64_t net_pk, net_t;          // packets so far, when read
 static unsigned net_rate;               // packets a second
 static struct { int pid; uint64_t seen; char name[16]; } pseen[16];
@@ -1697,6 +1704,29 @@ static int live_poll(void) {
         unsigned at = player_seconds(), len = player_length();
         snprintf(l->val, sizeof l->val, "%s", player_playing() ? "" : "Paused");
         l->prog = len ? (float)at / (float)len : 0;
+    }
+    const copy_info_t* cp = copy_info();
+    if (cp->active && nlv < NLIVE) {   // when it is done, the notice says so
+        live_t* l = &lv[nlv++];
+        memset(l, 0, sizeof *l);
+        l->kind = LV_COPY; l->app = A_FINDER;
+        char a[24], b[24];
+        fmt_size(cp->done, a, sizeof a);
+        fmt_size(cp->total, b, sizeof b);
+        if (cp->active) {
+            if (cp->items == 1) snprintf(l->title, sizeof l->title, "Copying %s", cp->name);
+            else snprintf(l->title, sizeof l->title, "Copying %d items", cp->items);
+            char r[24];
+            fmt_size(cp->rate, r, sizeof r);
+            snprintf(l->sub, sizeof l->sub, "%s of %s to %s, %s/s", a, b, cp->dest, r);
+            snprintf(l->val, sizeof l->val, "%d%%", cp->total ? (int)(cp->done * 100 / cp->total) : 0);
+            l->prog = cp->total ? (float)((double)cp->done / (double)cp->total) : 0;
+        } else {
+            snprintf(l->title, sizeof l->title, "Copied to %s", cp->dest);
+            snprintf(l->sub, sizeof l->sub, "%s, %d %s", b, cp->files, cp->files == 1 ? "file" : "files");
+            snprintf(l->val, sizeof l->val, "Done");
+            l->prog = 1;
+        }
     }
     if (done_ev.at && t - done_ev.at < 10000 && nlv < NLIVE) {
         live_t* l = &lv[nlv++];
@@ -1806,8 +1836,8 @@ static int live_poll(void) {
     return 1;
 }
 
-static const char* live_icon(int k) { return k==LV_MUSIC?"music": k == LV_TIMER ? "timer" : k == LV_ASK ? "lock" : k == LV_PROG ? "terminal" : k == LV_DONE ? "check" : k == LV_NOTE ? "bell" : "network"; }
-static col_t live_col(int k) { return k==LV_MUSIC?HEX(0xff4166): k == LV_TIMER ? HEX(0xff9f0a) : k == LV_ASK ? HEX(0xffd60a) : k == LV_PROG || k == LV_DONE ? HEX(0x34d27b) : k == LV_NOTE ? HEX(0xbf8cff) : HEX(0x2997ff); }
+static const char* live_icon(int k) { return k==LV_MUSIC?"music": k == LV_TIMER ? "timer" : k == LV_ASK ? "lock" : k == LV_PROG ? "terminal" : k == LV_DONE ? "check" : k == LV_NOTE ? "bell" : k == LV_COPY ? "copy" : "network"; }
+static col_t live_col(int k) { return k==LV_MUSIC?HEX(0xff4166): k == LV_TIMER ? HEX(0xff9f0a) : k == LV_ASK ? HEX(0xffd60a) : k == LV_PROG || k == LV_DONE ? HEX(0x34d27b) : k == LV_NOTE ? HEX(0xbf8cff) : k == LV_COPY ? HEX(0x40c8e0) : HEX(0x2997ff); }
 // the music's level as bars: the last few tenths of a second, newest on the right
 static void lvl_bars(float x, float cy, float h, col_t c) {
     for (int i = 0; i < 4; i++) {
@@ -1827,9 +1857,10 @@ static int isl_notice(int app, const char* title, const char* body) {
     return 1;
 }
 
-static int isl_shown(void) { return P.island == 0 || (P.island == 1 && nlv > 0); }
+static int isl_shown(void) { return P.island == 0 || (P.island == 1 && (nlv > 0 || shelf_count() > 0 || fdrag.on)); }
 static float isl_val_w(const live_t* l) { return l->kind == LV_MUSIC && !*l->val ? 18 : text_tnum_w(F_SEMI, 12.5f, l->val, 0); }
 static float isl_closed_w(void) {
+    if (!nlv && shelf_count()) return 170;
     if (!nlv) return 126;
     float w = 14 + 18 + 8 + text_w(F_SEMI, 12.5f, lv[0].title) + 16 + isl_val_w(&lv[0]) + 14;
     if (nlv > 2) w += 22;
@@ -1841,9 +1872,12 @@ static rect_t isl_ball(float k) {
     return R((int)(SW / 2 + w / 2 + 6), 3, 24, 24);
 }
 static int isl_row_h(const live_t* l) { return l->kind == LV_MUSIC ? 92 : 54; }
+static int isl_has_shelf(void) { return shelf_count() > 0 || fdrag.on; }
+#define SHELF_PX 104
 static float isl_open_h(void) {
     float h = 12;
-    if (!nlv) h += 54;
+    if (!nlv && !isl_has_shelf()) h += 54;
+    if (isl_has_shelf()) h += SHELF_PX;
     for (int i = 0; i < nlv; i++) h += isl_row_h(&lv[i]);
     return h + 44 + 8;
 }
@@ -1861,14 +1895,16 @@ static void draw_island(void) {
     if (rect_empty(rect_and(R(r.x - 20, 0, r.w + 40, r.h + 30), clip))) return;
     nisl_hit = 0;
     float e = ease_out(isl_k), rad = 12 + 10 * e;
-    if (e > 0.01f) shadow((float)r.x, (float)r.y, (float)r.w, (float)r.h, rad, 10, 30, 6, RGBA(0, 0, 0, (int)(90 * e)));
-    fill_rrect((float)r.x, (float)r.y, (float)r.w, (float)r.h, rad, HEX(0x000000));
-    col_t wt = HEX(0xFFFFFF), mt = HEX(0x9a9aa2);
+    // liquid glass (stage 78): floats a little over what is behind
+    shadow((float)r.x, (float)r.y, (float)r.w, (float)r.h, rad, 2 + 8 * e, 12 + 18 * e, 0, RGBA(0, 0, 0, (int)(34 + 56 * e)));
+    int lt = liquid_glass((float)r.x, (float)r.y, (float)r.w, (float)r.h, rad, 1.f, &isl_mode);
+    col_t wt = glass_ink(lt, 0), mt = glass_ink(lt, 1);
+#define ACC(k) glass_accent(lt, live_col(k))
     // the timer rang: a soft ring of light for a few seconds
     if (tm_done) {
         int pulse = t_now - tm_done < 60000 && !P.motion;
         float ph = pulse ? 0.5f + 0.5f * sinf((float)(t_now - tm_done) / 160.f) : 0.6f;
-        stroke_rrect((float)r.x + 1, (float)r.y + 1, (float)r.w - 2, (float)r.h - 2, rad - 1, 2, with_alpha(HEX(0xff9f0a), 0.35f + 0.5f * ph));
+        stroke_rrect((float)r.x + 1, (float)r.y + 1, (float)r.w - 2, (float)r.h - 2, rad - 1, 2, with_alpha(glass_accent(lt, HEX(0xff9f0a)), 0.35f + 0.5f * ph));
         if (pulse) busy = 1;
     }
     float ca = clamp01(1 - e * 2.5f), oa = clamp01(e * 2 - 1);
@@ -1881,44 +1917,52 @@ static void draw_island(void) {
             player_art((int)x, r.y + 3, 18, 5);
             plutovg_canvas_restore(cv);
         } else {
-            icon(live_icon(l->kind), x + 1, r.y + 4, 16, 2, with_alpha(live_col(l->kind), ca));
+            icon(live_icon(l->kind), x + 1, r.y + 4, 16, 2, with_alpha(ACC(l->kind), ca));
         }
         float vw = isl_val_w(l);
         float vx = r.x + r.w - 14 - vw - (nlv > 2 ? 22 : 0);
         clip_push(R((int)x + 26, r.y, (int)(vx - x - 26 - 8), 24));
         text(F_SEMI, 12.5f, x + 18 + 8, r.y + 5, with_alpha(wt, ca), l->title);
         clip_pop();
-        if (l->kind == LV_MUSIC && !*l->val) lvl_bars(vx, r.y + 12, 14, with_alpha(live_col(l->kind), ca));
-        else text_tnum(F_SEMI, 12.5f, vx, r.y + 5, with_alpha(live_col(l->kind), ca), l->val, 0);
+        if (l->kind == LV_MUSIC && !*l->val) lvl_bars(vx, r.y + 12, 14, with_alpha(ACC(l->kind), ca));
+        else text_tnum(F_SEMI, 12.5f, vx, r.y + 5, with_alpha(ACC(l->kind), ca), l->val, 0);
         if (nlv > 2) {
             char m[8];
             snprintf(m, sizeof m, "+%d", nlv - 2);
             text(F_SEMI, 11, r.x + r.w - 14 - 16, r.y + 6, with_alpha(mt, ca), m);
         }
     }
+    if (ca > 0.01f && !nlv && shelf_count()) {
+        char m[32];
+        snprintf(m, sizeof m, "%d kept", shelf_count());
+        icon("tray", r.x + 15.f, r.y + 4.f, 16, 2, with_alpha(wt, ca));
+        text(F_SEMI, 12.5f, r.x + 15 + 18 + 8.f, r.y + 5.f, with_alpha(wt, ca), shelf_count() == 1 ? "1 file kept" : m);
+    }
     // the second activity, as a ball of its own (it merges into the island as that opens)
     if (ca > 0.01f && nlv > 1) {
         rect_t b = isl_ball(isl_k);
         live_t* l = &lv[1];
-        fill_circle(b.x + 12.f, b.y + 12.f, 12, with_alpha(HEX(0x000000), ca));
+        shadow((float)b.x, (float)b.y, 24, 24, 12, 2, 10, 0, RGBA(0, 0, 0, (int)(34 * ca)));
+        int blt = liquid_glass((float)b.x, (float)b.y, 24, 24, 12, ca, &ball_mode);
+        col_t bwt = glass_ink(blt, 0);
         if (l->kind == LV_MUSIC) {
             plutovg_canvas_save(cv);
             plutovg_canvas_set_opacity(cv, ca);
             player_art(b.x + 3, b.y + 3, 18, 9);
             plutovg_canvas_restore(cv);
         } else if (l->kind == LV_TIMER || l->kind == LV_PROG) {
-            stroke_circle(b.x + 12.f, b.y + 12.f, 9, 2, with_alpha(wt, 0.18f * ca));
-            if (l->prog > 0.001f) stroke_arc(b.x + 12.f, b.y + 12.f, 9, -1.5708f, -1.5708f + 6.2832f * clamp01(l->prog), 2, with_alpha(live_col(l->kind), ca));
-            icon(live_icon(l->kind), b.x + 7, b.y + 7, 10, 2, with_alpha(live_col(l->kind), ca));
+            stroke_circle(b.x + 12.f, b.y + 12.f, 9, 2, with_alpha(bwt, 0.22f * ca));
+            if (l->prog > 0.001f) stroke_arc(b.x + 12.f, b.y + 12.f, 9, -1.5708f, -1.5708f + 6.2832f * clamp01(l->prog), 2, with_alpha(glass_accent(blt, live_col(l->kind)), ca));
+            icon(live_icon(l->kind), b.x + 7, b.y + 7, 10, 2, with_alpha(glass_accent(blt, live_col(l->kind)), ca));
         } else {
-            icon(live_icon(l->kind), b.x + 5, b.y + 5, 14, 2, with_alpha(live_col(l->kind), ca));
+            icon(live_icon(l->kind), b.x + 5, b.y + 5, 14, 2, with_alpha(glass_accent(blt, live_col(l->kind)), ca));
         }
         if (nisl_hit < NHIT) { isl_hit[nisl_hit] = b; isl_hit_act[nisl_hit++] = 400; }
     }
     if (oa > 0.01f) {
         clip_push(r);
         float y = r.y + 12;
-        if (!nlv) {
+        if (!nlv && !isl_has_shelf()) {
             text_c(F_MED, 13, SW / 2.f, y + 18, with_alpha(mt, oa), "Nothing is going on right now");
             y += 54;
         }
@@ -1935,7 +1979,7 @@ static void draw_island(void) {
                 text(F_SEMI, 13.5f, x + 60, y + 6, with_alpha(wt, oa), l->title);
                 text(F_REG, 11.5f, x + 60, y + 25, with_alpha(mt, oa), l->sub);
                 clip_pop();
-                if (player_playing()) lvl_bars(x + rw - 18, y + 16, 18, with_alpha(live_col(l->kind), oa));
+                if (player_playing()) lvl_bars(x + rw - 18, y + 16, 18, with_alpha(ACC(l->kind), oa));
                 else text_r(F_MED, 11.5f, x + rw, y + 10, with_alpha(mt, oa), "Paused");
                 unsigned at = player_seconds(), len = player_length();
                 char a[16], b2[16];
@@ -1959,20 +2003,96 @@ static void draw_island(void) {
                 y += isl_row_h(l);
                 continue;
             }
-            fill_circle(x + 17, y + 21, 17, with_alpha(live_col(l->kind), 0.20f * oa));
-            icon(live_icon(l->kind), x + 17 - 9, y + 12, 18, 2, with_alpha(live_col(l->kind), oa));
+            fill_circle(x + 17, y + 21, 17, with_alpha(ACC(l->kind), 0.20f * oa));
+            icon(live_icon(l->kind), x + 17 - 9, y + 12, 18, 2, with_alpha(ACC(l->kind), oa));
             float vw = text_tnum_w(F_SEMI, 15, l->val, 0);
             text_tnum(F_SEMI, 15, x + rw - vw, y + 10, with_alpha(wt, oa), l->val, 0);
             clip_push(R((int)x + 44, (int)y, (int)(rw - 44 - vw - 12), 50));
             text(F_SEMI, 13.5f, x + 44, y + 5, with_alpha(wt, oa), l->title);
             text(F_REG, 11.5f, x + 44, y + 24, with_alpha(mt, oa), l->sub);
             clip_pop();
-            if (l->kind == LV_TIMER || l->kind == LV_PROG) {
+            if (l->kind == LV_TIMER || l->kind == LV_PROG || l->kind == LV_COPY) {
                 fill_rrect(x + 44, y + 42, rw - 44, 3, 1.5f, with_alpha(wt, 0.14f * oa));
-                fill_rrect(x + 44, y + 42, (rw - 44) * clamp01(l->prog), 3, 1.5f, with_alpha(live_col(l->kind), oa));
+                fill_rrect(x + 44, y + 42, (rw - 44) * clamp01(l->prog), 3, 1.5f, with_alpha(ACC(l->kind), oa));
             }
             if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)x, (int)y, (int)rw, 50); isl_hit_act[nisl_hit++] = i; }
             y += 54;
+        }
+        // the shelf (stage 78): files kept here to hand on; a dragged file can be dropped on it
+        if (isl_has_shelf()) {
+            if (nlv) { line_h(r.x + 14, (int)y, r.w - 28, with_alpha(wt, 0.10f * oa)); }
+            float x = r.x + 14, rw = r.w - 28, sy = y + 8;
+            icon("tray", x, sy + 1, 16, 2, with_alpha(mt, oa));
+            text(F_SEMI, 12.5f, x + 22, sy + 1, with_alpha(wt, oa), "Shelf");
+            int n = shelf_count();
+            if (n) {
+                char c[24];
+                snprintf(c, sizeof c, "%d", n);
+                text(F_MED, 12, x + 22 + text_w(F_SEMI, 12.5f, "Shelf") + 8, sy + 2, with_alpha(mt, oa), c);
+                if (!fdrag.on) {
+                    float cw = text_w(F_MED, 12, "Clear") + 20;
+                    fill_rrect(x + rw - cw, sy - 3, cw, 22, 11, with_alpha(wt, 0.10f * oa));
+                    text_c(F_MED, 12, x + rw - cw / 2, sy + 1, with_alpha(wt, oa), "Clear");
+                    if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)(x + rw - cw), (int)sy - 3, (int)cw, 22); isl_hit_act[nisl_hit++] = 700; }
+                }
+            }
+            float ty = sy + 26;
+            int drop = fdrag.on && fdrag.src == 0;
+            if (drop) {
+                int over = in_rect(r, mouse_x, mouse_y);
+                col_t ac = glass_accent(lt, T.accent);
+                if (over) fill_rrect(x, ty, rw, 66, 14, with_alpha(ac, 0.22f * oa));
+                for (float dx = 0; dx < rw - 14; dx += 12) {   // a dashed edge
+                    fill_rrect(x + 7 + dx, ty, 6, 1.5f, 0.7f, with_alpha(ac, oa));
+                    fill_rrect(x + 7 + dx, ty + 64.5f, 6, 1.5f, 0.7f, with_alpha(ac, oa));
+                }
+                for (float dy = 0; dy < 52; dy += 12) {
+                    fill_rrect(x, ty + 7 + dy, 1.5f, 6, 0.7f, with_alpha(ac, oa));
+                    fill_rrect(x + rw - 1.5f, ty + 7 + dy, 1.5f, 6, 0.7f, with_alpha(ac, oa));
+                }
+                text_c(F_SEMI, 13, SW / 2.f, ty + 16, with_alpha(wt, oa), over ? "Let go to keep it" : "Drop here to keep it");
+                char cut[96];
+                text_fit(F_REG, 11.5f, fdrag.name, rw - 40, cut, sizeof cut);
+                text_c(F_REG, 11.5f, SW / 2.f, ty + 36, with_alpha(mt, oa), cut);
+            } else if (!n) {
+                text_c(F_REG, 12, SW / 2.f, ty + 22, with_alpha(mt, oa), "Drag a file here from File Explorer to keep it");
+            } else {
+                int fit = (int)((rw + 8) / 72);
+                if (shelf_off >= n) shelf_off = 0;
+                int left = n - shelf_off;
+                int paged = n > fit;
+                int show = paged ? (left > fit - 1 ? fit - 1 : left) : n;
+                for (int i = 0; i < show; i++) {
+                    const shelf_item_t* it = shelf_item(shelf_off + i);
+                    float tx = x + i * 72;
+                    rect_t tr = R((int)tx, (int)ty, 64, 66);
+                    int hov = in_rect(tr, mouse_x, mouse_y);
+                    fill_rrect(tx, ty, 64, 46, 12, with_alpha(wt, (hov ? 0.16f : 0.09f) * oa));
+                    const char* k = file_kind(it->name, it->dir);
+                    col_t ic = it->gone ? with_alpha(mt, 0.5f * oa) : with_alpha(it->dir ? glass_accent(lt, T.accent) : wt, oa);
+                    icon(!strcmp(k, "folder") ? "folder-sm" : k, tx + 32 - 12, ty + 11, 24, 1.8f, ic);
+                    char cut[96];
+                    text_fit(F_REG, 10.5f, it->name, 68, cut, sizeof cut);
+                    text_c(F_REG, 10.5f, tx + 32, ty + 50, with_alpha(it->gone ? mt : wt, oa), cut);
+                    if (hov && !fdrag.on) {
+                        fill_circle(tx + 58, ty + 6, 8, with_alpha(lt ? HEX(0x3c3c44) : HEX(0xe8e8ee), oa));
+                        icon("x", tx + 58 - 5, ty + 1, 10, 2.2f, with_alpha(lt ? HEX(0xffffff) : HEX(0x141418), oa));
+                        if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)tx + 48, (int)ty - 4, 20, 20); isl_hit_act[nisl_hit++] = 600 + shelf_off + i; }
+                    }
+                    if (nisl_hit < NHIT) { isl_hit[nisl_hit] = tr; isl_hit_act[nisl_hit++] = 500 + shelf_off + i; }
+                }
+                if (paged) {
+                    float tx = x + show * 72;
+                    int rest = n - shelf_off - show;
+                    fill_rrect(tx, ty, 64, 46, 12, with_alpha(wt, 0.06f * oa));
+                    char m[16];
+                    if (rest > 0) snprintf(m, sizeof m, "+%d", rest); else snprintf(m, sizeof m, "%d", n);
+                    text_c(F_SEMI, 14, tx + 32, ty + 14, with_alpha(mt, oa), m);
+                    text_c(F_REG, 10.5f, tx + 32, ty + 50, with_alpha(mt, oa), rest > 0 ? "more" : "first");
+                    if (nisl_hit < NHIT) { isl_hit[nisl_hit] = R((int)tx, (int)ty, 64, 66); isl_hit_act[nisl_hit++] = 800; }
+                }
+            }
+            y += SHELF_PX;
         }
         // the timer's buttons
         line_h(r.x + 14, (int)y, r.w - 28, with_alpha(wt, 0.10f * oa));
@@ -1999,7 +2119,9 @@ static void draw_island(void) {
         }
         clip_pop();
     }
+#undef ACC
 }
+
 static void isl_step(void) {
     float k = approach(isl_k, isl_kt, 70);
     if (k != isl_k) { isl_k = k; damage(isl_damage()); }
@@ -2034,6 +2156,13 @@ static int isl_click(int x, int y) {
         else if (a == 300 || a == 302) { player_step(a == 300 ? -1 : 1); live_poll(); damage(isl_damage()); }
         else if (a == 301) { player_toggle(); live_poll(); damage(isl_damage()); }
         else if (a == 400) continue;
+        else if (a == 700) { shelf_clear(); shelf_off = 0; damage(isl_damage()); }
+        else if (a >= 600 && a < 600 + SHELF_MAX) { shelf_remove(a - 600); damage(isl_damage()); }
+        else if (a >= 500 && a < 500 + SHELF_MAX) {
+            const shelf_item_t* it = shelf_item(a - 500);
+            if (it) { file_drag_arm(1, a - 500, it->path, it->dir, x, y); shelf_pend = a - 500; }
+        }
+        else if (a == 800) { shelf_off += 4; if (shelf_off >= shelf_count()) shelf_off = 0; damage(isl_damage()); }
         else if (a >= 200 && a < 204) clock_start_timer(TM_MIN[a - 200] * 60u);
         else if (a >= 0 && a < nlv) {
             if (lv[a].kind == LV_TIMER && tm_done) timer_program(0, 0);
@@ -2058,6 +2187,8 @@ void timer_program(uint64_t length,uint64_t remaining) {
 static void isl_hover(void) {
     if (!isl_shown() || locked) return;
     int in = in_rect(isl_rect(isl_k), mouse_x, mouse_y);
+    // a file from File Explorer: the island opens as it comes near the top
+    if (fdrag.on && fdrag.src == 0) in = in || in_rect(R(SW / 2 - 260, 0, 520, 110), mouse_x, mouse_y);
     float kt = in ? 1 : 0;
     if (kt != isl_kt) { isl_kt = kt; damage(isl_damage()); }
 }
@@ -2111,7 +2242,7 @@ static void lock_island(void) {
 }
 static rect_t lkp_rect(void) { return R(SW / 2 - 190, SH - 66 - 28 - 96, 380, 96); }
 static rect_t lkp_hit[3];
-static int lkp_shown;
+static int lkp_shown, lkp_mode;
 static void lock_player_draw(float a) {
     lkp_shown = 0;
     if (a <= 0.01f || !player_active()) return;
@@ -2119,8 +2250,12 @@ static void lock_player_draw(float a) {
     col_t w = HEX(0xFFFFFF), m = RGBA(255, 255, 255, 170);
     plutovg_canvas_save(cv);
     plutovg_canvas_set_opacity(cv, a);
-    glass_rrect((float)c.x, (float)c.y, (float)c.w, (float)c.h, 22, RGBA(0, 0, 0, 70));
-    hairline_rrect((float)c.x, (float)c.y, (float)c.w, (float)c.h, 22, RGBA(255, 255, 255, 60));
+    plutovg_canvas_restore(cv);
+    shadow((float)c.x, (float)c.y, (float)c.w, (float)c.h, 22, 8, 28, 0, RGBA(0, 0, 0, (int)(60 * a)));
+    int lt = liquid_glass((float)c.x, (float)c.y, (float)c.w, (float)c.h, 22, a, &lkp_mode);
+    w = glass_ink(lt, 0); m = glass_ink(lt, 1);
+    plutovg_canvas_save(cv);
+    plutovg_canvas_set_opacity(cv, a);
     player_art(c.x + 14, c.y + 14, 50, 10);
     plutovg_canvas_restore(cv);
     live_t* l = NULL;
@@ -2131,7 +2266,7 @@ static void lock_player_draw(float a) {
     text(F_SEMI, 14, tx, c.y + 16, with_alpha(w, a), l->title);
     text(F_REG, 12, tx, c.y + 35, with_alpha(m, a), l->sub);
     clip_pop();
-    if (player_playing()) lvl_bars(c.x + c.w - 16 - 18, c.y + 28, 18, with_alpha(HEX(0xff4166), a));
+    if (player_playing()) lvl_bars(c.x + c.w - 16 - 18, c.y + 28, 18, with_alpha(glass_accent(lt, HEX(0xff4166)), a));
     unsigned at = player_seconds(), len = player_length();
     char s1[16], s2[16];
     snprintf(s1, sizeof s1, "%u:%02u", at / 60, at % 60);
@@ -2195,6 +2330,7 @@ static void render(rect_t d) {
             if (menu_open >= 0) { rect_t r = menu_rect(menu_open); faded(draw_menu, R(r.x - 70, r.y - 40, r.w + 140, r.h + 130), menu_k); }
         }
     }
+    if (!locked) drag_chip_draw();
     draw_curtain();
     if (P.bright < 100) dim_rect(d, (100 - P.bright) / 180.f);
     plutovg_canvas_restore(cv);
@@ -2274,6 +2410,7 @@ static int win_at(int x, int y) {
 }
 
 static void isl_hover(void);
+static void file_drag_end(int x, int y);
 static void hover_update(void) {
     isl_hover();
     int hd = -1;
@@ -2494,7 +2631,9 @@ static void photo_motion(int x,int y,int release) {
         damage(b); break;
     }
 }
+static void file_drag_move(int x, int y);
 static void pointer_move(int x, int y) {
+    if (fdrag.armed) { file_drag_move(x, y); if (fdrag.on) return; }
     if (photos_dragging()) { photo_motion(x,y,0); return; }
     if (player_drag(x,0)) return;
     if (drag) {
@@ -2530,6 +2669,130 @@ static void pointer_move(int x, int y) {
         if (b != P.bright) { P.bright = b; damage_all(); }
         return;
     }
+}
+
+// --- Files dragged about (stage 78): onto the island's shelf, into a folder, to an app ---------
+static rect_t chip_rect(int x, int y) {
+    float w = text_w(F_MED, 12.5f, fdrag.name) + 44;
+    if (w > 260) w = 260;
+    return R(x + 10, y + 12, (int)w, 30);
+}
+static int chip_mode;
+static void drag_chip_draw(void) {
+    if (!fdrag.on) return;
+    rect_t c = chip_rect(mouse_x, mouse_y);
+    if (rect_empty(rect_and(R(c.x - 20, c.y - 20, c.w + 40, c.h + 40), clip))) return;
+    shadow((float)c.x, (float)c.y, (float)c.w, (float)c.h, 15, 6, 18, 0, RGBA(0, 0, 0, 70));
+    int lt = liquid_glass((float)c.x, (float)c.y, (float)c.w, (float)c.h, 15, 1.f, &chip_mode);
+    const char* k = file_kind(fdrag.name, fdrag.dir);
+    icon(!strcmp(k, "folder") ? "folder-sm" : k, c.x + 10.f, c.y + 7.f, 16, 2, glass_ink(lt, 0));
+    char cut[96];
+    text_fit(F_MED, 12.5f, fdrag.name, c.w - 38, cut, sizeof cut);
+    text(F_MED, 12.5f, c.x + 34.f, c.y + 7.f, glass_ink(lt, 0), cut);
+}
+static void chip_damage(int x, int y) { rect_t c = chip_rect(x, y); damage(R(c.x - 30, c.y - 30, c.w + 60, c.h + 60)); }
+
+static void parent_of(const char* p, char* out, int cap) {
+    snprintf(out, (size_t)cap, "%s", p);
+    char* s = strrchr(out, '/');
+    if (s == out) out[1] = 0; else if (s) *s = 0;
+}
+static const char* name_of(const char* p) { const char* s = strrchr(p, '/'); return s && s[1] ? s + 1 : p; }
+
+// a file handed to Terminal: its path at the prompt, as a Mac's Terminal does
+static void type_path(const char* p) {
+    char b[300];
+    int n = strchr(p, ' ') ? snprintf(b, sizeof b, "\"%s\" ", p) : snprintf(b, sizeof b, "%s ", p);
+    if (n > 0) sys_type(b, n < (int)sizeof b ? n : (int)sizeof b - 1);
+}
+// File Explorer there, with the file picked
+static void show_in_finder(const char* p, int dir) {
+    if (dir) { go_place(p); return; }
+    char d[256];
+    parent_of(p, d, sizeof d);
+    go_place(d);
+    for (int i = 0; i < nwin; i++) if (wins[i].app == A_FINDER) snprintf(wins[i].pick, sizeof wins[i].pick, "%s", name_of(p));
+}
+// 1: app took the file. Only that one file goes to it, and only because the user handed it over.
+static int hand_to(int app, const char* p, int dir) {
+    const char* k = file_kind(name_of(p), dir);
+    char m[160];
+    if (app == A_MUSIC && !strcmp(k, "music")) { open_app(A_MUSIC); player_file(p); return 1; }
+    if (app == A_PHOTOS && !strcmp(k, "image")) { open_app(A_PHOTOS); photos_open(p); return 1; }
+    if (app == A_FINDER) { show_in_finder(p, dir); return 1; }
+    if (app == A_TERMINAL) { open_app(A_TERMINAL); type_path(p); return 1; }
+    if (app == A_MUSIC || app == A_PHOTOS) {
+        snprintf(m, sizeof m, "%s opens %s files only", APPS[app].label, app == A_MUSIC ? "MP3 and WAV" : "picture");
+        isl_notice(app, name_of(p), m);
+    }
+    return 0;
+}
+static void shelf_open(int i) {
+    const shelf_item_t* it = shelf_item(i);
+    if (!it) return;
+    if (it->gone) { isl_notice(A_FINDER, it->name, "It was moved or removed, so it can't be opened"); return; }
+    const char* k = file_kind(it->name, it->dir);
+    isl_kt = 0;
+    if (!strcmp(k, "music")) hand_to(A_MUSIC, it->path, 0);
+    else if (!strcmp(k, "image")) hand_to(A_PHOTOS, it->path, 0);
+    else show_in_finder(it->path, it->dir);
+    damage_all();
+}
+static void copy_into(const char* p, const char* dir) {
+    char par[256];
+    parent_of(p, par, sizeof par);
+    if (!strcmp(par, dir) && fdrag.src == 0) return;   // put back where it was: nothing to do
+    const char* one[1] = { p };
+    if (copy_start(one, 1, dir)) { busy = 1; live_poll(); damage(isl_damage()); }
+}
+static void file_drop(int x, int y) {
+    damage_all();
+    // the island: keep it
+    if (isl_shown() && (in_rect(isl_rect(isl_k), x, y) || in_rect(R(SW / 2 - 240, 0, 480, 40), x, y))) {
+        if (fdrag.src == 0) {
+            int r = shelf_add(fdrag.path);
+            if (r < 0) isl_notice(A_FINDER, fdrag.name, shelf_count() >= SHELF_MAX ? "The shelf is full: hand something on first" : "It could not be kept");
+            shelf_off = 0;
+        }
+        return;
+    }
+    // the dock: hand it to that app
+    int it[A_COUNT], n = dock_items(it);
+    int h = dock_hit(x, y, n);
+    if (h >= 0 && h < n) { hand_to(it[h], fdrag.path, fdrag.dir); isl_kt = 0; return; }
+    if (in_rect(dock_rect(), x, y)) return;
+    // a window
+    int wi = win_at(x, y);
+    if (wi < 0) return;
+    win_t* w = &wins[wi];
+    char dir[256];
+    if (w->app == A_FINDER && finder_drop_dir(w, win_body(w), x, y, dir, sizeof dir)) { copy_into(fdrag.path, dir); return; }
+    if (w->app == A_TERMINAL || w->app == A_MUSIC || w->app == A_PHOTOS) { raise_win(w); hand_to(w->app, fdrag.path, fdrag.dir); }
+}
+static void file_drag_move(int x, int y) {
+    if (!fdrag.armed) return;
+    if (!fdrag.on) {
+        int dx = x - fdrag.sx, dy = y - fdrag.sy;
+        if (dx * dx + dy * dy < 36) return;
+        fdrag.on = fdrag.moved = 1;
+        shelf_pend = -1;
+        damage_all();
+    }
+    chip_damage(mouse_x, mouse_y);
+    chip_damage(x, y);
+    // over a window: File Explorer shows where it would go
+    int wi = win_at(x, y);
+    if (wi >= 0) damage(win_body(&wins[wi]));
+    damage(isl_damage());
+}
+static void file_drag_end(int x, int y) {
+    if (!fdrag.armed) return;
+    int was = fdrag.on;
+    fdrag.armed = fdrag.on = 0;
+    if (was) { chip_damage(x, y); file_drop(x, y); }
+    else if (shelf_pend >= 0 && fdrag.src == 1) shelf_open(shelf_pend);
+    shelf_pend = -1;
+    damage(isl_damage());
 }
 
 static void key(char c) {
@@ -2659,8 +2922,18 @@ int main(void) {
         prog_poll();                                  // programs' windows (stage 73)
         prog_keys(front(), locked, overlay);
         prog_focus(front(), locked, overlay);
+        if (copy_busy()) {
+            copy_step(12);
+            busy = 1;
+            live_poll();
+            damage(isl_damage());
+            if (!copy_busy()) damage_all();   // File Explorer shows the new files
+        }
         if (!rect_empty(dirty)) {
             rect_t d = dirty;
+            // the island's glass shows what is behind it: redraw all of it, never a part
+            if ((isl_shown() || locked) && !rect_empty(rect_and(d, isl_damage()))) d = rect_or(d, isl_damage());
+            if (locked && lkp_shown && !rect_empty(rect_and(d, lkp_rect()))) d = rect_or(d, R(lkp_rect().x - 40, lkp_rect().y - 40, lkp_rect().w + 80, lkp_rect().h + 80));
             dirty = R(0, 0, 0, 0);
             render(d);
             show(d);
@@ -2706,11 +2979,12 @@ int main(void) {
                     continue;
                 }
                 if (b != buttons) {
-                    if (!b && (drag || slider_drag)) pointer_move(nx,ny);
+                    if (!b && (drag || slider_drag || fdrag.armed)) pointer_move(nx,ny);
                     move_cursor(nx, ny);
                     if (b) click(nx, ny);
                     else {
                         player_drag(nx,1);
+                        file_drag_end(nx, ny);
                         if (photos_dragging()) photo_motion(nx,ny,1);
                         if (drag || slider_drag) { if (slider_drag) prefs_save(); damage_all(); }
                         drag = 0; slider_drag = 0;
@@ -2747,6 +3021,9 @@ int main(void) {
             }
             if(overlay==OV_LAUNCH && timer_length()) damage(launch_widget(2));
             damage(mbr_cpu);
+            shelf_sync();
+            { static int sr; if (++sr % 5 == 0) shelf_refresh(); }
+            { static int sv = -1; if (sv != shelf_ver) { sv = shelf_ver; if (!locked) damage(isl_damage()); } }
             if (live_poll() || tm_end) {
                 if (!locked) damage(isl_damage());
                 else if (P.lockrow) damage(R(0, (int)live_row_y() - 10, SW, 50));

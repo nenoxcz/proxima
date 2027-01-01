@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include "desk.h"
+#include "shelf.h"
 #include "lock.h"
 
 float text_tnum(int f, float size, float x, float y, col_t c, const char* s, float ls);
@@ -23,7 +24,7 @@ static void card(float x, float y, float w, float h) {
     hairline_rrect(x, y, w, h, 14, T.hairline);
 }
 
-static void fmt_size(uint64_t b, char* out, int cap) {
+void fmt_size(uint64_t b, char* out, int cap) {
     if (b < 1024) snprintf(out, (size_t)cap, "%u B", (unsigned)b);
     else if (b < 1024 * 1024) snprintf(out, (size_t)cap, "%u KB", (unsigned)((b + 1023) / 1024));
     else if (b < 1024ull * 1024 * 1024) snprintf(out, (size_t)cap, "%.1f MB", b / 1048576.0);
@@ -144,6 +145,20 @@ static void finder_load(win_t* w) {
     snprintf(ents_path, sizeof ents_path, "%s", w->path);
 }
 
+void finder_refresh(void) { ents_for = -1; }
+
+// where a file dragged over File Explorer would go: the folder under the
+// pointer, else the folder the window shows (stage 78)
+static int finder_grid_at(win_t* w, rect_t b, int x, int y);
+int finder_drop_dir(win_t* w, rect_t b, int x, int y, char* out, int cap) {
+    if (w->app != A_FINDER || !in_rect(R(b.x + 189, b.y, b.w - 189, b.h), x, y)) return 0;
+    finder_load(w);
+    int i = finder_grid_at(w, b, x, y);
+    if (i >= 0 && ents[i].dir) snprintf(out, (size_t)cap, "%s%s%s", w->path, strcmp(w->path, "/") ? "/" : "", ents[i].n);
+    else snprintf(out, (size_t)cap, "%s", w->path);
+    return 1;
+}
+
 static const char* kind_of(const fent_t* f) {
     if (f->dir) return "folder";
     const char* e = strrchr(f->n, '.');
@@ -210,7 +225,9 @@ static void finder_draw(win_t* w, rect_t b) {
         float ix = m.x + 18 + c * (cw + 6), iy = gy + r * (chh + 6);
         fent_t* f = &ents[i];
         int on = !strcmp(w->pick, f->n);
-        if (on) fill_rrect(ix, iy, cw, chh, 12, T.accent_soft);
+        int tgt = fdrag.on && f->dir && in_rect(R((int)ix, (int)iy, (int)cw, (int)chh), mouse_x, mouse_y);
+        if (tgt) { fill_rrect(ix, iy, cw, chh, 12, T.accent_soft); stroke_rrect(ix + 1, iy + 1, cw - 2, chh - 2, 11, 2, T.accent); }
+        else if (on) fill_rrect(ix, iy, cw, chh, 12, T.accent_soft);
         else if (in_rect(R((int)ix, (int)iy, (int)cw, (int)chh), mouse_x, mouse_y)) fill_rrect(ix, iy, cw, chh, 12, T.hairline_soft);
         const char* k = kind_of(f);
         if (f->dir) icon("folder-sm", ix + cw / 2 - 22, iy + 14, 44, 1.4f, T.accent);
@@ -225,6 +242,11 @@ static void finder_draw(win_t* w, rect_t b) {
         char sz[24];
         if (f->dir) snprintf(sz, sizeof sz, "\xE2\x80\x94"); else fmt_size(f->size, sz, sizeof sz);
         text_c(F_REG, 11, ix + cw / 2, iy + 14 + 44 + 7 + nl * 15 + 4, T.muted, sz);
+    }
+    // a file dragged over the window: it would be copied here
+    if (fdrag.on && in_rect(m, mouse_x, mouse_y)) {
+        int over_dir = finder_grid_at(w, b, mouse_x, mouse_y);
+        if (over_dir < 0 || !ents[over_dir].dir) stroke_rrect(m.x + 4, m.y + 4, m.w - 8, m.h - 8, 10, 2, T.accent);
     }
     // more than fits: a scroll bar to click
     int total_rows = (nents + cols - 1) / cols;
@@ -293,8 +315,35 @@ static void finder_open_file(win_t* w, fent_t* f) {
     else w->lookbuf[n] = 0;
 }
 
+static int finder_open_pend = -1, finder_open_win = -1;
+static int finder_grid_at(win_t* w, rect_t b, int x, int y) {
+    rect_t m = R(b.x + 189, b.y, b.w - 189, b.h);
+    int cols = finder_cols(m);
+    float gy = m.y + 18 + 24 + 16, cw = (m.w - 36 - 6 * (cols - 1)) / (float)cols, chh = 124;
+    for (int i = w->scroll * cols; i < nents; i++) {
+        int c = i % cols, r = i / cols - w->scroll;
+        float ix = m.x + 18 + c * (cw + 6), iy = gy + r * (chh + 6);
+        if (iy > m.y + m.h) break;
+        if (in_rect(R((int)ix, (int)iy, (int)cw, (int)chh), x, y)) return i;
+    }
+    return -1;
+}
 static int finder_click(win_t* w, rect_t b, int x, int y, int down) {
-    if (!down) return 0;
+    if (!down) {
+        // a second click opens, when the press did not turn into a drag
+        int i = finder_open_pend;
+        finder_open_pend = -1;
+        if (i >= 0 && finder_open_win == w->id && i < nents && !fdrag.moved && !strcmp(w->pick, ents[i].n)) {
+            fent_t* f = &ents[i];
+            if (f->dir) {
+                size_t l = strlen(w->path);
+                snprintf(w->path + l, sizeof w->path - l, "%s%s", strcmp(w->path, "/") ? "/" : "", f->n);
+                w->pick[0] = 0; w->scroll = 0;
+            } else finder_open_file(w, f);
+            return 1;
+        }
+        return 0;
+    }
     rect_t m = R(b.x + 189, b.y, b.w - 189, b.h);
     if (w->look) {
         w->look = 0;
@@ -330,13 +379,11 @@ static int finder_click(win_t* w, rect_t b, int x, int y, int down) {
         float ix = m.x + 18 + c * (cw + 6), iy = gy + r * (chh + 6);
         if (!in_rect(R((int)ix, (int)iy, (int)cw, (int)chh), x, y)) continue;
         fent_t* f = &ents[i];
-        if (!strcmp(w->pick, f->n)) {
-            if (f->dir) {
-                size_t l = strlen(w->path);
-                snprintf(w->path + l, sizeof w->path - l, "%s%s", strcmp(w->path, "/") ? "/" : "", f->n);
-                w->pick[0] = 0; w->scroll = 0;
-            } else finder_open_file(w, f);
-        } else snprintf(w->pick, sizeof w->pick, "%s", f->n);
+        char p[512];
+        snprintf(p, sizeof p, "%s%s%s", w->path, strcmp(w->path, "/") ? "/" : "", f->n);
+        file_drag_arm(0, -1, p, f->dir, x, y);   // it may become a drag (stage 78)
+        if (!strcmp(w->pick, f->n)) { finder_open_pend = i; finder_open_win = w->id; }
+        else snprintf(w->pick, sizeof w->pick, "%s", f->n);
         return 1;
     }
     w->pick[0] = 0;
