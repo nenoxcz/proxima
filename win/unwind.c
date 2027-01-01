@@ -247,9 +247,11 @@ static int on_stack(uint64_t sp) {
 // 0: the end of the walk. s describes the frame stepped out of, and *prev (if given)
 // gets its registers as they were inside it.
 typedef struct { uint64_t pc, base, frame; px_rf_t* fe; void* hdata; px_lang_t h; } px_step_t;
+static int disp_redirect(px_ctx_t* c);
 static int walk_step(px_ctx_t* c, int phase, ULONG ht, px_step_t* s, px_ctx_t* prev) {
     for (int guard = 0; guard < 4; guard++) {
         if (eh_hook && c->Rip == eh_hook_pc && eh_hook(phase, c)) continue;   // out of a catch block
+        if (disp_redirect(c)) continue;                  // out of kernel32's own dispatching
         break;
     }
     if (prev) *prev = *c;
@@ -275,7 +277,67 @@ static __attribute__((noreturn)) void unhandled(px_erec_t* rec, px_ctx_t* ctx) {
 }
 
 // Search phase: every frame's exception handler, from ctx (the raiser's caller) out
+// Stage 75: exceptions being dispatched, by their original registers. GCC's handler
+// (mingw programs: DXVK) unwinds with RtlUnwindEx from inside the handler, passing those
+// registers; kernel32's own frames between it and the exception carry no unwind tables,
+// so RtlUnwindEx starts its walk from the registers the exception was raised with,
+// which reaches the same frames Windows' walk from the dispatcher would.
+#define DISP_N 64
+// an entry: the registers, and the thread (its TEB) whose stack holds them
+static px_ctx_t* volatile disp_ctx[DISP_N];
+static uint8_t* volatile disp_teb[DISP_N];
+static volatile uint32_t disp_lock;
+static void dl_lock(void) { while (__atomic_exchange_n(&disp_lock, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
+static void dl_unlock(void) { __atomic_store_n(&disp_lock, 0, __ATOMIC_RELEASE); }
+static void disp_add(px_ctx_t* c) {
+    uint8_t* me = pxw_teb();
+    uint64_t sp = (uint64_t)__builtin_frame_address(0);
+    dl_lock();
+    int slot = -1;
+    for (int i = 0; i < DISP_N; i++) {
+        // entries of this thread below this frame belong to frames that are gone (a handler
+        // that left by unwinding never came back to take its own)
+        if (disp_ctx[i] && disp_teb[i] == me && ((uint64_t)disp_ctx[i] < sp || disp_ctx[i] == c)) disp_ctx[i] = NULL;
+        if (!disp_ctx[i] && slot < 0) slot = i;
+    }
+    if (slot >= 0) { disp_ctx[slot] = c; disp_teb[slot] = me; }
+    dl_unlock();
+}
+static int disp_take(px_ctx_t* c) {
+    if (!c) return 0;
+    uint8_t* me = pxw_teb();
+    int found = 0;
+    dl_lock();
+    for (int i = 0; i < DISP_N; i++)
+        if (disp_ctx[i] == c && disp_teb[i] == me) { disp_ctx[i] = NULL; found = 1; }
+    dl_unlock();
+    return found;
+}
+
+// A walk that reaches kernel32's own code (no unwind tables) came out of a handler that
+// an exception dispatch or an unwind called: it goes on in the frame that dispatch or
+// unwind was at, the nearest registered registers above this point of the stack. That is
+// what Windows' dispatcher frames do for a nested exception or unwind (a collided unwind).
+extern char __ImageBase;
+static int disp_redirect(px_ctx_t* c) {
+    uint64_t lo = (uint64_t)&__ImageBase;
+    uint64_t hi = lo + *(uint32_t*)(lo + *(uint32_t*)(lo + 0x3C) + 0x50);   // SizeOfImage
+    if (c->Rip < lo || c->Rip >= hi) return 0;
+    uint8_t* me = pxw_teb();
+    px_ctx_t* best = NULL;
+    dl_lock();
+    for (int i = 0; i < DISP_N; i++) {
+        px_ctx_t* x = disp_ctx[i];
+        if (x && disp_teb[i] == me && (uint64_t)x > c->CX_RSP && (!best || x < best)) best = x;
+    }
+    if (best) *c = *best;
+    dl_unlock();
+    return best != NULL;
+}
+
 EXPORT __attribute__((noreturn)) void PxDispatchException(px_erec_t* rec, px_ctx_t* orig) {
+    disp_take(orig);                                         // a stale entry at this address
+    disp_add(orig);
     px_ctx_t c = *orig;
     px_step_t s;
     for (int n = 0; n < 100000; n++) {
@@ -288,6 +350,7 @@ EXPORT __attribute__((noreturn)) void PxDispatchException(px_erec_t* rec, px_ctx
                 PxSay("\n[kernel32] a handler tried to go on after an exception that cannot be continued\n");
                 PxExit(0xC0000025);
             }
+            disp_take(orig);
             RtlRestoreContext(orig, rec);
         }
     }
@@ -324,8 +387,12 @@ EXPORT int PxUnwindWalk(px_erec_t* rec, uint64_t target_frame, uint64_t target_i
         rec->ExceptionFlags |= EXC_UNWINDING;
         if (target) rec->ExceptionFlags |= EXC_TARGET_UNWIND;
         if (s.h) {
-            px_dc_t dc = { s.pc, s.base, s.fe, s.frame, target_ip, c, (void*)s.h, s.hdata, NULL, 0, 0 };
+            // the target frame's handler may set registers for where it goes on (GCC's puts
+            // the catch's selector in Rdx) in either context it is given: both are prev then
+            px_dc_t dc = { s.pc, s.base, s.fe, s.frame, target_ip, target ? &prev : c, (void*)s.h, s.hdata, NULL, 0, 0 };
+            disp_add(&prev);                                 // a handler that unwinds again starts here
             s.h(rec, s.frame, &prev, &dc);
+            disp_take(&prev);
         }
         rec->ExceptionFlags &= ~EXC_TARGET_UNWIND;
         if (target) {
@@ -353,6 +420,8 @@ __attribute__((used, noreturn)) void RtlUnwindEx_body(px_ctx_t* c) {
     }
     if (!frame) rec->ExceptionFlags |= EXC_EXIT_UNWIND;
     px_ctx_t w = *c;
+    px_ctx_t* from = (px_ctx_t*)rd64(c->CX_RSP + 0x20);      // the handler's ContextRecord
+    if (frame && disp_take(from)) w = *from;                  // start where the exception was raised
     if (!PxUnwindWalk(rec, frame, ip, &w)) {
         if (!frame) PxExit(rec->ExceptionCode);
         PxSay("\n[kernel32] RtlUnwindEx did not find its target frame\n");

@@ -96,6 +96,12 @@ make                                       # then builds vkdemo.elf and puts it 
   dispatch on a real CPU, same session: one thread 1.13-1.40 to 0.82-0.90 ms, four threads
   0.54-0.67 to 0.42-0.52 ms. Under QEMU on Proxima: 16.6-18.3 to 15.7-15.9 ms on one core; four
   cores unchanged within noise.
+- `0009-draw-parameters.patch` (stage 75, for DXVK): `shaderDrawParameters`. The vertex stage reads
+  BaseVertex (the draw's vertex offset, or first vertex for a draw without indices), BaseInstance
+  (its first instance) and DrawIndex (0: each draw of a multi-draw is a draw of its own here).
+  Feature structures asked about one at a time start zeroed, so a field the device leaves unset
+  reads as unsupported rather than as whatever was on the stack.
+
 ## For Windows programs (stage 74)
 
 `build-win.sh` builds the same tree, with the same patches, as `vk_swiftshader.dll` with mingw-w64,

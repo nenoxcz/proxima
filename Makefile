@@ -333,6 +333,17 @@ VK_WIN_DLL ?= build/swiftshader-win/libvk_swiftshader.dll
 WIN_DLLS += $(if $(wildcard $(VK_WIN_DLL)),$(BUILD)/win/VULKAN-1.DLL)
 $(BUILD)/win/VULKAN-1.DLL: $(VK_WIN_DLL) $(BUILD)/win/NTDLL.DLL
 	cp $(VK_WIN_DLL) $@
+# Stage 75: Direct3D 9 and 11 and DXGI: DXVK 1.10.3 on that Vulkan (third_party/dxvk-proxima/build.sh)
+DXVK_WIN ?= build/dxvk-win
+WIN_DLLS += $(if $(wildcard $(DXVK_WIN)/src/d3d11/d3d11.dll),$(BUILD)/win/DXGI.DLL $(BUILD)/win/D3D11.DLL $(BUILD)/win/D3D9.DLL)
+# (built by that script; make's own rules must not try, since each has a .p folder beside it)
+$(DXVK_WIN)/src/dxgi/dxgi.dll $(DXVK_WIN)/src/d3d11/d3d11.dll $(DXVK_WIN)/src/d3d9/d3d9.dll: ;
+$(BUILD)/win/DXGI.DLL: $(DXVK_WIN)/src/dxgi/dxgi.dll $(BUILD)/win/NTDLL.DLL
+	cp $< $@
+$(BUILD)/win/D3D11.DLL: $(DXVK_WIN)/src/d3d11/d3d11.dll $(BUILD)/win/NTDLL.DLL
+	cp $< $@
+$(BUILD)/win/D3D9.DLL: $(DXVK_WIN)/src/d3d9/d3d9.dll $(BUILD)/win/NTDLL.DLL
+	cp $< $@
 $(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c win/gdi32.c win/user32.c win/msimg32.c win/pxgui.h win/font8.h abi/pxwnd.h
 	sh win/build.sh $(BUILD)/win
 # Stage 67: MSVCP140.DLL from Microsoft's STL (third_party/msstl, Apache-2.0 WITH

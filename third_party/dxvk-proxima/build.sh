@@ -1,0 +1,21 @@
+#!/bin/bash
+# Stage 75 (DirectX for Windows programs): DXVK 1.10.3 (zlib licence,
+# github.com/doitsujin/dxvk), Direct3D 9, 10 and 11 and DXGI on Vulkan, built for
+# Windows with mingw-w64 and changed by patch.py for Proxima's Vulkan (SwiftShader).
+# The libraries sit in /EFI/WIN beside vulkan-1.dll, at fixed bases below 4 GB as
+# Proxima's system libraries do.
+# usage: third_party/dxvk-proxima/build.sh [OUTDIR]
+set -e
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+SRC="${DXVK_SRC:-$ROOT/build/dxvk-src}"
+OUT="${1:-$ROOT/build/dxvk-win}"
+if [ ! -d "$SRC/src/d3d11" ]; then
+    git clone -q --depth 1 --branch v1.10.3 https://github.com/doitsujin/dxvk.git "$SRC"
+fi
+python3 "$HERE/patch.py" "$SRC"
+if [ ! -f "$OUT/build.ninja" ]; then
+    # GCC 13 wants <cstdint> where DXVK 1.10 leans on it coming along
+    (cd "$SRC" && meson setup --cross-file build-win64.txt --buildtype release -Dcpp_args="-include cstdint" "$OUT" > /dev/null)
+fi
+ninja -C "$OUT" ${DXVK_NINJA_ARGS} src/dxgi/dxgi.dll src/d3d11/d3d11.dll src/d3d9/d3d9.dll src/d3d10/d3d10core.dll

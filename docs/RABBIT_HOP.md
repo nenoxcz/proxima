@@ -3003,9 +3003,39 @@ Microsoft의 STL 소스로 직접 빌드해 넣었다. llama.cpp의 윈도우 �
   `user/vulkan/vkdemo.cpp`를 윈도우용으로 빌드한 것 (연산 셰이더 1M개, 3D 디스패치, 삼각형: 리눅스판과 같은 해시). 1·4코어 통과.
 - 커널은 73단계와 같다 (바이트까지).
 
+## 75단계: DirectX 11 (Direct Hop)
+
+[DXVK](https://github.com/doitsujin/dxvk) 1.10.3 (zlib 라이선스)으로 Direct3D 11과 9, DXGI를 74단계의 Vulkan 위에 올렸다.
+Proxima에서 D3D11 장치 (기능 수준 11_0)가 만들어지고, 셰이더가 도는 삼각형이 데스크톱 창에 그려진다.
+
+- `third_party/dxvk-proxima/build.sh`와 `patch.py`: DXVK를 받아 고치고 mingw로 `dxgi.dll`, `d3d11.dll`, `d3d9.dll`
+  (`d3d10core.dll`도)을 빌드한다. 고친 곳은 `// proxima:` 표시가 있고 `proxima.diff`에 모아 두었다 (zlib 라이선스의
+  "고친 판은 고쳤다고 밝힐 것"). SwiftShader에 없는 기하·테셀레이션 셰이더, 변환 피드백, 여러 뷰포트, 듀얼 소스 블렌딩, 논리
+  연산, 임의 오프셋 gather를 DXVK가 처음부터 요구해서 장치를 안 만들던 것을, 있으면 쓰는 것으로 바꿨다. 그래서 기하·헐·도메인
+  셰이더를 만들려는 프로그램은 그 자리에서 `E_INVALIDARG`를 받는다 (나중에 망가지는 장치 대신). Vulkan이 장치를 거절하면
+  그 이유도 로그에 남긴다.
+- **SwiftShader** (`patches/0009-draw-parameters.patch`): DXVK의 셰이더가 쓰는 `shaderDrawParameters`(BaseVertex, BaseInstance,
+  DrawIndex)를 구현했다. 그리고 기능 구조체를 물어볼 때 장치가 안 채운 칸이 스택 쓰레기로 읽히던 것을 0으로 시작하게 했다.
+  윈도우 빌드는 `-fno-strict-aliasing`으로 한다: SwiftShader는 구조체 종류를 `VkBaseOutStructure`로 읽는데, GCC의 엄격한
+  별칭 최적화가 그 읽기를 쓰기보다 앞당겨서 기능이 "없다"고 나오는 일이 빌드마다 달랐다 (Chromium도 이 옵션으로 빌드함).
+- **kernel32의 예외 되감기**: GCC로 만든 C++ (DXVK)는 예외 처리기 안에서 `RtlUnwindEx`를 다시 부르고, 정리 코드 (소멸자)를
+  돌린 뒤 `_Unwind_Resume`으로 이어 간다. kernel32 자신의 코드에는 되감기 표가 없어서 그 길이 중간에 끊겼다. 이제 디스패치나
+  되감기가 도는 동안 그 지점의 레지스터를 등록해 두고, 걸음이 kernel32 코드에 닿으면 가장 가까운 등록 지점에서 이어 간다
+  (Windows 디스패처 프레임이 중첩 예외와 "부딪힌 되감기"를 처리하는 것과 같은 결과). 목표 프레임의 처리기가 레지스터를
+  정하면 (GCC는 catch 선택값을 Rdx에) 그대로 남는다. 시험 `win/tests/gxxeh.cpp` (깊은 곳에서 던지기, 소멸자 6개, 다시 던지기,
+  다른 스레드) 5/5, MSVC 쪽 `ehtest` 30/30 그대로.
+- kernel32에 DXVK가 찾는 `AllocateLocallyUniqueId`, `RegNotifyChangeKeyValue`.
+- 이미지: `DXGI.DLL`, `D3D11.DLL`, `D3D9.DLL`이 `/EFI/WIN`에 (주소 `0xC2800000`, `0xC3000000`, `0xC3800000`).
+- 시험 `win/tests/d3dtest.c`: HLSL 컴파일러가 없어서 셰이더를 Shader Model 4 바이트코드 (DXBC 컨테이너, 입출력 시그니처)로
+  직접 적었다. 창 없이: 64×64 텍스처에 삼각형을 그리고 복사해 읽기 (칠해진 점 860개, 가운데는 세 색이 섞임), 9개 통과.
+  창에서: DXGI 스왑체인으로 돌아가는 삼각형, 480×312에서 초당 약 32프레임 (QEMU 4코어, CPU로 그림). 1·4코어 통과.
+- 아직 (스팀 게임까지): 기하·테셀레이션 셰이더와 변환 피드백 (SwiftShader에 없음: 게임 다수가 씀), `d3dcompiler_47`
+  (HLSL을 실행 중에 컴파일하는 게임용), DirectX 12 (LGPL 없이 직접 구현하기로: DXVK 바탕, dxil-spirv (MIT), 마이크로소프트
+  DirectX-Headers (MIT)), 소리 (XAudio2·DirectSound), XInput, 스팀 클라이언트 자체. 속도는 GPU 드라이버가 있어야 게임 수준이 됨.
+
 ## 다음 단계
 
-1. 윈도우 층 (74단계 다음): DirectX 11 (DXVK), 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+1. 윈도우 층 (75단계 다음): DirectX 12, 기하·테셀레이션 셰이더, 소리, XInput, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
    우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,

@@ -2924,3 +2924,17 @@ EXPORT WCHAR** CommandLineToArgvW(LPCWSTR cmd, int* argc) {
     return argv;
 }
 
+// --- Stage 75: what DXVK (dxgi, d3d11, d3d9) imports besides the rest ----------------------------
+// a LUID names an adapter for this boot: a counter will do
+EXPORT BOOL AllocateLocallyUniqueId(void* luid) {
+    static volatile uint64_t next = 0x1000;
+    uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+    ((DWORD*)luid)[0] = (DWORD)v;
+    ((LONG*)luid)[1] = (LONG)(v >> 32);
+    return TRUE;
+}
+// the registry never changes under a program here
+EXPORT LONG RegNotifyChangeKeyValue(HANDLE key, BOOL tree, DWORD filter, HANDLE ev, BOOL async) {
+    (void)key; (void)tree; (void)filter; (void)ev; (void)async;
+    return 0;
+}

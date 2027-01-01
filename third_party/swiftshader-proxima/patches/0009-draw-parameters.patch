@@ -1,0 +1,139 @@
+--- a/src/Device/Renderer.cpp
++++ b/src/Device/Renderer.cpp
+@@ -181,7 +181,7 @@
+ }
+ 
+ void Renderer::draw(const vk::GraphicsPipeline *pipeline, const vk::DynamicState &dynamicState, unsigned int count, int baseVertex,
+-                    CountedEvent *events, int instanceID, int layer, void *indexBuffer, const VkRect2D &renderArea,
++                    CountedEvent *events, int instanceID, int baseInstance, int layer, void *indexBuffer, const VkRect2D &renderArea,
+                     const vk::Pipeline::PushConstantStorage &pushConstants, bool update)
+ {
+ 	if(count == 0) { return; }
+@@ -291,6 +291,7 @@
+ 	data->layer = layer;
+ 	data->instanceID = instanceID;
+ 	data->baseVertex = baseVertex;
++	data->baseInstance = baseInstance;
+ 	draw->indexType = indexBuffer ? pipeline->getIndexBuffer().getIndexType() : VK_INDEX_TYPE_UINT16;
+ 
+ 	draw->vertexRoutine = vertexRoutine;
+--- a/src/Device/Renderer.hpp
++++ b/src/Device/Renderer.hpp
+@@ -75,6 +75,7 @@
+ 
+ 	int instanceID;
+ 	int baseVertex;
++	int baseInstance;  // Proxima: shaderDrawParameters (first instance of the draw)
+ 	float lineWidth;
+ 	int layer;
+ 
+@@ -217,7 +218,7 @@
+ 	bool hasOcclusionQuery() const { return occlusionQuery != nullptr; }
+ 
+ 	void draw(const vk::GraphicsPipeline *pipeline, const vk::DynamicState &dynamicState, unsigned int count, int baseVertex,
+-	          CountedEvent *events, int instanceID, int layer, void *indexBuffer, const VkRect2D &renderArea,
++	          CountedEvent *events, int instanceID, int baseInstance, int layer, void *indexBuffer, const VkRect2D &renderArea,
+ 	          const vk::Pipeline::PushConstantStorage &pushConstants, bool update = true);
+ 
+ 	void addQuery(vk::Query *query);
+--- a/src/Pipeline/SpirvShader.cpp
++++ b/src/Pipeline/SpirvShader.cpp
+@@ -421,6 +421,7 @@
+ 				case spv::CapabilityGroupNonUniformQuad: capabilities.GroupNonUniformQuad = true; break;
+ 				case spv::CapabilityDeviceGroup: capabilities.DeviceGroup = true; break;
+ 				case spv::CapabilityMultiView: capabilities.MultiView = true; break;
++				case spv::CapabilityDrawParameters: capabilities.DrawParameters = true; break;
+ 				case spv::CapabilitySignedZeroInfNanPreserve: capabilities.SignedZeroInfNanPreserve = true; break;
+ 				case spv::CapabilityDemoteToHelperInvocation: capabilities.DemoteToHelperInvocation = true; break;
+ 				case spv::CapabilityStencilExportEXT: capabilities.StencilExportEXT = true; break;
+--- a/src/Pipeline/SpirvShader.hpp
++++ b/src/Pipeline/SpirvShader.hpp
+@@ -610,6 +610,7 @@
+ 		bool GroupNonUniformQuad : 1;
+ 		bool DeviceGroup : 1;
+ 		bool MultiView : 1;
++		bool DrawParameters : 1;
+ 		bool SignedZeroInfNanPreserve : 1;
+ 		bool DemoteToHelperInvocation : 1;
+ 		bool StencilExportEXT : 1;
+--- a/src/Pipeline/VertexProgram.cpp
++++ b/src/Pipeline/VertexProgram.cpp
+@@ -50,6 +50,24 @@
+ 		value[builtin.FirstComponent] = As<SIMD::Float>(SIMD::Int(routine.instanceID));
+ 	});
+ 
++	// Proxima: shaderDrawParameters. BaseVertex is the draw's vertexOffset (firstVertex for
++	// non-indexed draws, which SwiftShader folds into the indices), BaseInstance its
++	// firstInstance; each draw of a multi-draw is its own draw here, so DrawIndex is 0.
++	routine.setInputBuiltin(spirvShader, spv::BuiltInBaseVertex, [&](const Spirv::BuiltinMapping &builtin, Array<SIMD::Float> &value) {
++		ASSERT(builtin.SizeInComponents == 1);
++		value[builtin.FirstComponent] = As<SIMD::Float>(SIMD::Int(*Pointer<Int>(data + OFFSET(DrawData, baseVertex))));
++	});
++
++	routine.setInputBuiltin(spirvShader, spv::BuiltInBaseInstance, [&](const Spirv::BuiltinMapping &builtin, Array<SIMD::Float> &value) {
++		ASSERT(builtin.SizeInComponents == 1);
++		value[builtin.FirstComponent] = As<SIMD::Float>(SIMD::Int(*Pointer<Int>(data + OFFSET(DrawData, baseInstance))));
++	});
++
++	routine.setInputBuiltin(spirvShader, spv::BuiltInDrawIndex, [&](const Spirv::BuiltinMapping &builtin, Array<SIMD::Float> &value) {
++		ASSERT(builtin.SizeInComponents == 1);
++		value[builtin.FirstComponent] = As<SIMD::Float>(SIMD::Int(0));
++	});
++
+ 	routine.setInputBuiltin(spirvShader, spv::BuiltInSubgroupSize, [&](const Spirv::BuiltinMapping &builtin, Array<SIMD::Float> &value) {
+ 		ASSERT(builtin.SizeInComponents == 1);
+ 		value[builtin.FirstComponent] = As<SIMD::Float>(SIMD::Int(SIMD::Width));
+--- a/src/Vulkan/VkCommandBuffer.cpp
++++ b/src/Vulkan/VkCommandBuffer.cpp
+@@ -1257,7 +1257,7 @@
+ 				for(auto indexBuffer : indexBuffers)
+ 				{
+ 					executionState.renderer->draw(pipeline, executionState.dynamicState, indexBuffer.first, vertexOffset,
+-					                              executionState.events, instance, layer, indexBuffer.second,
++					                              executionState.events, instance, firstInstance, layer, indexBuffer.second,
+ 					                              renderArea, executionState.pushConstants);
+ 				}
+ 			}
+--- a/src/Vulkan/VkPhysicalDevice.cpp
++++ b/src/Vulkan/VkPhysicalDevice.cpp
+@@ -146,7 +146,7 @@
+ template<typename T>
+ static void getPhysicalDeviceShaderDrawParameterFeatures(T *features)
+ {
+-	features->shaderDrawParameters = VK_FALSE;
++	features->shaderDrawParameters = VK_TRUE;  // Proxima: BaseVertex, BaseInstance, DrawIndex
+ }
+ 
+ template<typename T>
+@@ -194,7 +194,7 @@
+ template<typename T>
+ static void getPhysicalDeviceShaderDrawParametersFeatures(T *features)
+ {
+-	features->shaderDrawParameters = VK_FALSE;
++	features->shaderDrawParameters = VK_TRUE;  // Proxima: BaseVertex, BaseInstance, DrawIndex
+ }
+ 
+ template<typename T>
+@@ -1623,7 +1623,7 @@
+ {
+ 	VkPhysicalDeviceFeatures2 features;
+ 	features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+-	T supported;
++	T supported = {};  // Proxima: a field the device leaves unset reads as unsupported, not as stack garbage
+ 	supported.sType = requested->sType;
+ 	supported.pNext = nullptr;
+ 	features.pNext = &supported;
+--- a/src/Vulkan/libVulkan.cpp
++++ b/src/Vulkan/libVulkan.cpp
+@@ -882,10 +882,7 @@
+ 			{
+ 				const VkPhysicalDeviceShaderDrawParametersFeatures *shaderDrawParametersFeatures = reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures *>(extensionCreateInfo);
+ 
+-				if(shaderDrawParametersFeatures->shaderDrawParameters)
+-				{
+-					return VK_ERROR_FEATURE_NOT_PRESENT;
+-				}
++				(void)shaderDrawParametersFeatures;  // Proxima: shaderDrawParameters is supported
+ 			}
+ 			break;
+ 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
