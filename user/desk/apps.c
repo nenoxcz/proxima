@@ -33,17 +33,33 @@ void fmt_size(uint64_t b, char* out, int cap) {
 
 // --- Terminal: the console -------------------------------------------------------------
 static void term_line(float x, float y, const char* s, int cur) {
-    col_t green = HEX(0x34d27b), fg = HEX(0xd6d6dc), out = HEX(0x9a9aa6);
+    col_t green = HEX(0x34d27b), blue = HEX(0x5aa7ff), fg = HEX(0xd6d6dc), out = HEX(0x9a9aa6);
     const char* pr = "proxima> ";
     size_t pn = strlen(pr);
-    if (!strncmp(s, pr, pn)) {
+    // the console's prompt, "user@host:/path $ ": the account in green, the folder in blue (stage 80)
+    const char* at = strchr(s, '@'), *co = at ? strchr(at, ':') : NULL, *dl = co ? strstr(co, " $ ") : NULL;
+    if (!dl && co) { dl = strstr(co, " # "); }
+    if (!dl && co) { size_t L = strlen(co); if (L >= 2 && (!strcmp(co + L - 2, " $") || !strcmp(co + L - 2, " #"))) dl = co + L - 2; }
+    if (at && co && dl && at > s && at - s < 32 && !memchr(s, ' ', (size_t)(at - s))) {
+        char a[64], b2[160];
+        snprintf(a, sizeof a, "%.*s", (int)(co - s), s);
+        snprintf(b2, sizeof b2, "%.*s", (int)(dl - co - 1), co + 1);
+        float xx = x + text(F_MONO, 13, x, y, green, a);
+        xx += text(F_MONO, 13, xx, y, out, ":");
+        xx += text(F_MONO, 13, xx, y, blue, b2);
+        xx += text(F_MONO, 13, xx, y, out, dl[1] == '#' ? " #" : " $");
+        const char* rest = dl[2] ? dl + 3 : "";
+        float tx = xx + text_w(F_MONO, 13, " ");
+        float e = text(F_MONO, 13, tx, y, cur ? HEX(0xFFFFFF) : fg, rest);
+        if (cur) fill_rrect(tx + e + 1, y + 2, 7.5f, 16, 1.5f, with_alpha(HEX(0xFFFFFF), 0.8f));
+    } else if (!strncmp(s, pr, pn)) {
         float w = text(F_MONO, 13, x, y, green, "proxima>");
         float tx = x + w + text_w(F_MONO, 13, " ");
         float e = text(F_MONO, 13, tx, y, cur ? HEX(0xFFFFFF) : fg, s + pn);
-        if (cur) fill_rect(R((int)(tx + e + 1), (int)y + 2, 7, 16), with_alpha(HEX(0xFFFFFF), 0.75f));
+        if (cur) fill_rrect(tx + e + 1, y + 2, 7.5f, 16, 1.5f, with_alpha(HEX(0xFFFFFF), 0.8f));
     } else {
         float e = text(F_MONO, 13, x, y, cur ? fg : out, s);
-        if (cur) fill_rect(R((int)(x + e + 1), (int)y + 2, 7, 16), with_alpha(HEX(0xFFFFFF), 0.75f));
+        if (cur) fill_rrect(x + e + 1, y + 2, 7.5f, 16, 1.5f, with_alpha(HEX(0xFFFFFF), 0.8f));
     }
 }
 
@@ -176,6 +192,106 @@ static const place_t PLACES[] = {
 };
 #define NPLACES ((int)(sizeof PLACES / sizeof PLACES[0]))
 
+// File Explorer's own art (stage 80): a two-tone folder with a sheet
+// peeking out, and a page with a folded corner and a coloured tag that
+// says what the file is.
+static void folder_art(float x, float y, float s) {
+    col_t back = mix(T.accent, HEX(0x000000), 0.28f), top = mix(T.accent, HEX(0xffffff), 0.30f);
+    fill_rrect(x + s * 0.04f, y, s * 0.40f, s * 0.2f, s * 0.06f, back);
+    fill_rrect(x, y + s * 0.08f, s, s * 0.66f, s * 0.08f, back);
+    fill_rrect(x + s * 0.09f, y + s * 0.14f, s * 0.82f, s * 0.4f, s * 0.04f, RGBA(246, 248, 252, 235));
+    grad_rrect(x, y + s * 0.22f, s, s * 0.54f, s * 0.08f, top, T.accent, 180);
+    line_h((int)(x + s * 0.08f), (int)(y + s * 0.22f + 1), (int)(s * 0.84f), RGBA(255, 255, 255, 70));
+}
+static void file_tag(const fent_t* f, char* out, int cap, col_t* c) {
+    const char* e = strrchr(f->n, '.');
+    const char* k = kind_of(f);
+    *c = !strcmp(k, "image") ? HEX(0x34c77b) : !strcmp(k, "music") ? HEX(0xff4f7b) : HEX(0x6b7488);
+    if (e && (!strcasecmp(e, ".txt") || !strcasecmp(e, ".md") || !strcasecmp(e, ".csv") || !strcasecmp(e, ".cfg"))) *c = HEX(0x3a8dff);
+    if (e && (!strcasecmp(e, ".exe") || !strcasecmp(e, ".elf") || !strcasecmp(e, ".dll") || !strcasecmp(e, ".efi"))) *c = HEX(0x8a63ff);
+    if (e && (!strcasecmp(e, ".zip") || !strcasecmp(e, ".gz") || !strcasecmp(e, ".tar"))) *c = HEX(0xf0a23a);
+    int n = 0;
+    if (e && e != f->n && strlen(e + 1) <= 4) for (const char* q = e + 1; *q && n < cap - 1; q++) out[n++] = (*q >= 'a' && *q <= 'z') ? *q - 32 : *q;
+    out[n] = 0;
+}
+static void page_art(const fent_t* f, float x, float y, float h) {
+    float w = h * 0.78f, fold = w * 0.3f;
+    col_t page = P.theme ? HEX(0xffffff) : HEX(0xe9edf3), edge = P.theme ? RGBA(0, 0, 0, 40) : RGBA(0, 0, 0, 90);
+    shadow(x, y, w, h, h * 0.08f, 1, 3, 0, RGBA(0, 0, 0, 50));
+    fill_rrect(x, y, w, h, h * 0.08f, page);
+    fill_rrect(x + w - fold, y, fold, fold, h * 0.06f, mix(page, HEX(0x000000), 0.16f));
+    hairline_rrect(x, y, w, h, h * 0.08f, edge);
+    for (int i = 0; i < 3; i++) fill_rrect(x + w * 0.16f, y + h * (0.34f + i * 0.12f), w * (i == 2 ? 0.44f : 0.66f), h * 0.035f, 1, RGBA(120, 128, 142, 110));
+    char tag[8]; col_t c;
+    file_tag(f, tag, sizeof tag, &c);
+    if (tag[0]) {
+        float ts = h * 0.2f, tw = text_w(F_BOLD, ts, tag) + h * 0.16f;
+        fill_rrect(x + (w - tw) / 2, y + h * 0.7f, tw, h * 0.2f, h * 0.05f, c);
+        text_c(F_BOLD, ts, x + w / 2, y + h * 0.7f + h * 0.005f, HEX(0xffffff), tag);
+    } else fill_rrect(x + w * 0.16f, y + h * 0.72f, w * 0.3f, h * 0.12f, h * 0.04f, c);
+}
+static void file_art(const fent_t* f, float cx, float y, float size) {
+    if (f->dir) folder_art(cx - size / 2, y + size * 0.1f, size);
+    else page_art(f, cx - size * 0.78f * 0.44f, y, size * 0.88f);
+}
+
+// the window's view (0 icons, 1 list) and the folder to go forward to
+static int fview[64];
+static char ffwd[16][256];
+static void finder_go(win_t* w, const char* path) {
+    if (strcmp(path, w->path)) snprintf(ffwd[w->id & 15], sizeof ffwd[0], "%s", "");
+    snprintf(w->path, sizeof w->path, "%s", path);
+    w->pick[0] = 0; w->scroll = 0;
+}
+static int finder_back(win_t* w) {
+    if (!strcmp(w->path, "/")) return 0;
+    snprintf(ffwd[w->id & 15], sizeof ffwd[0], "%s", w->path);
+    char* s = strrchr(w->path, '/');
+    if (s == w->path) w->path[1] = 0; else if (s) *s = 0;
+    w->pick[0] = 0; w->scroll = 0;
+    return 1;
+}
+static int finder_fwd(win_t* w) {
+    char* f = ffwd[w->id & 15];
+    size_t l = strlen(w->path);
+    if (!f[0] || strncmp(f, w->path, l) || (l > 1 && f[l] != '/')) return 0;
+    // one folder deeper toward where the window came back from
+    char* e = strchr(f + (l > 1 ? l + 1 : 1), '/');
+    char nxt[256];
+    snprintf(nxt, sizeof nxt, "%.*s", e ? (int)(e - f) : (int)strlen(f), f);
+    snprintf(w->path, sizeof w->path, "%s", nxt);
+    w->pick[0] = 0; w->scroll = 0;
+    return 1;
+}
+enum { FTOOL = 52, FPATH = 30, FROW = 30 };
+// the path bar's pieces: the disk, then each folder on the way
+static int crumbs(win_t* w, float x0, float y, int draw, int px, int py, char* to, int cap) {
+    float x = x0;
+    const char* p = w->path;
+    char acc[256] = "/";
+    const char* parts[16]; int lens[16], n = 0;
+    for (const char* q = p + 1; *q && n < 16;) {
+        const char* e = strchr(q, '/');
+        int l = e ? (int)(e - q) : (int)strlen(q);
+        parts[n] = q; lens[n++] = l;
+        q += l + (e ? 1 : 0);
+    }
+    for (int i = -1; i < n; i++) {
+        char nm[96];
+        if (i < 0) snprintf(nm, sizeof nm, "Disk"); else snprintf(nm, sizeof nm, "%.*s", lens[i] > 95 ? 95 : lens[i], parts[i]);
+        if (i >= 0) { size_t al = strlen(acc); snprintf(acc + al, sizeof acc - al, "%s%s", al > 1 ? "/" : "", nm); }
+        int last = i == n - 1;
+        float ww = (i < 0 ? 18 : 0) + text_w(last ? F_SEMI : F_REG, 12, nm);
+        if (draw) {
+            if (i < 0) icon("disk", x, y + 6, 13, 1.8f, T.muted);
+            text(last ? F_SEMI : F_REG, 12, x + (i < 0 ? 18 : 0), y + 7, last ? T.text : T.muted, nm);
+        } else if (px >= x - 4 && px < x + ww + 4 && py >= y && py < y + FPATH) { snprintf(to, (size_t)cap, "%s", acc); return 1; }
+        x += ww;
+        if (!last) { if (draw) icon("chevron-r", x + 3, y + 9, 10, 2, T.muted); x += 16; }
+    }
+    return 0;
+}
+
 static int finder_cols(rect_t m) { int c = (m.w - 36 + 6) / (112 + 6); return c < 1 ? 1 : c; }
 
 static void finder_draw(win_t* w, rect_t b) {
@@ -204,54 +320,115 @@ static void finder_draw(win_t* w, rect_t b) {
     }
     rect_t m = R(b.x + 189, b.y, b.w - 189, b.h);
     clip_push(m);
-    float x = m.x + 18, ty = m.y + 18;
-    const char* last = strrchr(w->path, '/');
-    const char* title = !strcmp(w->path, "/") ? "Disk" : last ? last + 1 : w->path;
+    // the toolbar: back and forward, the folder's name, icons or a list
     int deep = strcmp(w->path, "/") != 0;
-    if (deep) { icon("chevron-l", x - 8 + 7, ty + 5, 16, 2, T.muted); x += 26; }
-    text_ls(F_SEMI, 20, x, ty, T.text, title, -0.3f);
-    char cnt[32];
-    snprintf(cnt, sizeof cnt, "%d items", nents);
-    text_r(F_REG, 12.5f, m.x + m.w - 18, ty + 6, T.muted, cnt);
-    float gy = ty + 24 + 16;
-    if (!nents) text_c(F_REG, 13.5f, m.x + m.w / 2.f, gy + 70, T.muted, "This folder is empty");
-    int cols = finder_cols(m);
-    float cw = (m.w - 36 - 6 * (cols - 1)) / (float)cols, chh = 124;
-    int rows_fit = (int)((m.y + m.h - gy) / (chh + 6));
-    if (w->scroll > nents / cols) w->scroll = 0;
+    char* fw = ffwd[w->id & 15];
+    size_t pl = strlen(w->path);
+    int can_fwd = fw[0] && !strncmp(fw, w->path, pl) && (pl == 1 || fw[pl] == '/') && strlen(fw) > pl;
+    for (int k = 0; k < 2; k++) {
+        int on = k ? can_fwd : deep;
+        rect_t br = R(m.x + 14 + k * 30, m.y + 12, 28, 28);
+        if (on && in_rect(br, mouse_x, mouse_y)) fill_rrect(br.x, br.y, br.w, br.h, 7, T.hairline_soft);
+        icon(k ? "chevron-r" : "chevron-l", br.x + 5, br.y + 5, 18, 2.2f, on ? T.text : with_alpha(T.muted, 0.45f));
+    }
+    const char* last = strrchr(w->path, '/');
+    const char* title = !deep ? "Disk" : last ? last + 1 : w->path;
+    char tcut[96];
+    text_fit(F_SEMI, 17, title, m.w - 84 - 90, tcut, sizeof tcut);
+    text_ls(F_SEMI, 17, m.x + 84, m.y + 15, T.text, tcut, -0.2f);
+    int view = fview[w->id & 63];
+    rect_t seg = R(m.x + m.w - 14 - 64, m.y + 12, 64, 28);
+    fill_rrect(seg.x, seg.y, seg.w, seg.h, 8, T.hairline_soft);
+    fill_rrect(seg.x + 2 + view * 30, seg.y + 2, 30, 24, 6, P.theme ? HEX(0xffffff) : with_alpha(HEX(0xffffff), 0.16f));
+    icon("grid", seg.x + 8, seg.y + 7, 14, 1.8f, view ? T.muted : T.text);
+    icon("list", seg.x + 8 + 30, seg.y + 7, 14, 1.8f, view ? T.text : T.muted);
+    line_h(m.x, m.y + FTOOL, m.w, with_alpha(T.hairline_soft, 0.6f));
+    // the path bar at the foot, with how many things there are
+    float py0 = m.y + m.h - FPATH;
+    line_h(m.x, (int)py0, m.w, with_alpha(T.hairline_soft, 0.6f));
+    crumbs(w, m.x + 14, py0, 1, 0, 0, NULL, 0);
+    char cnt[48];
+    int pk = -1;
+    for (int i = 0; i < nents; i++) if (w->pick[0] && !strcmp(w->pick, ents[i].n)) pk = i;
+    if (pk >= 0 && !ents[pk].dir) { char z[24]; fmt_size(ents[pk].size, z, sizeof z); snprintf(cnt, sizeof cnt, "1 of %d, %s", nents, z); }
+    else snprintf(cnt, sizeof cnt, "%d item%s", nents, nents == 1 ? "" : "s");
+    text_r(F_REG, 12, m.x + m.w - 16, py0 + 7, T.muted, cnt);
+    float gy = m.y + 58, gbot = py0 - 4;
+    clip_push(R(m.x, m.y + FTOOL + 1, m.w, (int)(py0 - m.y - FTOOL - 1)));
+    if (!nents) {
+        folder_art(m.x + m.w / 2.f - 28, gy + 40, 56);
+        text_c(F_MED, 14, m.x + m.w / 2.f, gy + 104, T.text, "This folder is empty");
+        text_c(F_REG, 12.5f, m.x + m.w / 2.f, gy + 124, T.muted, "Drag files here to copy them in");
+    }
+    int cols = view ? 1 : finder_cols(m);
+    float cw = view ? m.w - 24 : (m.w - 36 - 6 * (cols - 1)) / (float)cols, chh = view ? FROW : 124;
+    if (view) {
+        // the list's heading
+        text(F_SEMI, 11.5f, m.x + 20 + 30, gy - 2, T.muted, "Name");
+        text(F_SEMI, 11.5f, m.x + m.w - 200, gy - 2, T.muted, "Kind");
+        text_r(F_SEMI, 11.5f, m.x + m.w - 24, gy - 2, T.muted, "Size");
+        gy += 20;
+    }
+    int rows_fit = (int)((gbot - gy) / (chh + (view ? 0 : 6)));
+    if (rows_fit < 1) rows_fit = 1;
+    int total_rows = (nents + cols - 1) / cols;
+    if (w->scroll > total_rows - 1) w->scroll = 0;
     for (int i = w->scroll * cols; i < nents; i++) {
         int c = i % cols, r = i / cols - w->scroll;
         if (r >= rows_fit + 1) break;
-        float ix = m.x + 18 + c * (cw + 6), iy = gy + r * (chh + 6);
+        float ix = view ? m.x + 12 : m.x + 18 + c * (cw + 6), iy = gy + r * (chh + (view ? 0 : 6));
         fent_t* f = &ents[i];
         int on = !strcmp(w->pick, f->n);
-        int tgt = fdrag.on && f->dir && in_rect(R((int)ix, (int)iy, (int)cw, (int)chh), mouse_x, mouse_y);
-        if (tgt) { fill_rrect(ix, iy, cw, chh, 12, T.accent_soft); stroke_rrect(ix + 1, iy + 1, cw - 2, chh - 2, 11, 2, T.accent); }
-        else if (on) fill_rrect(ix, iy, cw, chh, 12, T.accent_soft);
-        else if (in_rect(R((int)ix, (int)iy, (int)cw, (int)chh), mouse_x, mouse_y)) fill_rrect(ix, iy, cw, chh, 12, T.hairline_soft);
-        const char* k = kind_of(f);
-        if (f->dir) icon("folder-sm", ix + cw / 2 - 22, iy + 14, 44, 1.4f, T.accent);
-        else icon(k, ix + cw / 2 - 19, iy + 14 + 3, 38, 1.4f, T.muted);
+        rect_t cr = R((int)ix, (int)iy, (int)cw, (int)chh);
+        int tgt = fdrag.on && f->dir && in_rect(cr, mouse_x, mouse_y);
+        float rr = view ? 7 : 12;
+        if (view && !on && !tgt && (i & 1)) fill_rrect(ix, iy, cw, chh, rr, with_alpha(T.hairline_soft, 0.35f));
+        if (tgt) { fill_rrect(ix, iy, cw, chh, rr, T.accent_soft); stroke_rrect(ix + 1, iy + 1, cw - 2, chh - 2, rr - 1, 2, T.accent); }
+        else if (on) { if (view) fill_rrect(ix, iy, cw, chh, rr, T.accent); else fill_rrect(ix + cw / 2 - 36, iy + 4, 72, 60, 10, T.hairline_soft); }
+        else if (in_rect(cr, mouse_x, mouse_y)) fill_rrect(ix, iy, cw, chh, rr, T.hairline_soft);
+        if (view) {
+            col_t tc = on ? HEX(0xffffff) : T.text, mc = on ? with_alpha(HEX(0xffffff), 0.8f) : T.muted;
+            file_art(f, ix + 20, iy + 5, 20);
+            char cut[128];
+            text_fit(F_REG, 13, f->n, m.w - 200 - (ix + 40) - 12 + m.x, cut, sizeof cut);
+            text(F_REG, 13, ix + 38, iy + 7, tc, cut);
+            char tag[8]; col_t tcol; file_tag(f, tag, sizeof tag, &tcol);
+            char kd[32];
+            if (f->dir) snprintf(kd, sizeof kd, "Folder");
+            else if (!strcmp(kind_of(f), "image")) snprintf(kd, sizeof kd, "%s image", tag[0] ? tag : "");
+            else if (!strcmp(kind_of(f), "music")) snprintf(kd, sizeof kd, "%s audio", tag[0] ? tag : "");
+            else snprintf(kd, sizeof kd, "%s%s", tag[0] ? tag : "Document", tag[0] ? " file" : "");
+            text(F_REG, 12.5f, m.x + m.w - 200, iy + 8, mc, kd);
+            char sz[24];
+            if (f->dir) snprintf(sz, sizeof sz, "--"); else fmt_size(f->size, sz, sizeof sz);
+            text_r(F_REG, 12.5f, m.x + m.w - 24, iy + 8, mc, sz);
+            continue;
+        }
+        file_art(f, ix + cw / 2, iy + 12, 50);
         char lines[2][128];
         int nl = text_wrap(F_REG, 12.5f, f->n, cw - 12, lines, 2);
         for (int l = 0; l < nl; l++) {
             char cut[128];
             text_fit(F_REG, 12.5f, lines[l], cw - 12, cut, sizeof cut);
-            text_c(F_REG, 12.5f, ix + cw / 2, iy + 14 + 44 + 7 + l * 15, T.text, cut);
+            float lw = text_w(F_REG, 12.5f, cut);
+            if (on) fill_rrect(ix + cw / 2 - lw / 2 - 5, iy + 66 + l * 15, lw + 10, 16, 5, T.accent);
+            text_c(F_REG, 12.5f, ix + cw / 2, iy + 66 + l * 15, on ? HEX(0xffffff) : T.text, cut);
         }
-        char sz[24];
-        if (f->dir) snprintf(sz, sizeof sz, "\xE2\x80\x94"); else fmt_size(f->size, sz, sizeof sz);
-        text_c(F_REG, 11, ix + cw / 2, iy + 14 + 44 + 7 + nl * 15 + 4, T.muted, sz);
+        if (!f->dir) {
+            char sz[24];
+            fmt_size(f->size, sz, sizeof sz);
+            text_c(F_REG, 11, ix + cw / 2, iy + 66 + nl * 15 + 4, T.muted, sz);
+        }
     }
+    clip_pop();
     // a file dragged over the window: it would be copied here
     if (fdrag.on && in_rect(m, mouse_x, mouse_y)) {
         int over_dir = finder_grid_at(w, b, mouse_x, mouse_y);
         if (over_dir < 0 || !ents[over_dir].dir) stroke_rrect(m.x + 4, m.y + 4, m.w - 8, m.h - 8, 10, 2, T.accent);
     }
     // more than fits: a scroll bar to click
-    int total_rows = (nents + cols - 1) / cols;
     if (total_rows > rows_fit) {
-        float th = m.y + m.h - gy - 8, k = (float)rows_fit / total_rows;
+        float th = gbot - gy - 8, k = (float)rows_fit / total_rows;
         float kh = th * k, ky = gy + th * (float)w->scroll / total_rows;
         fill_rrect(m.x + m.w - 8, ky, 4, kh, 2, T.hairline);
     }
@@ -318,8 +495,16 @@ static void finder_open_file(win_t* w, fent_t* f) {
 static int finder_open_pend = -1, finder_open_win = -1;
 static int finder_grid_at(win_t* w, rect_t b, int x, int y) {
     rect_t m = R(b.x + 189, b.y, b.w - 189, b.h);
+    int view = fview[w->id & 63];
+    if (y < m.y + FTOOL || y >= m.y + m.h - FPATH) return -1;
+    if (view) {
+        float gy = m.y + 58 + 20;
+        if (y < gy) return -1;
+        int i = w->scroll + (int)((y - gy) / FROW);
+        return i < nents ? i : -1;
+    }
     int cols = finder_cols(m);
-    float gy = m.y + 18 + 24 + 16, cw = (m.w - 36 - 6 * (cols - 1)) / (float)cols, chh = 124;
+    float gy = m.y + 58, cw = (m.w - 36 - 6 * (cols - 1)) / (float)cols, chh = 124;
     for (int i = w->scroll * cols; i < nents; i++) {
         int c = i % cols, r = i / cols - w->scroll;
         float ix = m.x + 18 + c * (cw + 6), iy = gy + r * (chh + 6);
@@ -338,7 +523,7 @@ static int finder_click(win_t* w, rect_t b, int x, int y, int down) {
             if (f->dir) {
                 size_t l = strlen(w->path);
                 snprintf(w->path + l, sizeof w->path - l, "%s%s", strcmp(w->path, "/") ? "/" : "", f->n);
-                w->pick[0] = 0; w->scroll = 0;
+                w->pick[0] = 0; w->scroll = 0; ffwd[w->id & 15][0] = 0;
             } else finder_open_file(w, f);
             return 1;
         }
@@ -354,30 +539,37 @@ static int finder_click(win_t* w, rect_t b, int x, int y, int down) {
         float yy = b.y + 10;
         for (int i = 0; i < NPLACES; i++) {
             if (PLACES[i].h) { yy += 30; continue; }
-            if (y >= yy && y < yy + 30) { snprintf(w->path, sizeof w->path, "%s", PLACES[i].path); w->pick[0] = 0; w->scroll = 0; return 1; }
+            if (y >= yy && y < yy + 30) { finder_go(w, PLACES[i].path); return 1; }
             yy += 32;
         }
         return 1;
     }
-    float ty = m.y + 18;
-    if (strcmp(w->path, "/") && in_rect(R(m.x + 6, (int)ty, 28, 26), x, y)) {
-        char* s = strrchr(w->path, '/');
-        if (s == w->path) w->path[1] = 0; else if (s) *s = 0;
-        w->pick[0] = 0; w->scroll = 0;
+    if (in_rect(R(m.x + 14, m.y + 12, 28, 28), x, y)) return finder_back(w) || 1;
+    if (in_rect(R(m.x + 44, m.y + 12, 28, 28), x, y)) return finder_fwd(w) || 1;
+    if (in_rect(R(m.x + m.w - 14 - 64, m.y + 12, 64, 28), x, y)) {
+        fview[w->id & 63] = x >= m.x + m.w - 14 - 32; w->scroll = 0; return 1;
+    }
+    if (y < m.y + FTOOL) return 1;
+    if (y >= m.y + m.h - FPATH) {
+        char to[256];
+        if (crumbs(w, m.x + 14, m.y + m.h - FPATH, 0, x, y, to, sizeof to) && strcmp(to, w->path)) {
+            snprintf(ffwd[w->id & 15], sizeof ffwd[0], "%s", w->path);
+            snprintf(w->path, sizeof w->path, "%s", to); w->pick[0] = 0; w->scroll = 0;
+        }
         return 1;
     }
     finder_load(w);
-    int cols = finder_cols(m);
-    float gy = ty + 24 + 16, cw = (m.w - 36 - 6 * (cols - 1)) / (float)cols, chh = 124;
-    int rows_fit = (int)((m.y + m.h - gy) / (chh + 6)), total_rows = (nents + cols - 1) / cols;
+    int view = fview[w->id & 63];
+    int cols = view ? 1 : finder_cols(m);
+    float gy = m.y + 58 + (view ? 20 : 0), chh = view ? FROW : 124, gbot = m.y + m.h - FPATH - 4;
+    int rows_fit = (int)((gbot - gy) / (chh + (view ? 0 : 6))), total_rows = (nents + cols - 1) / cols;
+    if (rows_fit < 1) rows_fit = 1;
     if (total_rows > rows_fit && x >= m.x + m.w - 14) {
         if (y > m.y + m.h / 2) { if (w->scroll + rows_fit < total_rows) w->scroll++; } else if (w->scroll) w->scroll--;
         return 1;
     }
-    for (int i = w->scroll * cols; i < nents; i++) {
-        int c = i % cols, r = i / cols - w->scroll;
-        float ix = m.x + 18 + c * (cw + 6), iy = gy + r * (chh + 6);
-        if (!in_rect(R((int)ix, (int)iy, (int)cw, (int)chh), x, y)) continue;
+    int i = finder_grid_at(w, b, x, y);
+    if (i >= 0) {
         fent_t* f = &ents[i];
         char p[512];
         snprintf(p, sizeof p, "%s%s%s", w->path, strcmp(w->path, "/") ? "/" : "", f->n);
@@ -694,38 +886,77 @@ static void monitor_draw(win_t* w, rect_t b) {
         fmt_size(si.disk_total - si.disk_free, v, sizeof v);
         snprintf(s, sizeof s, "of %s used", t2);
     } else if (si.disk_total) {
-        // the kernel counts the free space when something asks (df)
+        // the kernel counts the free space only when something asks (df)
         snprintf(v, sizeof v, "%s", t2);
-        snprintf(s, sizeof s, "free space: type df in Terminal");
+        snprintf(s, sizeof s, "disk size");
     } else { snprintf(v, sizeof v, "\xE2\x80\x94"); snprintf(s, sizeof s, "no disk"); }
     stat_card(b.x + pad + 2 * (cw + 12), y, cw, "Disk", v, s, disk_hist, HEX(0xff7a59));
-    float ty = y + 16 + 24 + 6 + 64 + 18 + 16 + 16, tw = b.w - 2 * pad;
+    float tw = b.w - 2 * pad, ky = y + 16 + 24 + 6 + 64 + 18 + 16 + 12;
     nprocs = sys_procs(procs, 32);
-    float rows = nprocs < 14 ? nprocs : 14;
-    float th = 37 + rows * 37;
+    // the cores, and what runs on each now (stage 80)
+    unsigned nc = si.cpus ? si.cpus : 1;
+    if (nc > 16) nc = 16;
+    float kh = 62;
+    card(b.x + pad, ky, tw, kh);
+    text(F_SEMI, 13, b.x + pad + 16, ky + 12, T.text, "Cores");
+    char fr[48];
+    snprintf(fr, sizeof fr, "desktop frame %u ms", frame_us / 1000);
+    text_r(F_REG, 11.5f, b.x + pad + tw - 16, ky + 13, T.faint, fr);
+    float gx = b.x + pad + 16, gw = (tw - 32 - 6 * (nc - 1)) / (float)nc;
+    for (unsigned c = 0; c < nc; c++) {
+        const char* on = NULL;
+        for (int i = 0; i < nprocs; i++) if (procs[i].state == 1 && procs[i].cpu == (int)c) on = procs[i].name;
+        int up = c < si.online;
+        float tx = gx + c * (gw + 6);
+        col_t bg = !up ? with_alpha(T.hairline_soft, 0.5f) : on ? with_alpha(HEX(0x34d27b), 0.18f) : with_alpha(T.hairline_soft, 0.8f);
+        fill_rrect(tx, ky + 34, gw, 18, 5, bg);
+        fill_circle(tx + 9, ky + 43, 3, !up ? T.faint : on ? HEX(0x34d27b) : T.muted);
+        char lab[40], cut[40];
+        snprintf(lab, sizeof lab, "%u  %s", c, !up ? "off" : on ? on : "idle");
+        text_fit(F_REG, 11, lab, gw - 20, cut, sizeof cut);
+        text(F_REG, 11, tx + 17, ky + 36, on ? T.text : T.muted, cut);
+    }
+    float ty = ky + kh + 12;
+    int fit = (int)((b.y + b.h - pad - ty - 37) / 34);
+    if (fit < 1) fit = 1;
+    int rows = nprocs < fit ? nprocs : fit;
+    float th = b.y + b.h - pad - ty;
+    if (th < 37 + rows * 34) th = 37 + rows * 34;
     card(b.x + pad, ty, tw, th);
-    float cx[4] = { b.x + pad + 16, b.x + pad + 16 + (tw - 32) * 2 / 5.f, b.x + pad + 16 + (tw - 32) * 3.5f / 5.f, b.x + pad + tw - 16 };
+    float cx[4] = { b.x + pad + 16, b.x + pad + 16 + (tw - 32) * 0.38f, b.x + pad + 16 + (tw - 32) * 0.52f, b.x + pad + tw - 16 };
     text(F_SEMI, 12, cx[0], ty + 11, T.muted, "Process");
     text(F_SEMI, 12, cx[1], ty + 11, T.muted, "PID");
-    text(F_SEMI, 12, cx[2], ty + 11, T.muted, "Core");
+    text(F_SEMI, 12, cx[2], ty + 11, T.muted, "State");
     text_r(F_SEMI, 12, cx[3], ty + 11, T.muted, "CPU");
-    char fr[48];
-    snprintf(fr, sizeof fr, "Desktop frame %u ms", frame_us / 1000);
-    text_r(F_REG, 11.5f, b.x + pad + tw, ty - 20, T.faint, fr);
     line_h((int)(b.x + pad), (int)ty + 36, (int)tw, with_alpha(T.hairline_soft, 0.6f));
-    for (int i = 0; i < nprocs && i < 14; i++) {
-        float ry = ty + 37 + i * 37;
-        if (i) line_h((int)(b.x + pad), (int)ry, (int)tw, with_alpha(T.hairline_soft, 0.6f));
-        char n[20], pid[12], core[12], cpu[12];
+    for (int i = 0; i < rows; i++) {
+        float ry = ty + 37 + i * 34;
+        if (i) line_h((int)(b.x + pad + 16), (int)ry, (int)tw - 32, with_alpha(T.hairline_soft, 0.45f));
+        char n[20], pid[12], st[24], cpu[12];
         snprintf(n, sizeof n, "%s", procs[i].name);
         snprintf(pid, sizeof pid, "%d", procs[i].pid);
-        if (procs[i].cpu >= 0 && procs[i].state == 1) snprintf(core, sizeof core, "%d", procs[i].cpu); else snprintf(core, sizeof core, procs[i].state == 2 ? "sleeping" : "ready");
+        int run = procs[i].cpu >= 0 && procs[i].state == 1;
+        if (run) snprintf(st, sizeof st, "on core %d", procs[i].cpu); else snprintf(st, sizeof st, procs[i].state == 2 ? "sleeping" : "ready");
         snprintf(cpu, sizeof cpu, "%u%%", procs[i].usage);
-        text(F_MED, 13, cx[0], ry + 10, T.text, n);
-        text_tnum(F_REG, 13, cx[1], ry + 10, T.muted, pid, 0);
-        text(F_REG, 13, cx[2], ry + 10, T.muted, core);
+        // a letter tile for the program
+        uint32_t hsh = 2166136261u;
+        for (const char* q = n; *q; q++) hsh = (hsh ^ (unsigned char)*q) * 16777619u;
+        static const uint32_t pal[] = { 0x3a8dff, 0x34c77b, 0xff7a59, 0x8a63ff, 0xf0a23a, 0x36c6d3, 0xff4f7b };
+        col_t pc = HEX(pal[hsh % 7]);
+        fill_rrect(cx[0], ry + 7, 20, 20, 6, with_alpha(pc, 0.22f));
+        char l1[2] = { (char)((n[0] >= 'a' && n[0] <= 'z') ? n[0] - 32 : n[0]), 0 };
+        text_c(F_BOLD, 11, cx[0] + 10, ry + 10, pc, l1);
+        text(F_MED, 13, cx[0] + 30, ry + 9, T.text, n);
+        text_tnum(F_REG, 13, cx[1], ry + 9, T.muted, pid, 0);
+        float sw = text_w(F_MED, 11, st) + 14;
+        fill_rrect(cx[2], ry + 8, sw, 18, 9, run ? with_alpha(HEX(0x34d27b), 0.18f) : with_alpha(T.hairline_soft, 0.9f));
+        text(F_MED, 11, cx[2] + 7, ry + 10, run ? HEX(0x34d27b) : T.muted, st);
         float cwid = text_tnum_w(F_REG, 13, cpu, 0);
-        text_tnum(F_REG, 13, cx[3] - cwid, ry + 10, T.text, cpu, 0);
+        float bw = 60, bx = cx[3] - 36 - bw;
+        fill_rrect(bx, ry + 15, bw, 4, 2, with_alpha(T.hairline_soft, 0.9f));
+        float u = procs[i].usage > 100 ? 1.f : procs[i].usage / 100.f;
+        if (u > 0) fill_rrect(bx, ry + 15, bw * u < 4 ? 4 : bw * u, 4, 2, HEX(0x34d27b));
+        text_tnum(F_REG, 13, cx[3] - cwid, ry + 9, T.text, cpu, 0);
     }
 }
 
@@ -763,8 +994,9 @@ static void format_ip(char* buf, size_t cap, uint32_t ip) {
     else snprintf(buf, cap, "Unavailable");
 }
 
+static float set_first_y = -1;   // the page's first row has no line over it (stage 80)
 static float set_row(float x, float y, float w, const char* label, const char* desc) {
-    line_h((int)x, (int)y, (int)w, with_alpha(T.hairline_soft, 0.6f));
+    if (fabsf(y - set_first_y) > 0.5f) line_h((int)x, (int)y, (int)w, with_alpha(T.hairline_soft, 0.6f));
     text(F_MED, 14.5f, x, y + 14, T.text, label);
     text(F_REG, 12.5f, x, y + 14 + 20, T.muted, desc);
     return y + 14 + 20 + 17 + 14;
@@ -849,31 +1081,8 @@ static void font_settings(rect_t panel) {
     hit(R(x, y + 1, w, 2 * (mid - y) - 1), FONT_CONTRAST);
 }
 
-static void settings_draw(win_t* w, rect_t b) {
-    if (w->sub == 2) { gallery_draw(w,b); return; }
-    if (w->sub == 1) { wall_picker_draw(w, b); return; }
-    nset_hits = 0;
-    fill_rect(R(b.x, b.y, 200, b.h), T.titlebar);
-    line_v(b.x + 200, b.y, b.h, with_alpha(T.hairline_soft, 0.6f));
-    fill_rect(R(b.x + 201, b.y, b.w - 201, b.h), with_alpha(T.surface, 0.0f));
-    float sx = b.x + 12, sy = b.y + 12;
-    grad_rrect(sx + 8, sy + 8, 38, 38, 19, HEX(0x7c5cff), HEX(0x2997ff), 160);
-    icon("user", sx + 8 + 9, sy + 8 + 9, 20, 2, HEX(0xFFFFFF));
-    text(F_SEMI, 14, sx + 8 + 38 + 11, sy + 10, T.text, si.session[0] ? si.session : si.users ? "Not logged in" : "root");
-    text(F_REG, 11.5f, sx + 8 + 38 + 11, sy + 29, T.muted, si.users ? "Console account" : "No accounts yet");
-    float cy = sy + 8 + 38 + 14;
-    for (int i = 0; i < NCATS; i++) {
-        int on = w->sel == i;
-        if (on) fill_rrect(sx, cy, 176, 33, 8, T.accent);
-        col_t ink = on ? HEX(0xFFFFFF) : T.text;
-        if (CATS[i][0]) icon(CATS[i][0], sx + 9, cy + 8.5f, 16, 2, ink);
-        else text_c(F_SEMI, 13, sx + 17, cy + 8, ink, "Aa");
-        text(F_REG, 13.5f, sx + 9 + 26, cy + 8, on ? HEX(0xFFFFFF) : T.text, CATS[i][1]);
-        hit(R((int)sx, (int)cy, 176, 33), 100 + i);
-        cy += 35;
-    }
+static void settings_page(win_t* w, rect_t b) {
     float x = b.x + 201 + 26, y = b.y + 26, cw = b.w - 201 - 52, rx = x + cw;
-    text_ls(F_SEMI, 22, x, y, T.text, CATS[w->sel][1], -0.4f);
     y += 27 + 20;
     char v[64];
     switch (w->sel) {
@@ -1035,7 +1244,7 @@ static void settings_draw(win_t* w, rect_t b) {
         break;
     }
     case 4: {
-        float ny = set_row(x, y, cw, "Show notifications", "Banners at the top right. Focus in Control Center turns them off.");
+        float ny = set_row(x, y, cw, "Show notifications", "They show in the island at the top for a few seconds. Focus in Control Center turns them off.");
         toggle(rx - 40, y + 14, !P.focus);
         hit(R((int)rx - 40, (int)y + 14, 40, 24), 70);
         y = ny;
@@ -1072,6 +1281,53 @@ static void settings_draw(win_t* w, rect_t b) {
         break;
     }
     case 7: font_settings(R((int)x, (int)y, (int)cw, b.y + b.h - (int)y)); break;
+    }
+}
+
+static void settings_draw(win_t* w, rect_t b) {
+    if (w->sub == 2) { gallery_draw(w,b); return; }
+    if (w->sub == 1) { wall_picker_draw(w, b); return; }
+    nset_hits = 0;
+    fill_rect(R(b.x, b.y, 200, b.h), T.titlebar);
+    line_v(b.x + 200, b.y, b.h, with_alpha(T.hairline_soft, 0.6f));
+    fill_rect(R(b.x + 201, b.y, b.w - 201, b.h), with_alpha(T.surface, 0.0f));
+    float sx = b.x + 12, sy = b.y + 12;
+    grad_rrect(sx + 8, sy + 8, 38, 38, 19, HEX(0x7c5cff), HEX(0x2997ff), 160);
+    icon("user", sx + 8 + 9, sy + 8 + 9, 20, 2, HEX(0xFFFFFF));
+    text(F_SEMI, 14, sx + 8 + 38 + 11, sy + 10, T.text, si.session[0] ? si.session : si.users ? "Not logged in" : "root");
+    text(F_REG, 11.5f, sx + 8 + 38 + 11, sy + 29, T.muted, si.users ? "Console account" : "No accounts yet");
+    float cy = sy + 8 + 38 + 14;
+    for (int i = 0; i < NCATS; i++) {
+        int on = w->sel == i;
+        static const uint32_t tint[][2] = { { 0x5aa7ff, 0x2f6fe8 }, { 0x7f7bff, 0x4c46d8 }, { 0x4d5566, 0x262b36 }, { 0x43a7ff, 0x1a73e8 },
+                                            { 0xff6b6b, 0xe5384d }, { 0x3fd07f, 0x17a05b }, { 0x6c8cff, 0x3a56c9 }, { 0x9aa0aa, 0x5a6068 } };
+        if (on) fill_rrect(sx, cy, 176, 33, 8, T.accent);
+        else if (in_rect(R((int)sx, (int)cy, 176, 33), mouse_x, mouse_y)) fill_rrect(sx, cy, 176, 33, 8, T.hairline_soft);
+        grad_rrect(sx + 6, cy + 5.5f, 22, 22, 6, HEX(tint[i][0]), HEX(tint[i][1]), 180);
+        if (CATS[i][0]) icon(CATS[i][0], sx + 6 + 4, cy + 5.5f + 4, 14, 2, HEX(0xFFFFFF));
+        else text_c(F_BOLD, 10.5f, sx + 17, cy + 10.5f, HEX(0xFFFFFF), "Aa");
+        text(F_REG, 13.5f, sx + 6 + 22 + 10, cy + 8, on ? HEX(0xFFFFFF) : T.text, CATS[i][1]);
+        hit(R((int)sx, (int)cy, 176, 33), 100 + i);
+        cy += 35;
+    }
+    text_ls(F_SEMI, 22, b.x + 201 + 26, b.y + 26, T.text, CATS[w->sel][1], -0.4f);
+    // the page's rows sit on a card: draw them once to see how far they
+    // go, then the card, then the rows again on it
+    rect_t pg = R(b.x + 202, b.y + 26 + 47 - 2, b.w - 202, b.h - 26 - 45);
+    uint32_t* kept = w->sel != 7 ? keep_rect(pg) : NULL;
+    int hits0 = nset_hits;
+    set_first_y = b.y + 26 + 47;
+    settings_page(w, b);
+    if (kept) {
+        int yb = changed_bottom(kept, pg);
+        fade_from(kept, pg, 0);
+        if (yb > 0) {
+            float cx = b.x + 201 + 26 - 16, cy0 = b.y + 26 + 47 - 6, cwd = b.w - 201 - 52 + 32;
+            fill_rrect(cx, cy0, cwd, yb + 14 - cy0, 12, P.theme ? RGBA(255, 255, 255, 200) : RGBA(255, 255, 255, 14));
+            hairline_rrect(cx, cy0, cwd, yb + 14 - cy0, 12, T.hairline_soft);
+            nset_hits = hits0;
+            settings_page(w, b);
+        }
     }
 }
 
@@ -1188,11 +1444,11 @@ int app_key(win_t* w, char c) {
             if(c==27 || c==' ' || c=='\b') return finder_click(w,b,b.x,b.y,1);
             return 0;
         }
-        if(c=='\b') return finder_click(w,b,b.x+208,b.y+26,1);
+        if(c=='\b') return finder_back(w);
         if(c==27) {w->pick[0]=0;return 1;}
         finder_load(w);
         if(!nents)return 0;
-        int cols=finder_cols(R(0,0,b.w-189,b.h)),rows=(b.h-58)/130;
+        int lv=fview[w->id&63],cols=lv?1:finder_cols(R(0,0,b.w-189,b.h)),rows=lv?(b.h-58-20-FPATH-4)/FROW:(b.h-58-FPATH-4)/130;
         if(rows<1)rows=1;
         int i=0;
         while(i<nents && strcmp(ents[i].n,w->pick))i++;

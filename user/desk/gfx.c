@@ -1036,3 +1036,16 @@ col_t glass_ink(int light, int which) {
 }
 // a colour that still reads on light glass
 col_t glass_accent(int light, col_t c) { return light ? mix(c, HEX(0x000000), 0.38f) : c; }
+
+// the lowest row in r where the frame differs from a copy keep_rect made
+// of it, or -1 (stage 80: Settings draws its page once to see how tall it is)
+int changed_bottom(const uint32_t* kept, rect_t r) {
+    r = rect_and(r, clip);
+    if (!kept || rect_empty(r)) return -1;
+    for (int y = r.h - 1; y >= 0; y--) {
+        const uint32_t* d = fb + (size_t)(r.y + y) * SW + r.x;
+        const uint32_t* k = kept + (size_t)y * r.w;
+        if (memcmp(d, k, (size_t)r.w * 4)) return r.y + y;
+    }
+    return -1;
+}

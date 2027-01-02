@@ -65,7 +65,8 @@ void shadow_fit(float x, float y, float w, float h, int w0, int h0, float r, flo
 plutovg_surface_t* snap_rect(rect_t r, float radius);
 void draw_fit(plutovg_surface_t* s, float x, float y, float w, float h, float k);
 uint32_t* keep_rect(rect_t r);                 // a copy of the frame there (inside the clip)
-void fade_from(uint32_t* kept, rect_t r, float t);   // mix the frame back toward the copy (t = 1: new)
+void fade_from(uint32_t* kept, rect_t r, float t);
+int changed_bottom(const uint32_t* kept, rect_t r);   // stage 80   // mix the frame back toward the copy (t = 1: new)
 
 // the wallpaper, plain and blurred (glass, lock screen)
 extern plutovg_surface_t* wall;

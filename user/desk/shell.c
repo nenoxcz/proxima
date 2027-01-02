@@ -1328,7 +1328,14 @@ static void draw_notif(void) {
     text_tnum(F_REG, 12, x + w - 16 - text_tnum_w(F_REG, 12, line, 0), y + 80, T.text, line, 0);
     y = notif_list_y();
     col_t hc = P.wall && P.theme ? T.text : with_alpha(HEX(0xFFFFFF), 0.9f);
-    text(F_SEMI, 12.5f, x + 6, y + 2, hc, nnotes ? "Notifications" : "No notifications");
+    if (!nnotes) {   // an empty list as a quiet tile of its own (stage 80)
+        ntile(x, y, w, 52);
+        fill_rrect(x + 14, y + 12, 28, 28, 8, with_alpha(HEX(0xff6b6b), 0.2f));
+        icon("bell", x + 20, y + 18, 16, 2, HEX(0xff6b6b));
+        text(F_SEMI, 13, x + 52, y + 10, T.text, "No notifications");
+        text(F_REG, 11.5f, x + 52, y + 28, T.muted, P.focus ? "Focus is on: they wait quietly." : "New ones show here and in the island.");
+    }
+    if (nnotes) text(F_SEMI, 12.5f, x + 6, y + 2, hc, "Notifications");
     if (nnotes) text_r(F_SEMI, 12.5f, x + w - 6, y + 2, T.accent, "Clear");
     y += 30;
     for (int i = 0; i < nnotes && y < SH - 80; i++) {
@@ -1861,7 +1868,7 @@ static int isl_shown(void) { return P.island == 0 || (P.island == 1 && (nlv > 0 
 static float isl_val_w(const live_t* l) { return l->kind == LV_MUSIC && !*l->val ? 18 : text_tnum_w(F_SEMI, 12.5f, l->val, 0); }
 static float isl_closed_w(void) {
     if (!nlv && shelf_count()) return 170;
-    if (!nlv) return 126;
+    if (!nlv) return 104;   // nothing going on: a short pill (stage 80)
     float w = 14 + 18 + 8 + text_w(F_SEMI, 12.5f, lv[0].title) + 16 + isl_val_w(&lv[0]) + 14;
     if (nlv > 2) w += 22;
     return w < 160 ? 160 : w > 380 ? 380 : w;
@@ -1937,6 +1944,11 @@ static void draw_island(void) {
         snprintf(m, sizeof m, "%d kept", shelf_count());
         icon("tray", r.x + 15.f, r.y + 4.f, 16, 2, with_alpha(wt, ca));
         text(F_SEMI, 12.5f, r.x + 15 + 18 + 8.f, r.y + 5.f, with_alpha(wt, ca), shelf_count() == 1 ? "1 file kept" : m);
+    }
+    // nothing going on: a faint sign of what the island holds, brighter under the pointer
+    if (ca > 0.01f && !nlv && !shelf_count()) {
+        float ha = in_rect(r, mouse_x, mouse_y) ? 0.75f : 0.32f;
+        icon("tray", SW / 2.f - 7, r.y + 5.f, 14, 2, with_alpha(wt, ca * ha));
     }
     // the second activity, as a ball of its own (it merges into the island as that opens)
     if (ca > 0.01f && nlv > 1) {
