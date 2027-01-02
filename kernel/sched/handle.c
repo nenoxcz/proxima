@@ -1602,7 +1602,7 @@ PX_LATE5 static long desk_pcm_write(int pid, uint64_t ua) {
     if (copy_in(&q, ua, sizeof q) || q.reserved || !q.frames ||
         q.frames > DESK_PCM_MAX_FRAMES ||
         copy_in(samples, q.buf, (uint64_t)q.frames * sizeof(*samples))) return -PX_EINVAL;
-    return ac97_pcm(pid, DESK_PCM_WRITE, samples, q.frames);
+    return snd_pcm(pid, DESK_PCM_WRITE, samples, q.frames);
 }
 
 PX_LATE5 static long sys_desk(struct regs* r) {
@@ -1630,7 +1630,7 @@ PX_LATE5 static long sys_desk(struct regs* r) {
     }
     if (op >= DESK_WLIST && op <= DESK_WPTR) return wnd_desk(g, op, r->rdx);
     if (op == DESK_PCM_WRITE) return desk_pcm_write(g->id, r->rdx);
-    if (op == DESK_PCM_QUEUED || op == DESK_PCM_STOP) return ac97_pcm(g->id, op, NULL, 0);
+    if (op == DESK_PCM_QUEUED || op == DESK_PCM_STOP) return snd_pcm(g->id, op, NULL, 0);
     px_desk_text_t t;
     if (copy_in(&t, r->rdx, sizeof t)) return -PX_EINVAL;
     __asm__ volatile("" : "+r"(op));

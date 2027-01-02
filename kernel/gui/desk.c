@@ -81,7 +81,7 @@ PX_LATE5 int desk_on(void) {
     if (!pid) return 0;
     if (sched_alive_late(pid)) return 1;
     if (__atomic_compare_exchange_n(&desk_pid, &pid, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        ac97_release(pid);
+        snd_release(pid);
     write_serial(PX_STRL5("[DESK] ended\n"));
     return 0;
 }
@@ -92,7 +92,7 @@ PX_LATE5 int desk_owner(void) { return desk_on() ? desk_pid : 0; }
 PX_LATE5 long desk_take(int pid) {
     if (desk_on() && desk_pid != pid) return -16;   // EBUSY
     __atomic_store_n(&desk_pid, pid, __ATOMIC_RELEASE);
-    ac97_claim(pid);
+    snd_claim(pid);
     return 0;
 }
 
@@ -187,7 +187,7 @@ PX_LATE5 int desk_compose_check(void) {
 PX_LATE5 int desk_attention(int had) {
     if (desk_on()) {
         int pid = __atomic_exchange_n(&desk_pid, 0, __ATOMIC_ACQ_REL);
-        ac97_release(pid);
+        snd_release(pid);
         write_serial(PX_STRL5("[DESK] F12\n"));
         return 1;
     }

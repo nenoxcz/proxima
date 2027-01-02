@@ -14,6 +14,7 @@
 #include <math.h>
 #include "desk.h"
 #include "../../abi/pxwnd.h"
+#include "mixer.h"
 
 #define NPROG 32
 
@@ -110,6 +111,11 @@ void prog_poll(void) {
         px_wnd_info_t was = p->in;
         p->in = in[k];
         p->seen = 1;
+        if (p->in.flags & WND_F_AUDIO) {
+            // a program's sound (stage 81): never a window, its memory goes to the mixer
+            if (fresh || (int)p->in.w != p->mw || (int)p->in.h != p->mh) { mix_stream_gone((int)(p - pg)); map(p); mix_stream_set((int)(p - pg), p->va, p->in.pid); }
+            continue;
+        }
         any++;
         if (fresh || (int)p->in.w != p->mw || (int)p->in.h != p->mh || (int)p->in.stride != p->mst || (int)p->in.nbuf != p->mnb) map(p);
         if (fresh || oldchange != p->in.change || strcmp(was.title, p->in.title)) make_label(p);
@@ -136,6 +142,7 @@ void prog_poll(void) {
     for (int i = 0; i < NPROG; i++) {
         prog_t* p = &pg[i];
         if (!p->used || p->seen) continue;
+        if (p->in.flags & WND_F_AUDIO) mix_stream_gone((int)(p - pg));
         unmap(p);
         win_t* w = p->wid ? shell_win_by_id(p->wid) : NULL;
         if (w) shell_prog_gone(w);

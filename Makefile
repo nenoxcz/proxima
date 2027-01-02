@@ -12,7 +12,12 @@ QEMU    ?= qemu-system-x86_64
 
 BUILD   := build
 
-KERNEL_SRCS := $(shell find kernel -name '*.c' | sort)
+# Files added from stage 81 on go after the rest: LTO numbers the copies it
+# makes of static functions (spin_lock_slow.113 ...) in file order, and
+# kernel/layout.order pins those numbers, so a new file in the middle would
+# move the hot code.
+KERNEL_LATE_SRCS := kernel/drivers/hda.c
+KERNEL_SRCS := $(filter-out $(KERNEL_LATE_SRCS),$(shell find kernel -name '*.c' | sort)) $(KERNEL_LATE_SRCS)
 KERNEL_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(KERNEL_SRCS))
 
 # Link-time optimization: the source stays split into modules, the linker
@@ -163,7 +168,7 @@ $(LIBC_PROGS): %.elf: $(BUILD)/user/libc/%.o $(ISA_NOTE) $(STRING_AVX2) $(PXCRYP
 # FreeType's rasterizer under the FreeType License) draws the shapes,
 # stb_truetype (public domain / MIT) the text, in Inter and JetBrains Mono
 # (SIL OFL 1.1, third_party/fonts).
-DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c browser.c lock.c player.c music_decode.c music_cover.c music_mix.c youtube.c notes.c planner.c calc.c photos.c clock.c progwin.c shelf.c)
+DESK_SRCS := $(addprefix user/desk/,shell.c gfx.c text.c icons.c sys.c apps.c browser.c lock.c player.c music_decode.c music_cover.c music_mix.c youtube.c notes.c planner.c calc.c photos.c clock.c progwin.c shelf.c mixer.c)
 PLUTOVG_SRCS := $(wildcard third_party/plutovg/source/*.c)
 DESK_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(DESK_SRCS)) $(patsubst third_party/plutovg/source/%.c,$(BUILD)/plutovg/%.o,$(PLUTOVG_SRCS)) $(BUILD)/user/desk/assets.o
 WEBP_SRCS := $(wildcard third_party/libwebp/src/*/*.c)
@@ -175,6 +180,7 @@ $(BUILD)/user/desk/music_decode.o: user/desk/music_decode.h third_party/dr_libs/
 $(BUILD)/user/desk/player.o: user/desk/music_decode.h user/desk/music_cover.h user/desk/music_mix.h
 $(BUILD)/user/desk/music_mix.o: user/desk/music_mix.h
 $(BUILD)/user/desk/shell.o $(BUILD)/user/desk/apps.o $(BUILD)/user/desk/shelf.o: user/desk/shelf.h user/desk/desk.h
+$(BUILD)/user/desk/player.o $(BUILD)/user/desk/progwin.o $(BUILD)/user/desk/mixer.o: user/desk/mixer.h abi/pxwnd.h
 $(BUILD)/user/desk/notes.o $(BUILD)/user/desk/planner.o: user/desk/korean.h
 $(BUILD)/user/desk/music_cover.o: user/desk/music_cover.h
 JPEG_SRCS := $(addprefix third_party/jpeg/,$(shell cat third_party/jpeg/sources.txt))
@@ -350,7 +356,8 @@ WIN_DLLS += $(if $(wildcard $(DXVK_WIN)/src/d3d12/d3d12.dll),$(BUILD)/win/D3D12.
 $(DXVK_WIN)/src/d3d12/d3d12.dll: ;
 $(BUILD)/win/D3D12.DLL: $(DXVK_WIN)/src/d3d12/d3d12.dll $(BUILD)/win/NTDLL.DLL
 	cp $< $@
-$(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c win/gdi32.c win/user32.c win/msimg32.c win/pxgui.h win/font8.h abi/pxwnd.h
+$(BUILD)/win/NTDLL.DLL: $(WIN_SRC) win/vcrt.cpp win/ws2_32.c win/gdi32.c win/user32.c win/msimg32.c win/pxgui.h win/font8.h abi/pxwnd.h \
+                        win/pxcom.h win/pxaudio.h win/ole32.c win/mmdevapi.c win/winmm.c win/xaudio2.c win/dsound.c
 	sh win/build.sh $(BUILD)/win
 # Stage 67: MSVCP140.DLL from Microsoft's STL (third_party/msstl, Apache-2.0 WITH
 # LLVM-exception), for programs built with Visual C++

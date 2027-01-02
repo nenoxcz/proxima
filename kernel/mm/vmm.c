@@ -78,7 +78,9 @@ void vmm_init() {
     // 2.-3. The direct map (HHDM) of all physical memory, at least 4 GB
     // (devices sit just under 4 GB), and the kernel window, each page with
     // only the rights it needs (Guard Hop, arch/harden.c)
-    uint64_t top = (uint64_t)pmm_total_page_count() * 4096;
+    // Up to the highest RAM address, not the amount of RAM: with a PCI hole
+    // under 4 GB, 8 GB of RAM ends near 10 GB (stage 81, found at 8 GB)
+    uint64_t top = (uint64_t)pmm_total_pages * 4096;
     if (top < 0x100000000ULL) top = 0x100000000ULL;
     top = (top + 0x1FFFFFULL) & ~0x1FFFFFULL;
     harden_map_kernel(kernel_pml4, top);

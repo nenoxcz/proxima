@@ -12,7 +12,7 @@
 // --- Physical Memory Manager (PMM) ---
 uint64_t phys_mem_offset = BOOTLOADER_OFFSET;
 static uint8_t* pmm_bitmap = NULL;
-static size_t pmm_total_pages = 0;
+size_t pmm_total_pages = 0;           // pages up to the highest address in the map (vmm.c maps them all)
 static size_t pmm_free_pages = 0;
 static size_t pmm_bitmap_size = 0;
 static size_t pmm_usable_pages = 0; // RAM the allocator can hand out (excludes MMIO holes)

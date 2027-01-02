@@ -3144,9 +3144,45 @@ dxil-spirv (MIT, 셰이더 모델 6).
 - **섬과 알림**: 아무 일 없을 때 섬이 짧아지고 (126 → 104 px) 보관함 표시가 흐리게 보임 (포인터가 오면 또렷해짐).
   알림 센터가 비면 종 아이콘과 함께 작은 타일로 보임.
 
+## 81단계: 게임 소리 (Sound Hop)
+
+사용자: "스팀겜 돌아가게 작업 조치 ㄱ". 게임이 돌려면 먼저 소리가 나야 함 (소리 장치를 못 열면 시작을 안 하는 게임이 많음).
+그리고 "UX305CA 기준으로 최적화해": 그 노트북에는 AC'97이 없고 인텔 HDA가 있어서 HDA 드라이버도 이 단계에 넣음.
+
+- **데스크톱 믹서** (`user/desk/mixer.c`): 소리 장치는 화면을 가진 데스크톱만 씀. 윈도우 프로그램은 숨은 창
+  (`WND_F_AUDIO`, 2 MB)을 만들어 그 메모리를 소리 링으로 씀 (머리 4 KB: 속도 48 kHz, 2채널, 쓴 자리, 읽은 자리, 볼륨, 재생 중,
+  모자람 횟수. 그 뒤로 int16 스테레오). 데스크톱의 믹서 스레드가 음악 앱의 링과 프로그램들의 링을 섞어 64 ms 앞서 장치에 넣음.
+  음악 앱도 이제 믹서를 거침. 커널은 창 플래그 하나만 더 받음 (`wnd.c`).
+- **윈도우 라이브러리** (모두 직접 씀, 문서에 나온 순서대로 C로 된 COM):
+  - `OLE32.DLL`: `CoInitializeEx`, `CoCreateInstance`·`CoGetClassObject` (MMDeviceEnumerator, DirectSound를 해당 DLL에서),
+    `CoTaskMemAlloc`, `PropVariantClear` 등.
+  - `MMDEVAPI.DLL`: 장치 열거와 기본 장치 "Proxima Speakers", 속성 저장소, `IAudioClient` 1~3 (공유 모드, 이벤트 방식,
+    아무 속도·비트·채널을 받아서 48 kHz 스테레오로 바꿈), 렌더 클라이언트, `IAudioClock`, 볼륨 둘.
+  - `XAUDIO2_9.DLL`과 `XAUDIO2_8.DLL`: 엔진 스레드 (10 ms 묶음), 소스·서브믹스·마스터링 보이스, 버퍼 큐와 반복, 콜백,
+    주파수 비율, 볼륨과 채널 행렬, 성능 정보, X3DAudio (거리, 좌우, 도플러). 리버브 같은 효과는 아직 없음 (`E_NOTIMPL`).
+    XAudio2의 구조체는 1바이트로 채워짐 (SDK 헤더대로): 처음에 이것을 안 맞춰서 보이스를 만들다 죽었음.
+  - `DSOUND.DLL`: `IDirectSound8`, 1차·2차 버퍼, 반복 재생, 볼륨·좌우·속도, 위치 알림 (`IDirectSoundNotify`).
+  - `WINMM.DLL`: `timeGetTime`·`timeBeginPeriod`·`timeSetEvent`, waveOut (블록과 콜백), 조이스틱은 없음으로 답함. `AVRT.DLL`.
+  - `/EFI/WIN` 폴더가 섹터 하나 (항목 14개)를 넘어서 늘어나게 하고, `XAUDIO2_9.DLL` 같은 긴 이름을 씀 (`make_esp.py`).
+- **인텔 HDA** (`kernel/drivers/hda.c`, 인텔 HDA 명세서 1.0a로 직접 씀): 컨트롤러 리셋, CORB/RIRB 명령 링 (인터럽트 없이
+  살펴봄), 코덱을 훑어 DAC에서 스피커·헤드폰·라인 아웃 핀까지 길을 찾아 고르고 켬 (앰프 0 dB, EAPD, 전원 D0),
+  출력 스트림 하나 (48 kHz 스테레오 16비트, 64 KB 고리). 재생이 지나간 곳은 0으로 지워서 아무도 안 채우면 조용해짐.
+  AC'97과 같은 `DESK_PCM` 호출을 받고, 데스크톱이 처음 화면을 잡을 때 켜짐 (부팅은 그대로). AC'97이 있으면 AC'97을 씀.
+  QEMU는 RIRB 인터럽트 개수 1에서 CORB를 멈춰서 255로 둠.
+- **커널 배치**: HDA 코드는 `.pxl_text5`, 변수는 새 `.bss.px_late15`. 새 파일은 맨 뒤에 링크 (`KERNEL_LATE_SRCS`):
+  LTO가 정적 함수 복사본에 붙이는 번호 (`spin_lock_slow.113` 등)를 `layout.order`가 고정하고 있어서, 가운데에 들어가면
+  번호가 밀려 빠른 코드가 움직였음. 같은 이름의 정적 변수 (`lock`, `online` ...)도 번호를 밀어서 모두 `hd_`를 붙임.
+  AC'97 함수는 포인터로 불러서 한 곳에 인라인되지 않게 함. `.text`·`.rodata`·`.data`의 자리는 80단계와 같음.
+- **8 GB 고침**: 커널의 직접 맵이 RAM의 양까지만 닿아서, PCI 구멍 때문에 4 GB 위로 밀린 RAM의 끝 (8 GB면 10 GB 근처)을
+  건드리면 죽었음. 가장 높은 주소까지 맵하게 고침 (UX305CA처럼 꾸민 QEMU에서 찾음).
+- **시험**: `win/tests/sndtest.c` (mingw로 빌드): WASAPI 440 Hz, waveOut 550 Hz, XAudio2 660 Hz (서브믹스를 거친 float 16 kHz),
+  DirectSound 770 Hz (반복과 알림). 데스크톱의 터미널에서 돌리고 QEMU가 녹음한 WAV를 FFT로 확인:
+  AC'97 61/61, 인텔 HDA 61/61, 네 음 모두 들림. UX305CA처럼 꾸민 QEMU (Skylake-Client, 2코어 4스레드, 8 GB, intel-hda)에서도 같음.
+  데스크톱이 없으면 들어야 하는 검사 9개는 건너뜀.
+
 ## 다음 단계
 
-1. 윈도우 층 (80단계 다음): DirectX 12의 bindless와 DXIL 시험, 기하·테셀레이션 셰이더, 소리, XInput, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
+1. 윈도우 층 (81단계 다음): XInput과 날것 마우스 (82단계), 실제 DirectX 11 게임, DirectX 12의 bindless와 DXIL 시험, 기하·테셀레이션 셰이더, XAudio2 효과, 키보드 입력 (stdin), 하드웨어 예외를 SEH로 전달, DNS,
    우리 DLL의 ASLR, STL 위성 DLL, ELF에도 명령줄 인자.
    창이 있는 프로그램 (user32·gdi32)은 UI 작업 때
 2. 보안: `docs/SECURITY_PLAN.md`의 다음 단계 (AI 모델 잠금, 복구 키, 투기 실행 대책, 빈 파일의 옛 버전, 세션 안에서 떠 둔 복사본,

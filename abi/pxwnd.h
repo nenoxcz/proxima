@@ -35,6 +35,7 @@
 #define WND_F_SHOWN   0x1   // on the screen (else made but hidden)
 #define WND_F_POPUP   0x2   // no title bar (a game's full-window picture)
 #define WND_F_NOSIZE  0x4   // the person can't resize it
+#define WND_F_AUDIO   0x8   // stage 81: never shown; its memory is a px_wnd_audio_t that the desktop plays
 
 #define WND_MAX_W 4096
 #define WND_MAX_H 4096
@@ -57,6 +58,23 @@ typedef struct {
     int32_t x, y, w, h;      // what changed in it (w == 0: all)
     uint32_t wait;           // 1: don't run more than 2 frames ahead of the screen (waits up to 100 ms)
 } px_wnd_present_t;
+
+// Stage 81 (Sound Hop): a program's sound. A window made with WND_F_AUDIO
+// (and not WND_F_SHOWN) is never drawn: its memory starts with this header,
+// then `cap` stereo frames of signed 16-bit samples at 48 kHz, a ring that
+// the program writes and the desktop reads and mixes with its own sound
+// (nothing goes through the kernel but the mapping). wr and rd count frames
+// from the start; the program writes at wr % cap while wr - rd < cap.
+#define PXAU_MAGIC 0x55415850u      // "PXAU"
+#define PXAU_DATA  4096             // where the samples start
+typedef struct {
+    uint32_t magic, rate, chans, cap;   // 48000, 2, frames the ring holds
+    volatile uint32_t wr, rd;           // the program moves wr, the desktop rd
+    volatile uint32_t vol;              // 0..65536 (unity)
+    volatile uint32_t playing;          // 0: the desktop skips it (and leaves rd)
+    volatile uint32_t underruns;        // the desktop counts reads that found it short
+    uint32_t pad[7];
+} px_wnd_audio_t;
 
 // Events, to the program
 enum {

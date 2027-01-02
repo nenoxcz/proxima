@@ -40,6 +40,30 @@ def make_dir_entry(name, ext, attr, cluster, size):
     entry[28:32] = size.to_bytes(4, 'little')
     return entry
 
+# Stage 81: a long name (XAUDIO2_9.DLL does not fit 8.3): its long-name entries, then
+# the short entry (a ~1 alias), as Windows writes them; the kernel reads long names (stage 33)
+def make_long_entries(longname, alias11, attr, cluster, size):
+    short = bytearray(make_dir_entry(alias11[:8].rstrip(), alias11[8:].rstrip(), attr, cluster, size))
+    short[0:11] = alias11.encode('ascii')
+    ck = 0
+    for b in short[0:11]:
+        ck = (((ck & 1) << 7) + (ck >> 1) + b) & 0xFF
+    u = [ord(c) for c in longname] + ([0] if len(longname) % 13 else [])   # a NUL only where it fits, as Windows does
+    while len(u) % 13: u.append(0xFFFF)
+    parts = [u[i:i + 13] for i in range(0, len(u), 13)]
+    out = bytearray()
+    for n in range(len(parts), 0, -1):
+        e = bytearray(32)
+        e[0] = n | (0x40 if n == len(parts) else 0)
+        ch = parts[n - 1]
+        for i, c in enumerate(ch):
+            off = 1 + 2 * i if i < 5 else 14 + 2 * (i - 5) if i < 11 else 28 + 2 * (i - 11)
+            e[off:off + 2] = c.to_bytes(2, 'little')
+        e[11] = 0x0F
+        e[13] = ck
+        out += e
+    return out + short
+
 # Stage 44: every program goes on the disk signed (tools/pxsign.c, tools/apps.txt)
 ENT_BITS = {"fs-read": 0x01, "fs-write": 0x02, "spawn": 0x04, "net": 0x08,
             "kill": 0x10, "admin": 0x20, "all": 0x1F, "fs-all": 0x100,
@@ -452,8 +476,11 @@ def main():
     # Stage 68: the desktop (user/desk) sits at the end of the disk, just
     # before the Windows libraries, so every other file (and every file a
     # program makes) is where stage 67 had it
-    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll", "gdi32.dll", "user32.dll", "msimg32.dll", "vulkan-1.dll", "dxgi.dll", "d3d11.dll", "d3d9.dll", "d3d12.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
-    win_need = 1 + sum((len(sign(f, open(os.path.join("build", "win", f.upper()), "rb").read())) + 511) // 512 for f in win_files) if win_files else 0
+    win_files = [f for f in ("ntdll.dll", "kernel32.dll", "msvcrt.dll", "msvcp140.dll", "ws2_32.dll", "gdi32.dll", "user32.dll", "msimg32.dll", "vulkan-1.dll", "dxgi.dll", "d3d11.dll", "d3d9.dll", "d3d12.dll",
+                                "ole32.dll", "mmdevapi.dll", "avrt.dll", "winmm.dll", "xaudio2_9.dll", "xaudio2_8.dll", "dsound.dll") if os.path.exists(os.path.join("build", "win", f.upper()))]
+    # stage 81: more libraries than one sector of directory holds (14): the folder grows a sector at a time
+    win_dir_secs = (32 * (len(win_files) + 2 + 2 * sum(1 for f in win_files if len(f.split('.')[0]) > 8)) + 511) // 512
+    win_need = win_dir_secs + sum((len(sign(f, open(os.path.join("build", "win", f.upper()), "rb").read())) + 511) // 512 for f in win_files) if win_files else 0
     desk_entry = None
     if os.path.exists("desktop.elf"):
         desk_data = read_program("desktop.elf")
@@ -543,7 +570,7 @@ def main():
         for fname in win_files:
             with open(os.path.join("build", "win", fname.upper()), "rb") as f:
                 win_data.append((fname, sign(fname, f.read())))
-        need = 1 + sum((len(d) + 511) // 512 for _, d in win_data)
+        need = win_dir_secs + sum((len(d) + 511) // 512 for _, d in win_data)
         last_cluster = 2 + (partition_sectors - DATA) - 1
         saved_next = next_cluster
         next_cluster = last_cluster + 1 - need
@@ -552,13 +579,19 @@ def main():
         for fname, data in win_data:
             cl, sz = allocate_file(data)
             base, ext = fname.upper().split(".")
-            win_entries.append(make_dir_entry(base, ext, 0x01, cl, sz))
-        win_dir = bytearray(512)
+            if len(base) > 8:
+                alias = (base[:6] + "~" + str(1 + sum(1 for f, _ in win_data if f.upper()[:6] == base[:6] and f.upper() < fname.upper()))).ljust(8) + ext.ljust(3)
+                win_entries.append(make_long_entries(fname.upper(), alias, 0x01, cl, sz))
+            else:
+                win_entries.append(make_dir_entry(base, ext, 0x01, cl, sz))
+        win_dir = bytearray(512 * win_dir_secs)
         win_cluster = next_cluster
         win_dir[0:32] = make_dir_entry(".", "", 0x11, win_cluster, 0)
         win_dir[32:64] = make_dir_entry("..", "", 0x10, efi_dir_cluster, 0)
-        for i, e in enumerate(win_entries):
-            win_dir[64 + i * 32:96 + i * 32] = e
+        at = 64
+        for e in win_entries:
+            win_dir[at:at + len(e)] = e
+            at += len(e)
         allocate_file(win_dir)
         efi_dir_data[96:128] = make_dir_entry("WIN", "", 0x11, win_cluster, 0)
         efi_off = (start_lba + DATA + (efi_dir_cluster - 2)) * 512

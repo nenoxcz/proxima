@@ -296,7 +296,7 @@ PX_LATE5 static long w_create(process_t* g, uint64_t un) {
     w->in.id = wid(slot, w->gen);
     w->in.pid = (uint32_t)g->id;
     w->in.w = n.w; w->in.h = n.h; w->in.stride = st; w->in.nbuf = n.nbuf;
-    w->in.flags = n.flags & (WND_F_SHOWN | WND_F_POPUP | WND_F_NOSIZE);
+    w->in.flags = n.flags & (WND_F_SHOWN | WND_F_POPUP | WND_F_NOSIZE | WND_F_AUDIO);
     w->in.x = n.x; w->in.y = n.y;
     memcpy(w->in.title, n.title, 64);
     memcpy(w->in.prog, g->name, sizeof g->name);

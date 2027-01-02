@@ -4,6 +4,7 @@
 #include "music_decode.h"
 #include "music_mix.h"
 #include "music_cover.h"
+#include "mixer.h"
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -244,7 +245,7 @@ static int supported(const char* name) {
 static void cancel_mix(void);
 static void stop(void) {
     cancel_mix();
-    sys_desk(DESK_PCM_STOP,NULL);
+    mix_music_stop();
     set_art(NULL);
     if (decoder) music_close(decoder);
     decoder=NULL; drop_blob(bytes); bytes=NULL; cursor=0; test=0;
@@ -329,7 +330,7 @@ static void load_track(int idx,const char* path) {
 }
 static void seek_to(uint64_t frame) {
     if (!model.total || (!decoder && !test)) return;
-    sys_desk(DESK_PCM_STOP,NULL);
+    mix_music_stop();
     if (frame>=model.total) frame=model.total-1;
     if (!test && !music_seek(decoder,frame)) { failed("Seek failed"); return; }
     cursor=model.position=frame; model.peak=0;
@@ -352,7 +353,7 @@ static void execute(const command_t* c) {
     case CHECK: load_track(-2,""); break;
     case SLEEP_PAUSE: case TOGGLE:
         if (model.state==PLAYING) {
-            long q=sys_desk(DESK_PCM_QUEUED,NULL);
+            long q=mix_music_queued();
             model.state=PAUSED;
             seek_to(q>0 && (uint64_t)q<=cursor ? cursor-q : cursor);
         } else if(c->op==SLEEP_PAUSE) break;
@@ -546,7 +547,7 @@ static void blend_frames(segue_t* s,int16_t* pcm,int n) {
 }
 static void feed(void) {
     static int16_t pcm[2*CHUNK];
-    long q=sys_desk(DESK_PCM_QUEUED,NULL);
+    long q=mix_music_queued();
     if (q<0) { failed("Audio device disconnected"); return; }
     model.position=cursor>(uint64_t)q?cursor-q:0;
     if (cursor>=model.total && !q) {
@@ -558,7 +559,7 @@ static void feed(void) {
         int next=model.index>=0?queue_step(model.index,1,mode==REPEAT_ALL):-1;
         if(next>=0 && next==model.index) seek_to(0);
         else if(next>=0) load_track(next,NULL);
-        else { sys_desk(DESK_PCM_STOP,NULL); model.state=ENDED; model.peak=0; }
+        else { mix_music_stop(); model.state=ENDED; model.peak=0; }
         return;
     }
     model.peak=model.peak*95/100;
@@ -573,8 +574,7 @@ static void feed(void) {
         if(!test) blend_frames(s,pcm,n);
         pcm_gain_s16(pcm,n,(v*32768+50)/100);
         for (int i=0;i<2*n;i++) { int a=abs((int)pcm[i]); if (a>model.peak) model.peak=a; }
-        px_desk_pcm_t wr={(uint64_t)(uintptr_t)pcm,(uint32_t)n,0};
-        long result=sys_desk(DESK_PCM_WRITE,&wr);
+        long result=mix_music_write(pcm,(uint32_t)n);   // the desktop's mixer (stage 81)
         if (result<0) { failed("Audio output failed"); return; }
         if (!result) { if (!test && !music_seek(decoder,cursor)) failed("Stream interrupted"); return; }
         cursor+=n; q+=n;
